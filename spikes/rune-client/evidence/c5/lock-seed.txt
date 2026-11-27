@@ -1,13 +1,12 @@
     Updating git repository `https://github.com/anomalyco/rune`
     Updating crates.io index
      Locking 23 packages to highest Rust 1.99.1 compatible versions
-      Adding accesskit_atspi_common v0.21.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding accesskit_macos v0.27.2 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding accesskit_windows v0.35.2 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding accesskit_atspi_common v0.21.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding accesskit_macos v0.27.2 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding accesskit_windows v0.35.2 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
     Removing assert_matches v1.5.0
     Removing atomig v0.4.3
     Removing atomig-macro v0.4.0
-    Removing avif-decode v3.0.0
     Removing avif-parse v2.1.0
     Removing bincode-next v3.1.1
     Removing bit-set v0.11.1
@@ -39,7 +38,6 @@
     Removing icu_locale_data v2.3.0
     Removing icu_plurals v2.3.0
     Removing icu_plurals_data v2.3.0
-    Removing imgref v1.12.3
     Removing inotify v0.11.5
     Removing inotify-sys v0.1.8
     Removing kqueue v1.2.1
@@ -47,18 +45,17 @@
     Removing leb128 v0.2.7
     Removing linkme v0.3.37
     Removing linkme-impl v0.3.37
-    Removing lodepng v3.12.2
     Removing luau0-src v0.23.0+luau745
     Removing mio v1.2.4
     Removing mlua v0.12.2 (https://github.com/mlua-rs/mlua?rev=a0ad4535fc72ba89967a931c5be57b162b5f0f3f#a0ad4535)
     Removing mlua-sys v0.13.0 (https://github.com/mlua-rs/mlua?rev=a0ad4535fc72ba89967a931c5be57b162b5f0f3f#a0ad4535)
-      Adding naga v30.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding naga v30.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
     Removing nasm-rs v0.3.2
     Removing notify v8.2.1
     Removing notify-types v2.2.0
     Removing objc2-core-services v0.3.2
     Removing ordered-float v2.10.1
-      Adding parley_engine v0.12.0 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding parley_engine v0.12.0 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
     Removing paste v1.0.15
     Removing pastey v0.2.3
     Removing proc-macro-error-attr3 v3.1.1
@@ -74,24 +71,24 @@
     Removing regex-automata v0.4.18
     Removing regex-syntax v0.8.11
     Removing rfd v0.17.2
-      Adding rune v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-client v0.0.0 (spikes/rune-client)
-      Adding rune-core v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-edit v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-gpu v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-highlights v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-image v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-kit v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-media v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-motion v0.1.0 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-spell v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-staging v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-taffy v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-text v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding rune-tiny-skia-path v0.11.4 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-client v0.0.0 (C:\Users\user\dev\cctg\spikes\rune-client)
+      Adding rune-core v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-edit v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-gpu v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-highlights v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-image v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-kit v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-media v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-motion v0.1.0 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-spell v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-staging v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-taffy v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-text v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding rune-tiny-skia-path v0.11.4 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
     Removing rusty-fork v0.3.1
     Removing ryu v1.0.23
-      Adding sctk-adwaita v0.10.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding sctk-adwaita v0.10.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
     Removing serde-value v0.7.0
     Removing spin v0.9.9
     Removing strum v0.26.3
@@ -108,8 +105,8 @@
     Removing wasmi_core v1.1.0
     Removing wasmi_ir v1.1.0
     Removing wasmparser v0.239.0
-      Adding wgpu-hal v30.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
-      Adding winit v0.30.13 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding wgpu-hal v30.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
+      Adding winit v0.30.13 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
     Removing yuv v0.8.20
     Removing zerocopy v0.7.35
     Removing zerocopy-derive v0.7.35

@@ -21,21 +21,21 @@ name = "overlay"
 path = "src/bin/overlay.rs"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b", features = ["markdown"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["markdown"] }
 # rune does not re-export wgpu; Compositor frames hand out wgpu types. Same version as rune's workspace.
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b", features = ["tooling"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["tooling"] }
 
 # The overlay bin reads the OS cursor while its window is click-through (same major as rune's).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b", features = ["webgl"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["webgl"] }
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["console", "Window", "Location"] }
 
@@ -46,14 +46,14 @@ hot = ["rune/hot"]
 # dependency of rune-text, not a patch). A dependency's [patch] does not apply to the app that
 # depends on it, so the app repeats them, pointing at the same git rev.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
 
 # Profiles copied from rune's Cargo.toml at the pinned rev (wasmi entries left out: no wasmi here).
 [profile.dev]

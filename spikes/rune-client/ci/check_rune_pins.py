@@ -1,4 +1,4 @@
-# Copied from anomalyco/rune scripts/check_rune_pins.py at rev 9983027377bb666599b34c803adefc6e968e6b9b (MIT, see rune LICENSE).
+# Copied from anomalyco/rune scripts/check_rune_pins.py at rev dacf5d89ba56939c5ff2565c7e6a2983f7f7e276 (MIT, see rune LICENSE).
 #!/usr/bin/env python3
 """Check an app's Rune pins: one git URL and rev, Rune's patch list, one locked source.
 
