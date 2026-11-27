@@ -1,0 +1,3 @@
+[dev]
+patch = ["src/view/**/*.rs"]
+bin = "rune-client"
