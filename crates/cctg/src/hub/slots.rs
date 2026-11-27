@@ -404,8 +404,9 @@ use super::people::{self, Book, Refusal};
 use super::permissions::{self, Edit, Opened, Prompt, Prompts, State};
 use super::questions::{self, Asks};
 use super::registry::{
-    BlockJob, BlockKey, GroupChange, Icons, Registry, RegistryStore, SessionKind, Shared, SlotId,
-    SlotState, StatusMessage, TopicJob, TwinLink, Unshared, UnsharedTopic, View, cut, share_line,
+    BlockJob, BlockKey, GroupChange, Icons, Registry, RegistryStore, SessionEntry, SessionKind,
+    Shared, SlotId, SlotState, StatusMessage, TopicJob, TwinLink, Unshared, UnsharedTopic, View,
+    cut, share_line,
 };
 use super::roster;
 use super::scheduler::{Delivery, LiveText, Op, Outbox, Outcome, Rich};
@@ -4016,6 +4017,28 @@ impl Slots {
         (bound.session_reads && !bound.leaving && bound.session == session).then_some(conn)
     }
 
+    /// The agent that reads the files of ended `entry`'s folder: the reader
+    /// of the running top-level current session of a slot with the same host
+    /// and folder key, its own slot first, then by ordinal. Its agent serves
+    /// any session of its project folder (`crate::reads`). TASK-102 takes
+    /// the same choice.
+    fn folder_reader(&self, entry: &SessionEntry) -> Option<u64> {
+        let own = entry.slot?;
+        let home = self.registry.slot(own)?;
+        self.registry
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.host == home.host && slot.folder_key == home.folder_key)
+            .filter_map(|(index, slot)| {
+                let id = SlotId(index);
+                let (session, conn) = self.live_agent(id)?;
+                (self.reader(&session) == Some(conn)).then_some(((id != own, slot.ordinal), conn))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, conn)| conn)
+    }
+
     /// Sends `ask` for the files of `session` to agent `conn`, which finds
     /// them in its own project folder. A link queue that is full or gone
     /// fails the read at once ([`Self::read_failed`]).
@@ -4313,7 +4336,12 @@ impl Slots {
             return Err(Unavailable::Nested);
         }
         if entry.ended {
-            return Err(Unavailable::Ended);
+            let conn = self.folder_reader(entry).ok_or(Unavailable::Ended)?;
+            return if entry.transcript_path.is_empty() {
+                Err(Unavailable::NoTranscript)
+            } else {
+                Ok(conn)
+            };
         }
         let bound = entry.agent.and_then(|conn| self.conns.get(&conn));
         if !bound.is_some_and(|bound| !bound.leaving && bound.session == session) {
@@ -22033,6 +22061,197 @@ again"
         let ended = notice(&mut brief(&mut slots, View::Brief, 3, Some("aaaa")));
         assert!(ended.ends_with(&format!("claude --resume {A}")), "{ended}");
         assert!(from_hub.try_recv().is_err(), "nothing more was asked");
+    }
+
+    /// A reading agent registered as `register` says.
+    fn connect_reader_as(
+        slots: &mut Slots,
+        conn: u64,
+        register: Register,
+    ) -> mpsc::Receiver<HubMsg> {
+        let (to_agent, from_hub) = mpsc::channel(16);
+        slots.on_agent(AgentEvent::Registered {
+            conn,
+            register,
+            to_agent,
+        });
+        from_hub
+    }
+
+    /// The session the next read in `from_hub` asks about.
+    fn asked_about(from_hub: &mut mpsc::Receiver<HubMsg>) -> Option<String> {
+        match from_hub.try_recv() {
+            Ok(HubMsg::SessionRead { session_id, .. }) => Some(session_id),
+            _ => None,
+        }
+    }
+
+    const ENDED_JSONL: &str =
+        include_str!("../../../transcript/tests/fixtures/tool_use_result.jsonl");
+
+    fn ended_brief() -> String {
+        transcript::render_brief(transcript::last_prompts(&transcript::parse(ENDED_JSONL), 3))
+    }
+
+    /// TASK-100: a session that took the ended one's slot reads it.
+    #[tokio::test]
+    async fn an_ended_session_is_read_by_the_running_session_of_its_folder() {
+        use commands::View;
+        let dir = TempDir::new("slots-ended-read");
+        let file_a = parent_file(&dir, A, ENDED_JSONL);
+        let file_b = parent_file(&dir, B, "");
+        let mut slots = stalled_slots(&dir, options());
+        slots.on_hook(&start_in(A, 10, &file_a));
+        let _a = connect_reader(&mut slots, 1, A);
+        slots.on_hook(&end(A, 10));
+        slots.on_hook(&start_in(B, 20, &file_b));
+        assert_eq!(
+            slots.registry.sessions[A].slot,
+            slots.registry.sessions[B].slot
+        );
+        let mut from_hub = connect_reader_as(&mut slots, 2, reads_register(B, Some(20)));
+        // Answered from the files like `cctg agent`; B's own file is empty,
+        // so the brief is A's.
+        let mut answered = brief(&mut slots, View::Brief, 3, Some("aaaa"));
+        assert_eq!(answer_reads(&mut slots, 2, &mut from_hub, &dir), 1);
+        match answered.try_recv() {
+            Ok(Prepared::Transcript(reply)) => assert_eq!(reply.body, ended_brief()),
+            other => panic!("{other:?}"),
+        }
+        // (e) The folder's agent finds no file of the ended session.
+        std::fs::remove_file(&file_a).unwrap();
+        let mut answered = brief(&mut slots, View::Brief, 3, Some("aaaa"));
+        assert_eq!(answer_reads(&mut slots, 2, &mut from_hub, &dir), 1);
+        assert!(notice(&mut answered).contains("не найден"));
+        // (g) The folder's running session ends too: nobody to ask.
+        slots.on_hook(&end(B, 20));
+        let ended = notice(&mut brief(&mut slots, View::Brief, 3, Some("aaaa")));
+        assert!(ended.ends_with(&format!("claude --resume {A}")), "{ended}");
+        assert!(from_hub.try_recv().is_err());
+    }
+
+    /// TASK-100: with the own slot empty a `#2` reads; with both, the own
+    /// slot's agent does, and the `#2` again once that one is gone.
+    #[tokio::test]
+    async fn an_ended_sessions_own_slot_reads_first_then_the_next_ordinal() {
+        use commands::View;
+        const C: &str = "cccccccc-0000-4000-8000-000000000003";
+        let dir = TempDir::new("slots-ended-order");
+        let file_a = parent_file(&dir, A, ENDED_JSONL);
+        let mut slots = stalled_slots(&dir, options());
+        slots.on_hook(&start_in(A, 10, &file_a));
+        slots.on_hook(&start_in(B, 20, &parent_file(&dir, B, "")));
+        assert_ne!(
+            slots.registry.sessions[A].slot,
+            slots.registry.sessions[B].slot
+        );
+        let mut from_b = connect_reader_as(&mut slots, 2, reads_register(B, Some(20)));
+        slots.on_hook(&end(A, 10));
+        // (b) The own slot has no running session: `#2` reads.
+        let _answered = brief(&mut slots, View::Brief, 3, Some("aaaa"));
+        assert_eq!(asked_about(&mut from_b).as_deref(), Some(A));
+        // (f) A new session takes the own slot: its agent reads.
+        slots.on_hook(&start_in(C, 30, &parent_file(&dir, C, "")));
+        assert_eq!(
+            slots.registry.sessions[A].slot,
+            slots.registry.sessions[C].slot
+        );
+        let mut from_c = connect_reader_as(&mut slots, 3, reads_register(C, Some(30)));
+        let _answered = brief(&mut slots, View::Brief, 3, Some("aaaa"));
+        assert_eq!(asked_about(&mut from_c).as_deref(), Some(A));
+        assert!(from_b.try_recv().is_err());
+        // Its link closes: `#2` reads again.
+        slots.on_agent(AgentEvent::Disconnected { conn: 3 });
+        let _answered = brief(&mut slots, View::Brief, 3, Some("aaaa"));
+        assert_eq!(asked_about(&mut from_b).as_deref(), Some(A));
+    }
+
+    /// TASK-100: with the own slot empty and two other slots running, the
+    /// lower ordinal reads, not the slot that comes first in the registry.
+    #[tokio::test]
+    async fn an_ended_session_is_read_by_the_lowest_other_ordinal() {
+        use commands::View;
+        const C: &str = "cccccccc-0000-4000-8000-000000000003";
+        let dir = TempDir::new("slots-ended-ordinal");
+        let file_a = parent_file(&dir, A, ENDED_JSONL);
+        let mut slots = stalled_slots(&dir, options());
+        slots.on_hook(&start_in(A, 10, &file_a));
+        slots.on_hook(&start_in(B, 20, &parent_file(&dir, B, "")));
+        slots.on_hook(&start_in(C, 30, &parent_file(&dir, C, "")));
+        let slot_b = slots.registry.sessions[B].slot.unwrap();
+        let slot_c = slots.registry.sessions[C].slot.unwrap();
+        assert!(slot_b.0 < slot_c.0);
+        // Registry order need not follow ordinals: the earlier slot is `#3`.
+        let ordinal_b = slots.registry.slots[slot_b.0].ordinal;
+        let ordinal_c = slots.registry.slots[slot_c.0].ordinal;
+        assert!(ordinal_b < ordinal_c);
+        slots.registry.slots[slot_b.0].ordinal = ordinal_c;
+        slots.registry.slots[slot_c.0].ordinal = ordinal_b;
+        let mut from_b = connect_reader_as(&mut slots, 2, reads_register(B, Some(20)));
+        let mut from_c = connect_reader_as(&mut slots, 3, reads_register(C, Some(30)));
+        slots.on_hook(&end(A, 10));
+        let _answered = brief(&mut slots, View::Brief, 3, Some("aaaa"));
+        assert_eq!(asked_about(&mut from_c).as_deref(), Some(A));
+        assert!(from_b.try_recv().is_err());
+    }
+
+    /// TASK-100: only a reader of the same host and folder reads an ended
+    /// session; one without session reads does not count.
+    #[tokio::test]
+    async fn an_ended_session_is_not_read_from_another_host_folder_or_an_old_agent() {
+        use commands::View;
+        let resume = format!("claude --resume {A}");
+        for case in ["other host", "other folder", "old agent"] {
+            let dir = TempDir::new("slots-ended-foreign");
+            let file_a = parent_file(&dir, A, ENDED_JSONL);
+            let mut slots = stalled_slots(&dir, options());
+            slots.on_hook(&start_in(A, 10, &file_a));
+            slots.on_hook(&end(A, 10));
+            let mut post = start_in(B, 20, &parent_file(&dir, B, ""));
+            let mut register = reads_register(B, Some(20));
+            match case {
+                "other host" => {
+                    post.host = "other".into();
+                    register.host = "other".into();
+                }
+                "other folder" => {
+                    post.cwd = r"C:\Work\Elsewhere".into();
+                    register.cwd = r"C:\Work\Elsewhere".into();
+                }
+                _ => register.session_reads = false,
+            }
+            slots.on_hook(&post);
+            let mut from_b = connect_reader_as(&mut slots, 2, register);
+            assert!(
+                slots
+                    .live_agent(slots.registry.sessions[B].slot.unwrap())
+                    .is_some(),
+                "{case}"
+            );
+            let ended = notice(&mut brief(&mut slots, View::Brief, 3, Some("aaaa")));
+            assert!(ended.ends_with(&resume), "{case}: {ended}");
+            assert!(from_b.try_recv().is_err(), "{case}");
+        }
+    }
+
+    /// TASK-100: an ended session no hook named a transcript of.
+    #[tokio::test]
+    async fn an_ended_session_without_a_transcript_says_so() {
+        use commands::View;
+        let dir = TempDir::new("slots-ended-no-path");
+        let mut slots = stalled_slots(&dir, options());
+        slots.on_hook(&start(A, 10));
+        slots.on_hook(&end(A, 10));
+        slots.on_hook(&start_in(B, 20, &parent_file(&dir, B, "")));
+        let mut from_b = connect_reader_as(&mut slots, 2, reads_register(B, Some(20)));
+        let Prepared::Notice(want) = commands::unavailable(Unavailable::NoTranscript, A) else {
+            panic!();
+        };
+        assert_eq!(
+            notice(&mut brief(&mut slots, View::Brief, 3, Some("aaaa"))),
+            want
+        );
+        assert!(from_b.try_recv().is_err());
     }
 
     #[tokio::test]

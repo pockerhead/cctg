@@ -1,8 +1,9 @@
 //! Agent side of session reads (TASK-034): the hub never opens a file of
 //! the machine a session runs on. It asks the session's agent with
 //! `session_read` and gets `session_answer`s: a rendered `/brief` or `/full`,
-//! the first ai-title, the `Agent` calls of the transcript, or the finished
-//! text of a subagent block.
+//! the first ai-title, the `Agent` calls of the transcript, the finished
+//! text of a subagent block, or a page of the transcript's neutral items
+//! (TASK-100).
 //!
 //! Only files of the agent's own project folder are opened
 //! ([`tail::OwnProject`]: the `projects/<project>` folder of its claude
@@ -20,7 +21,8 @@
 //! Every answer fits in one link line: texts go in pieces of at most
 //! [`PIECE`] bytes (six times that when every byte is escaped still stays
 //! under `wire::MAX_LINE`), `Agent` calls in batches of at most
-//! [`MAX_CALLS_WEIGHT`]. Nothing here logs a path or a text.
+//! [`MAX_CALLS_WEIGHT`], items in pages of at most
+//! [`crate::tail::MAX_PAGE_BYTES`]. Nothing here logs a path or a text.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -73,6 +75,11 @@ pub fn answer(
         SessionAsk::Render { view, prompts } => render(project, session_id, view, prompts),
         SessionAsk::Title { from } => vec![title(project, session_id, from)],
         SessionAsk::Calls { from } => vec![calls(project, session_id, from)],
+        SessionAsk::Items { from } => vec![SessionAnswer::Items(crate::tail::read_items(
+            Some(project),
+            session_id,
+            from,
+        ))],
         SessionAsk::Subagent {
             agent_id,
             agent_type,
@@ -801,5 +808,33 @@ mod tests {
         assert!(std::path::Path::new(&elsewhere).exists());
         let got = text(&ask(&dir, SESSION, block(AGENT, "Final.")));
         assert_eq!(got, format!("↳ agent {AGENT}\nFinal."));
+    }
+
+    #[test]
+    fn items_of_any_session_of_the_own_folder_are_served_and_others_are_missing() {
+        let dir = TempDir::new("reads-items");
+        transcript(&dir, SESSION, "");
+        // Another session of the own folder (an ended one): its items.
+        transcript(&dir, OTHER, PARENT);
+        let items = |session: &str| match &ask(&dir, session, SessionAsk::Items { from: 0 })[..] {
+            [SessionAnswer::Items(page)] => page.clone(),
+            other => panic!("{other:?}"),
+        };
+        let page = items(OTHER);
+        assert!(!page.missing && !page.reset && !page.more);
+        assert_eq!(page.items, transcript::claude::items(PARENT));
+        assert!(!page.items.is_empty());
+        // No file of that id, and a session of another project folder.
+        assert!(items("5e551017-0000-4000-8000-000000000009").missing);
+        let foreign = root(&dir).join("C--other");
+        std::fs::create_dir_all(&foreign).unwrap();
+        let third = "5e551017-0000-4000-8000-000000000003";
+        std::fs::write(foreign.join(format!("{third}.jsonl")), PARENT).unwrap();
+        assert!(items(third).missing);
+        // No own folder at all: refused.
+        assert_eq!(
+            answer(None, OTHER, SessionAsk::Items { from: 0 }),
+            [SessionAnswer::Refused]
+        );
     }
 }

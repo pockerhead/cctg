@@ -6,7 +6,8 @@
 //! reads what it is asked, complete lines only: a last line without its
 //! newline may still be being written and is left for the next read. Each
 //! line becomes its [`transcript::stream_events`]; lines without events are
-//! passed over but still move `to`.
+//! passed over but still move `to`. [`read_items`] reads the same lines
+//! into a page of neutral items (TASK-100) for a `session_read`.
 //!
 //! Only a transcript in the agent's own project folder is opened
 //! ([`OwnProject`]: `<CLAUDE_CONFIG_DIR|~/.claude>/projects/<project>` of
@@ -285,6 +286,49 @@ pub fn read_chunk(project: Option<&OwnProject>, session_id: &str, from: Option<u
     if file.seek(SeekFrom::Start(start)).is_err() {
         return empty(false, false);
     }
+    let caps = Caps {
+        weight: MAX_CHUNK_TEXT,
+    };
+    let map = |line: &str, _| {
+        transcript::stream_events(line)
+            .into_iter()
+            .filter_map(item)
+            .collect()
+    };
+    let (taken, pos, more) = read_lines(file, start, len, caps, map, item_len);
+    let lines = taken
+        .into_iter()
+        .map(|(end, items)| StreamLine { end, items })
+        .collect();
+    AgentMsg::TranscriptChunk {
+        session_id: session_id.to_owned(),
+        from: start,
+        to: pos,
+        lines,
+        missing: false,
+        more,
+        reset: false,
+    }
+}
+
+/// What one read may take: the line, byte and item caps are shared
+/// ([`MAX_CHUNK_LINES`], [`MAX_CHUNK_BYTES`], [`MAX_CHUNK_ITEMS`]); the
+/// weight cap is the reader's own.
+struct Caps {
+    weight: usize,
+}
+
+/// Complete lines from `start` (the file already seeked there): for each
+/// line with items its end and items, the end of the lines looked at, and
+/// whether more lines wait. `map` gets a line and the offset of its start.
+fn read_lines<T>(
+    file: File,
+    start: u64,
+    len: u64,
+    caps: Caps,
+    mut map: impl FnMut(&str, u64) -> Vec<T>,
+    weight: impl Fn(&T) -> usize,
+) -> (Vec<(u64, Vec<T>)>, u64, bool) {
     let mut reader = BufReader::new(file);
     let mut pos = start;
     let mut lines = Vec::new();
@@ -295,7 +339,7 @@ pub fn read_chunk(project: Option<&OwnProject>, session_id: &str, from: Option<u
         if pos - start >= MAX_CHUNK_BYTES
             || lines.len() >= MAX_CHUNK_LINES
             || count >= MAX_CHUNK_ITEMS
-            || text >= MAX_CHUNK_TEXT
+            || text >= caps.weight
         {
             break pos < len;
         }
@@ -317,13 +361,10 @@ pub fn read_chunk(project: Option<&OwnProject>, session_id: &str, from: Option<u
                 None => break false,
             }
         }
-        let mut items: Vec<StreamItem> = transcript::stream_events(&String::from_utf8_lossy(&line))
-            .into_iter()
-            .filter_map(item)
-            .collect();
-        let weight: usize = items.iter().map(item_len).sum();
+        let mut items = map(&String::from_utf8_lossy(&line), pos);
+        let total: usize = items.iter().map(&weight).sum();
         if !lines.is_empty()
-            && (text + weight > MAX_CHUNK_TEXT || count + items.len() > MAX_CHUNK_ITEMS)
+            && (text + total > caps.weight || count + items.len() > MAX_CHUNK_ITEMS)
         {
             // Does not fit behind the lines already taken: the next read.
             break true;
@@ -331,26 +372,79 @@ pub fn read_chunk(project: Option<&OwnProject>, session_id: &str, from: Option<u
         // Alone, a line keeps only what fits (a record no real session writes).
         let mut kept = 0;
         items.retain(|item| {
-            kept += item_len(item);
-            kept <= MAX_CHUNK_TEXT
+            kept += weight(item);
+            kept <= caps.weight
         });
         items.truncate(MAX_CHUNK_ITEMS);
         pos += read;
         if !items.is_empty() {
-            text += items.iter().map(item_len).sum::<usize>();
+            text += items.iter().map(&weight).sum::<usize>();
             count += items.len();
-            lines.push(StreamLine { end: pos, items });
+            lines.push((pos, items));
         }
     };
-    AgentMsg::TranscriptChunk {
-        session_id: session_id.to_owned(),
-        from: start,
-        to: pos,
-        lines,
-        missing: false,
+    (lines, pos, more)
+}
+
+/// Sum of the encoded JSON lengths of one items page ([`encoded_len`]). The
+/// largest item the adapter makes (64 KiB of text, every byte escaped six
+/// times) is under 400 KiB, so every item fits alone; with the answer's
+/// envelope the link line stays under `wire::MAX_LINE`.
+pub const MAX_PAGE_BYTES: usize = 512 << 10;
+
+/// A forward page of `session_id`'s items ([`transcript::claude::line_items`])
+/// from byte `from` of `<own folder>/<session_id>.jsonl`. Never fails: no
+/// file is `missing`, `from` past the end or inside a line is `reset`.
+pub fn read_items(
+    project: Option<&OwnProject>,
+    session_id: &str,
+    from: u64,
+) -> transcript::ItemPage {
+    let empty = transcript::ItemPage {
+        from,
+        to: from,
+        ..transcript::ItemPage::default()
+    };
+    let Some(mut file) = project.and_then(|project| open_transcript(project, session_id)) else {
+        return transcript::ItemPage {
+            missing: true,
+            ..empty
+        };
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if from > len || !at_line_start(&mut file, from) {
+        return transcript::ItemPage {
+            reset: true,
+            ..empty
+        };
+    }
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return empty;
+    }
+    let caps = Caps {
+        weight: MAX_PAGE_BYTES,
+    };
+    let (lines, to, more) = read_lines(
+        file,
+        from,
+        len,
+        caps,
+        transcript::claude::line_items,
+        encoded_len,
+    );
+    transcript::ItemPage {
+        from,
+        to,
+        items: lines.into_iter().flat_map(|(_, items)| items).collect(),
         more,
         reset: false,
+        missing: false,
     }
+}
+
+/// An item's JSON length plus one for the comma between items.
+fn encoded_len(item: &transcript::Item) -> usize {
+    serde_json::to_vec(item).map_or(MAX_PAGE_BYTES + 1, |bytes| bytes.len() + 1)
 }
 
 /// The transcript `<own folder>/<session_id>.jsonl` of the agent's own
@@ -1110,5 +1204,166 @@ mod tests {
             reads += 1;
         }
         assert!(reads > 1);
+    }
+
+    const STREAM: &str = include_str!("../../transcript/tests/fixtures/stream.jsonl");
+
+    fn items_page(dir: &TempDir, from: u64) -> transcript::ItemPage {
+        read_items(Some(&OwnProject::at(project(dir))), SESSION, from)
+    }
+
+    /// The link line of one items answer.
+    fn answer_line(page: transcript::ItemPage) -> usize {
+        crate::wire::encode(&AgentMsg::SessionAnswer {
+            read_id: u64::MAX,
+            answer: crate::wire::SessionAnswer::Items(page),
+        })
+        .len()
+    }
+
+    #[test]
+    fn items_of_a_missing_torn_or_replaced_file_say_so() {
+        let dir = TempDir::new("tail-items-edges");
+        let page = items_page(&dir, 0);
+        assert!(
+            page.missing && !page.reset && page.items.is_empty(),
+            "{page:?}"
+        );
+        assert!(read_items(None, SESSION, 0).missing);
+        let path = transcript(&dir);
+        let one = prompt("one");
+        let two = prompt("two");
+        append(&path, &one);
+        append(&path, &two[..10]);
+        // The last line is still being written: the page stops before it.
+        let page = items_page(&dir, 0);
+        assert_eq!((page.from, page.to), (0, one.len() as u64));
+        assert!(!page.more && !page.missing && !page.reset);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].body,
+            transcript::ItemBody::UserMessage {
+                text: "one".into(),
+                origin: transcript::Origin::Terminal
+            }
+        );
+        // Inside a line and past the end: read again from 0.
+        let inside = items_page(&dir, 3);
+        assert!(inside.reset && inside.items.is_empty() && inside.to == 3);
+        assert!(items_page(&dir, 10_000).reset);
+        // The file is cut shorter than an offset kept: reset.
+        append(&path, &two[10..]);
+        let whole = items_page(&dir, 0);
+        assert_eq!(whole.to, (one.len() + two.len()) as u64);
+        std::fs::write(&path, &one[..5]).unwrap();
+        assert!(items_page(&dir, whole.to).reset);
+    }
+
+    #[test]
+    fn items_pages_from_the_middle_keep_the_offsets_of_the_whole_file() {
+        let dir = TempDir::new("tail-items-pages");
+        let path = transcript(&dir);
+        let mut one = STREAM.to_owned();
+        if !one.ends_with('\n') {
+            one.push('\n');
+        }
+        let with_items = transcript::claude::items(&one)
+            .iter()
+            .map(|item| item.offset)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert!(with_items > 0);
+        let copies = 2 * MAX_CHUNK_LINES / with_items + 2;
+        let whole = one.repeat(copies);
+        append(&path, &whole);
+        let want = transcript::claude::items(&whole);
+        let mut got = Vec::new();
+        let (mut from, mut pages) = (0, 0);
+        loop {
+            let page = items_page(&dir, from);
+            assert_eq!(page.from, from);
+            assert!(!page.reset && !page.missing);
+            assert!(answer_line(page.clone()) < crate::wire::MAX_LINE);
+            got.extend(page.items);
+            pages += 1;
+            from = page.to;
+            if !page.more {
+                break;
+            }
+        }
+        assert!(pages > 1, "{pages}");
+        assert_eq!(from, whole.len() as u64);
+        assert_eq!(got, want);
+        // From the start of the k-th line: the tail of the same items.
+        let k = whole.split_inclusive('\n').count() / 2 + 1;
+        let start: u64 = whole
+            .split_inclusive('\n')
+            .take(k)
+            .map(|line| line.len() as u64)
+            .sum();
+        let page = items_page(&dir, start);
+        let tail: Vec<_> = want.iter().filter(|item| item.offset >= start).collect();
+        assert!(!page.items.is_empty());
+        assert_eq!(
+            page.items.iter().collect::<Vec<_>>(),
+            tail[..page.items.len()]
+        );
+    }
+
+    #[test]
+    fn the_largest_edit_fits_a_page_and_no_page_outgrows_a_link_line() {
+        let dir = TempDir::new("tail-items-size");
+        let path = transcript(&dir);
+        // An `Edit` whose input is exactly the limit: kept whole, not cut.
+        let input = |pad: usize| {
+            serde_json::json!({
+                "file_path": "a.rs",
+                "old_string": "x".repeat(pad),
+                "new_string": "y",
+            })
+        };
+        let base = input(0).to_string().len();
+        let edit_input = input(transcript::EDIT_INPUT_LIMIT - base);
+        assert_eq!(edit_input.to_string().len(), transcript::EDIT_INPUT_LIMIT);
+        let edit = serde_json::json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "stop_reason": "tool_use", "content": [{
+                "type": "tool_use", "id": "toolu_1", "name": "Edit", "input": edit_input,
+            }]},
+        });
+        append(&path, &format!("{edit}\n"));
+        let page = items_page(&dir, 0);
+        assert_eq!(page.items.len(), 1, "{:?}", page.to);
+        match &page.items[0].body {
+            transcript::ItemBody::ToolCall { cut, diffs, .. } => {
+                assert!(!cut);
+                assert_eq!(diffs.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        let after_edit = page.to;
+        // Three thoughts of 64 KiB, every byte escaped six times: alone,
+        // the line keeps what fits, and the answer stays one link line.
+        let thought = serde_json::json!({ "type": "thinking", "thinking": "\u{1}".repeat(transcript::TEXT_LIMIT) });
+        let thoughts = serde_json::json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": [thought.clone(), thought.clone(), thought] },
+        });
+        append(&path, &format!("{thoughts}\n"));
+        let page = items_page(&dir, after_edit);
+        assert!(
+            !page.items.is_empty() && page.items.len() < 3,
+            "{}",
+            page.items.len()
+        );
+        let line = answer_line(page.clone());
+        assert!(line < crate::wire::MAX_LINE, "{line}");
+        assert!(!page.more);
+        // From the start both lines do not fit together: two pages.
+        let first = items_page(&dir, 0);
+        assert_eq!(
+            (first.items.len(), first.to, first.more),
+            (1, after_edit, true)
+        );
     }
 }

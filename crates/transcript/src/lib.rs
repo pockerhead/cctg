@@ -8,12 +8,18 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+pub mod claude;
+mod item;
 mod markdown;
 mod render;
 mod split;
 mod stream;
 mod subagent;
 
+pub use item::{
+    Diff, EDIT_INPUT_LIMIT, ID_LIMIT, IO_LIMIT, Item, ItemBody, ItemPage, LineItems, NoticeKind,
+    Origin, TEXT_LIMIT, ToolKind,
+};
 pub use markdown::{
     HtmlChunk, HtmlSplit, escape_html, markdown_to_html, rich_markdown, split_markdown_for_telegram,
 };

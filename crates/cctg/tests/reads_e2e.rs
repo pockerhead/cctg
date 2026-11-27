@@ -327,6 +327,17 @@ impl Session {
             parent_claude_pid: None,
         })
     }
+
+    /// [`Self::post`] for another session `id` of the same folder.
+    fn post_as(&self, id: &str, event: HookEvent) -> HookPost {
+        HookPost::new(
+            HOST.into(),
+            id.to_owned(),
+            canonical_cwd(&self.workdir.to_string_lossy()),
+            format!("../cfg/projects/C--qa-w/{id}.jsonl"),
+            event,
+        )
+    }
 }
 
 /// The real `cctg agent` process of the session.
@@ -340,6 +351,11 @@ impl Drop for Agent {
 }
 
 fn start_agent(s: &Session, port: u16) -> Agent {
+    start_agent_as(s, &s.id, port)
+}
+
+/// The agent of another session `id` in `s`'s folder.
+fn start_agent_as(s: &Session, id: &str, port: u16) -> Agent {
     let mut child = common::spawn(
         common::cctg(&s.home)
             .arg("agent")
@@ -347,7 +363,7 @@ fn start_agent(s: &Session, port: u16) -> Agent {
             .env("CCTG_HUB_SECRET", SECRET)
             .env("CCTG_HUB_AGENT_ADDR", format!("127.0.0.1:{port}"))
             .env("CCTG_HOST", HOST)
-            .env("CLAUDE_CODE_SESSION_ID", &s.id)
+            .env("CLAUDE_CODE_SESSION_ID", id)
             .env("CLAUDE_CONFIG_DIR", &s.config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -725,4 +741,75 @@ async fn a_path_the_hub_names_is_never_opened() {
         "{:?}",
         hub.fake.sends()
     );
+}
+
+/// TASK-100: an ended session's transcript comes from the running session
+/// that took its slot, through that session's own agent; once that one ends
+/// too, the notice says how to continue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_session_is_read_by_a_running_session_of_its_folder() {
+    let s = session("sibling", 7);
+    s.write(PARENT);
+    let second = "0a16e2e0-0000-4000-8000-000000000002";
+    std::fs::write(
+        s.project.join(format!("{second}.jsonl")),
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"second session\"}}\n",
+    )
+    .unwrap();
+    let (listener, port) = listener().await;
+    let hub = start_hub(&s.state, listener, Duration::from_secs(20)).await;
+    let fake = hub.fake.clone();
+    let first = start_agent(&s, port);
+    hub.hook(s.start(4242)).await;
+    wait_for("topic", 20, || !fake.names().is_empty()).await;
+    hub.hook(s.post(HookEvent::SessionEnd {
+        reason: None,
+        claude_pid: Some(4242),
+    }))
+    .await;
+    drop(first);
+    // The second session takes the slot; its agent reads the first one.
+    let _second_agent = start_agent_as(&s, second, port);
+    hub.hook(s.post_as(
+        second,
+        HookEvent::SessionStart {
+            source: Some("startup".into()),
+            claude_pid: Some(4343),
+            parent_claude_pid: None,
+        },
+    ))
+    .await;
+    let command = format!("/brief {}", s.id);
+    let brief = render(PARENT, false, 3);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fake.sends().contains(&brief) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the ended brief: {:?}\n{}",
+            fake.sends(),
+            s.report()
+        );
+        hub.command(Some(THREAD), &command);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // The second session ends as well: nobody reads now.
+    hub.hook(s.post_as(
+        second,
+        HookEvent::SessionEnd {
+            reason: None,
+            claude_pid: Some(4343),
+        },
+    ))
+    .await;
+    let resume = format!("claude --resume {}", s.id);
+    let before = fake.sends().len();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fake.sends()[before..]
+        .iter()
+        .any(|text| text.ends_with(&resume))
+    {
+        assert!(Instant::now() < deadline, "{:?}", fake.sends());
+        hub.command(Some(THREAD), &command);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }

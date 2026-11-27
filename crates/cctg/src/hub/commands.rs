@@ -305,7 +305,8 @@ pub fn resolve(registry: &Registry, place: Place, prefix: Option<&str>) -> Resul
 /// Why a session's transcript cannot be had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
-    /// The session ended: its agent is gone.
+    /// The session ended and no running session of its folder on its
+    /// machine has an agent that reads.
     Ended,
     /// A nested run: it never has an agent of its own.
     Nested,
@@ -337,7 +338,7 @@ pub fn unavailable(why: Unavailable, session_id: &str) -> Prepared {
     let short = short_id(session_id);
     Prepared::Notice(match why {
         Unavailable::Ended => format!(
-            "Сессия {short} завершена. Её транскрипт лежит на машине сессии и отдаётся только её запущенным агентом; ответы сессии есть в теме. Чтобы посмотреть транскрипт, продолжите её: claude --resume {session_id}"
+            "Сессия {short} завершена, и в её папке на машине сессии сейчас нет запущенной сессии с агентом cctg, который отдал бы транскрипт; ответы сессии есть в теме. Запустите claude в этой папке или продолжите её: claude --resume {session_id}"
         ),
         Unavailable::Nested => format!(
             "Сессия {short} — вложенный запуск без своего агента, её транскрипт получить не у кого."

@@ -19,7 +19,8 @@
 //! [`Client::self_update`]; `file_start` and the hub's `file_chunk`, see
 //! [`Register::files`]; `file_offer` and the agent's `file_chunk`, see
 //! [`HubMsg::Registered`]; `session_read` and `session_answer`, see
-//! [`Register::session_reads`]; `ping` either way, see
+//! [`Register::session_reads`], whose `items` ask an older agent answers
+//! `unsupported`; `ping` either way, see
 //! [`Register::heartbeat`]; `bound` and `status_line`, see
 //! [`Register::status_lines`]). Any other
 //! new message type or a changed meaning bumps it. Errors never carry the
@@ -422,6 +423,10 @@ pub enum SessionAsk {
     /// `unreadable` when that failed; an agent before it answers
     /// `unsupported`, and the hub cuts the history itself.
     Compress { text: String, limit: u32 },
+    /// The items of the transcript from byte `from`, one forward page;
+    /// answered with one `items`. An agent before TASK-100 answers
+    /// `unsupported`.
+    Items { from: u64 },
     /// An ask of a newer hub.
     #[serde(other)]
     Other,
@@ -474,6 +479,8 @@ pub enum SessionAnswer {
     TooLarge,
     /// An ask this agent does not know.
     Unsupported,
+    /// One page of items (TASK-100).
+    Items(transcript::ItemPage),
     /// An answer of a newer agent.
     #[serde(other)]
     Other,
@@ -2539,6 +2546,49 @@ mod tests {
                 .contains(r#""ask":{"kind":"compress","text":"Анна: да","limit":4000}"#)
         );
         assert_eq!(decode::<HubMsg>(&line), Ok(compress));
+        // TASK-100: an items ask and its page round-trip; an item of a newer
+        // adapter is read as another item.
+        let items = HubMsg::SessionRead {
+            read_id: 4,
+            session_id: "s".into(),
+            ask: SessionAsk::Items { from: 7 },
+        };
+        let line = encode(&items);
+        assert!(String::from_utf8_lossy(&line).contains(r#""ask":{"kind":"items","from":7}"#));
+        assert_eq!(decode::<HubMsg>(&line), Ok(items));
+        let page = transcript::ItemPage {
+            from: 7,
+            to: 90,
+            items: vec![transcript::Item {
+                offset: 7,
+                index: 0,
+                at: Some("2026-11-27T10:00:00.000Z".into()),
+                body: transcript::ItemBody::Notice {
+                    kind: transcript::NoticeKind::Service,
+                    text: "note".into(),
+                },
+            }],
+            more: true,
+            reset: false,
+            missing: false,
+        };
+        let answer = AgentMsg::SessionAnswer {
+            read_id: 4,
+            answer: SessionAnswer::Items(page),
+        };
+        let line = encode(&answer);
+        assert_eq!(decode::<AgentMsg>(&line), Ok(answer));
+        let future = br#"{"v":1,"type":"session_answer","read_id":5,"answer":{"kind":"items","from":0,"to":9,"items":[{"offset":0,"index":0,"body":{"type":"future_x","a":1}}]}}"#;
+        match decode::<AgentMsg>(future) {
+            Ok(AgentMsg::SessionAnswer {
+                answer: SessionAnswer::Items(page),
+                ..
+            }) => {
+                assert_eq!(page.to, 9);
+                assert_eq!(page.items[0].body, transcript::ItemBody::Other);
+            }
+            other => panic!("{other:?}"),
+        }
         // The last piece of a text leaves `more` out.
         let last =
             br#"{"v":1,"type":"session_answer","read_id":2,"answer":{"kind":"text","text":"x"}}"#;

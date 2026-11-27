@@ -242,10 +242,28 @@ fn local_command(line: &str) -> Option<Option<StreamEvent>> {
 /// `<local-command-stdout>` (the output of a local slash command) give a
 /// note with the output as a code block, or nothing when it is blank.
 fn console_record(text: &str) -> Option<Option<StreamEvent>> {
+    console(text).map(|found| {
+        found.map(|record| match record {
+            Console::Shell(command) => StreamEvent::Prompt(format!("! {command}")),
+            Console::Output(output) => StreamEvent::Note(code_block(&output)),
+        })
+    })
+}
+
+/// A terminal console record without its Telegram form.
+pub(crate) enum Console {
+    /// The `!` command typed, trimmed, never empty.
+    Shell(String),
+    /// Its output, or a local command's, as plain text (no ANSI), never empty.
+    Output(String),
+}
+
+/// `None` for a text that is no console record; `Some(None)` for a blank one.
+pub(crate) fn console(text: &str) -> Option<Option<Console>> {
     let text = text.trim();
     if text.starts_with("<bash-input>") {
         let command = inside(text, "bash-input")?.trim();
-        return Some((!command.is_empty()).then(|| StreamEvent::Prompt(format!("! {command}"))));
+        return Some((!command.is_empty()).then(|| Console::Shell(command.to_owned())));
     }
     let parts = if text.starts_with("<bash-stdout>") {
         [inside(text, "bash-stdout"), inside(text, "bash-stderr")]
@@ -264,7 +282,7 @@ fn console_record(text: &str) -> Option<Option<StreamEvent>> {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    Some((!output.is_empty()).then(|| StreamEvent::Note(code_block(&output))))
+    Some((!output.is_empty()).then_some(Console::Output(output)))
 }
 
 /// The text between `<name>` and the next `</name>`.
