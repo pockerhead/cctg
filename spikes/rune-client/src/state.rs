@@ -1,9 +1,12 @@
 //! App state. Every scene starts from `State::init` and changes only fields of it.
 
+use std::collections::HashMap;
+
 use rune::edit::TextEdit;
 use rune::prefs::Prefs;
 use rune::{Live, LiveText, Tx};
-use rune_kit::Kit;
+use rune_kit::diff::{DiffMode, DiffState, FileDiff};
+use rune_kit::{ComboboxState, Kit};
 
 use crate::fixture::{Msg, fixture};
 
@@ -52,6 +55,88 @@ pub struct State {
     pub hud: LiveText,
     /// Hover entries per sheen card: a new value replays that card's one-shot sheen.
     pub sheen: [u32; 3],
+    /// One diff per `Edit` call, by message id (`DiffView` reads it from the state).
+    pub diffs: HashMap<String, DiffState>,
+    /// Bumped when any diff changes mode, so memoised rows rebuild.
+    pub diff_rev: u32,
+    /// The message the keyboard is on in the feed (j/k, arrows).
+    pub cursor: Option<usize>,
+    /// The answer dock: which request is up, which of its buttons Tab enters on, and the log.
+    pub dock: Dock,
+    /// The Ctrl+K command palette (rune-kit `Combobox`: `PopupList` plus its fuzzy ranking).
+    pub palette: ComboboxState,
+    /// What had focus when the palette opened, for commands that move no focus themselves.
+    pub palette_return: Option<String>,
+    /// `g` was pressed: the next key picks a region (`g f`, `g s`).
+    pub g_pending: bool,
+    /// Ctrl+. presses (interrupt the running turn).
+    pub interrupts: u32,
+}
+
+/// Pending requests the answer dock shows one after another: a permission and a question.
+#[derive(Clone, Debug, Default)]
+pub struct Dock {
+    pub request: usize,
+    pub selected: usize,
+    pub answers: Vec<String>,
+}
+
+pub struct Request {
+    pub tool: &'static str,
+    pub what: &'static str,
+    /// Empty for a permission (Allow / Deny), else the options of a question (1-9).
+    pub options: &'static [&'static str],
+}
+
+pub const REQUESTS: &[Request] = &[
+    Request {
+        tool: "Bash",
+        what: "cargo test -p hub slots",
+        options: &[],
+    },
+    Request {
+        tool: "AskUserQuestion",
+        what: "Which slot takes the new session?",
+        options: &["#1 (ended)", "#2 (new)", "#3 (new)"],
+    },
+    Request {
+        tool: "Edit",
+        what: "crates/hub/src/slots.rs",
+        options: &[],
+    },
+];
+
+impl Dock {
+    pub fn current(&self) -> &'static Request {
+        &REQUESTS[self.request % REQUESTS.len()]
+    }
+
+    /// Answers the current request and brings up the next one.
+    pub fn answer(&mut self, answer: String) {
+        let r = self.current();
+        self.answers.push(format!("{}: {answer}", r.tool));
+        self.request += 1;
+        self.selected = 0;
+    }
+}
+
+/// The diffs for the `Edit` calls of `msgs`. Odd edits start split, even ones unified, so one
+/// screen shows both; the palette's "Diff: toggle split" flips them all.
+pub fn diffs_for(msgs: &[Msg]) -> HashMap<String, DiffState> {
+    let mut out = HashMap::new();
+    for m in msgs {
+        for call in &m.tools {
+            if let Some(e) = &call.edit {
+                let mut d = DiffState::new(vec![FileDiff::from_texts(&e.path, &e.old, &e.new)]);
+                d.set_wrap(true);
+                if out.len() % 2 == 1 {
+                    d.set_mode(DiffMode::Split);
+                }
+                out.insert(m.id.clone(), d);
+            }
+        }
+    }
+    out
 }
 
 /// Restart-mode persistence (Q1): `detail`, `selected_session` and the conversation's scroll
@@ -107,8 +192,17 @@ impl State {
             .get::<usize>(SESSION_KEY)
             .unwrap_or(1)
             .min(SESSIONS.len() - 1);
+        let msgs = fixture(DEFAULT_N, SEED);
         State {
-            msgs: fixture(DEFAULT_N, SEED),
+            diffs: diffs_for(&msgs),
+            diff_rev: 0,
+            cursor: None,
+            dock: Dock::default(),
+            palette: ComboboxState::default(),
+            palette_return: None,
+            g_pending: false,
+            interrupts: 0,
+            msgs,
             selected_session,
             detail,
             // Off the window until the pointer first moves: no light at rest, as in the prototype.
@@ -123,6 +217,24 @@ impl State {
             hud: LiveText::new(""),
             sheen: [0; 3],
         }
+    }
+
+    /// Replaces the conversation (scenes `list-500` / `list-5000`) with its diffs.
+    pub fn set_msgs(&mut self, msgs: Vec<Msg>) {
+        self.diffs = diffs_for(&msgs);
+        self.msgs = msgs;
+        self.cursor = None;
+    }
+
+    /// Flips every diff between unified and split.
+    pub fn toggle_diff_mode(&mut self) {
+        for d in self.diffs.values_mut() {
+            d.set_mode(match d.mode() {
+                DiffMode::Unified => DiffMode::Split,
+                DiffMode::Split => DiffMode::Unified,
+            });
+        }
+        self.diff_rev = self.diff_rev.wrapping_add(1);
     }
 
     pub fn set_detail(&mut self, detail: Detail) {

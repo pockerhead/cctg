@@ -1,11 +1,14 @@
 //! Wide layout: rail, sessions, conversation, inspector. Narrow: conversation and bottom tabs.
 
 use rune::tok::type_;
-use rune::{El, Transition, col, el, row, text};
+use rune::{El, Transition, Tx, col, el, row, text};
+use rune_kit::{Combobox, ComboboxOption, Placement};
 
 use super::Tokens;
 use super::composer::composer;
+use super::dock::dock;
 use super::list::conversation;
+use crate::keys;
 use crate::state::{Detail, SESSIONS, State};
 
 /// Matte glass: blurs what is drawn behind it (the stage), as the prototype's
@@ -81,20 +84,25 @@ fn rail(t: &Tokens) -> El {
     rail
 }
 
+/// One Tab stop (a focus group entered at the selected session); `keys::sessions` moves the
+/// selection with Up/Down or j/k and opens it with Enter.
 fn sessions(s: &State, t: &Tokens) -> El {
-    let mut list = panel(t)
-        .key("sessions")
-        .w(240.0)
-        .h_full()
-        .padding(10.0)
+    let mut list = col()
+        .key(keys::SESSIONS_LIST)
+        .role("listbox")
+        .w_full()
         .gap(4.0)
-        .child(text("Sessions").font(type_::TITLE).color(t.text).pb(6.0));
+        .focus_group()
+        .on_key(keys::sessions);
     for (i, name) in SESSIONS.iter().enumerate() {
         let selected = i == s.selected_session;
         list = list.child(
             row()
-                .key(format!("session-{i}"))
-                .role("button")
+                .key(keys::session_key(i))
+                .role("option")
+                .focusable(true)
+                .focus_selected(selected)
+                .focus_ring(2.0, 1.0, t.accent)
                 .w_full()
                 .h(34.0)
                 .px(10.0)
@@ -119,10 +127,53 @@ fn sessions(s: &State, t: &Tokens) -> El {
                 .on_press(move |s: &mut State| s.select_session(i)),
         );
     }
-    list
+    panel(t)
+        .key("sessions")
+        .w(240.0)
+        .h_full()
+        .padding(10.0)
+        .gap(4.0)
+        .child(text("Sessions").font(type_::TITLE).color(t.text).pb(6.0))
+        .child(list)
 }
 
-fn header(s: &State, t: &Tokens) -> El {
+/// The Ctrl+K palette: a rune-kit `Combobox` (its search field, fuzzy ranking and `PopupList`)
+/// whose trigger is the header's Commands button. Ctrl+K opens it through its state
+/// (`keys::global`); typing filters, arrows move, Enter runs, Escape closes.
+fn palette(s: &State, t: &Tokens, layer: &mut Vec<El>) -> El {
+    let options: Vec<ComboboxOption> = keys::commands()
+        .into_iter()
+        .map(|(id, label, keys)| ComboboxOption {
+            detail: keys,
+            ..ComboboxOption::new(id, label)
+        })
+        .collect();
+    let trigger = el()
+        .key("palette-trigger")
+        .role("button")
+        .tab_index(-1)
+        .h(28.0)
+        .px(10.0)
+        .center()
+        .radius(8.0)
+        .fill(t.raised)
+        .child(
+            text(format!("{} Commands", rune::Chord::parse("mod+k").map(|c| c.label()).unwrap_or_default()))
+                .font(type_::LABEL)
+                .color(t.muted),
+        );
+    Combobox::new("palette", &s.palette, &options, |s: &mut State| &mut s.palette)
+        .label("Commands")
+        .search_placeholder("Type a command")
+        .width(360.0)
+        .max_height(320.0)
+        .placement(Placement::BottomEnd)
+        .trigger(trigger)
+        .on_choose(|s: &mut State, id: &str, tx: &mut Tx| keys::choose(s, id, tx))
+        .build(&s.kit, layer)
+}
+
+fn header(s: &State, t: &Tokens, layer: &mut Vec<El>) -> El {
     let (label, next) = match s.detail {
         Detail::Brief => ("brief", Detail::Full),
         Detail::Full => ("full", Detail::Brief),
@@ -141,8 +192,20 @@ fn header(s: &State, t: &Tokens) -> El {
                 .grow(1.0),
         )
         .child(
+            text(if s.interrupts > 0 {
+                format!("interrupted ×{}", s.interrupts)
+            } else {
+                String::new()
+            })
+            .key("status")
+            .font(type_::LABEL)
+            .color(t.muted),
+        )
+        .child(palette(s, t, layer))
+        .child(
             el().key("detail-toggle")
                 .role("button")
+                .tab_index(-1)
                 .h(28.0)
                 .px(10.0)
                 .center()
@@ -153,15 +216,16 @@ fn header(s: &State, t: &Tokens) -> El {
         )
 }
 
-fn main_panel(s: &State, t: &Tokens) -> El {
+fn main_panel(s: &State, t: &Tokens, layer: &mut Vec<El>) -> El {
     panel(t)
         .key("main")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
-        .child(header(s, t))
-        .child(conversation(s))
+        .child(header(s, t, layer))
+        .child(conversation(s, t))
+        .child(dock(s, t))
         .child(composer(s, t))
 }
 
@@ -185,7 +249,7 @@ fn inspector(s: &State, t: &Tokens) -> El {
         .child(sheen_card(s, t, 2, "slot #1 · live".into(), t.live))
 }
 
-pub(super) fn wide(s: &State, t: &Tokens) -> El {
+pub(super) fn wide(s: &State, t: &Tokens, layer: &mut Vec<El>) -> El {
     row()
         .key("shell")
         .w_full()
@@ -194,7 +258,7 @@ pub(super) fn wide(s: &State, t: &Tokens) -> El {
         .gap(12.0)
         .child(rail(t))
         .child(sessions(s, t))
-        .child(main_panel(s, t))
+        .child(main_panel(s, t, layer))
         .child(inspector(s, t))
 }
 
@@ -217,13 +281,13 @@ fn tabs(t: &Tokens) -> El {
     tabs
 }
 
-pub(super) fn narrow(s: &State, t: &Tokens) -> El {
+pub(super) fn narrow(s: &State, t: &Tokens, layer: &mut Vec<El>) -> El {
     col()
         .key("shell")
         .w_full()
         .h_full()
         .padding(6.0)
         .gap(6.0)
-        .child(main_panel(s, t))
+        .child(main_panel(s, t, layer))
         .child(panel(t).w_full().child(tabs(t)))
 }

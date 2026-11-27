@@ -3,6 +3,7 @@
 // the binary; view code reached through the lib crate never patches.
 
 pub mod fixture;
+pub mod keys;
 pub mod stage;
 pub mod state;
 pub mod view;
@@ -44,8 +45,19 @@ pub const SCENES: &[Scene] = &[
     ("full", |s| s.detail = Detail::Full),
     ("narrow-360", |_| {}),
     ("glass", |s| s.detail = Detail::Full),
-    ("list-500", |s| s.msgs = fixture(500, SEED)),
-    ("list-5000", |s| s.msgs = fixture(5000, SEED)),
+    ("list-500", |s| s.set_msgs(fixture(500, SEED))),
+    ("list-5000", |s| s.set_msgs(fixture(5000, SEED))),
+    // Criterion 10b: a rich message, an edit's diff and fenced code at the bottom of the feed.
+    ("rich", |s| {
+        s.detail = Detail::Full;
+        // The last two edits (one unified, one split: modes alternate) and the last rich
+        // message, in that order at the end.
+        let mut picked: Vec<usize> = s.msgs.iter().enumerate().rev().filter(|(_, m)| m.kind == Kind::Edit).map(|(i, _)| i).take(2).collect();
+        picked.extend(s.msgs.iter().rposition(|m| m.kind == Kind::Rich));
+        picked.sort_unstable();
+        let moved: Vec<_> = picked.iter().rev().map(|&i| s.msgs.remove(i)).collect();
+        s.msgs.extend(moved.into_iter().rev());
+    }),
 ];
 
 /// A scene's function by name (tests apply scenes to a headless runtime's state).
@@ -63,6 +75,7 @@ pub fn spec() -> AppSpec<State> {
         fonts: FONTS,
         families: FAMILIES,
         poll: Some(state::poll),
+        on_key: Some(keys::on_key),
         ..AppSpec::new("cctg rune spike", (1280.0, 800.0), State::init, view::view)
     }
 }

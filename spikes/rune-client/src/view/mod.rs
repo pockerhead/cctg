@@ -2,6 +2,7 @@
 
 mod composer;
 mod detail;
+mod dock;
 mod list;
 mod shell;
 
@@ -102,10 +103,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 tx.live_only();
             },
         );
+    // Overlay contents (the command palette) mount above everything (`rune_kit::root`).
+    let mut layer = Vec::new();
     let shell = if narrow {
-        shell::narrow(s, &t)
+        shell::narrow(s, &t, &mut layer)
     } else {
-        shell::wide(s, &t)
+        shell::wide(s, &t, &mut layer)
     };
     let root = col()
         .key("root")
@@ -116,5 +119,5 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // headless renders draw the root's fill instead.
     #[cfg(target_os = "macos")]
     let root = root.system_material(rune::SystemMaterial::Sidebar);
-    root.child(stage).child(shell).child(hud(s, &t))
+    rune_kit::root(root.child(stage).child(shell).child(hud(s, &t)), layer)
 }

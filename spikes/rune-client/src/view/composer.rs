@@ -10,6 +10,7 @@ use crate::state::State;
 pub(super) fn composer(s: &State, t: &Tokens) -> El {
     let field = text_input(&s.draft, type_::BODY)
         .key("composer")
+        .focus_ring(2.0, 1.0, t.accent)
         .label("Message")
         .placeholder("Message", t.muted)
         .color(t.text)
@@ -21,9 +22,11 @@ pub(super) fn composer(s: &State, t: &Tokens) -> El {
         .radius(10.0)
         .fill(t.raised)
         .on_edit(|s: &mut State| &mut s.draft)
+        .on_input_key(crate::keys::composer)
         .on_submit(|s: &mut State, tx: &mut Tx| s.send(tx));
     let copy = el()
         .key("copy-last")
+        .tab_index(-1)
         .role("button")
         .h(40.0)
         .px(10.0)

@@ -288,6 +288,7 @@ fn copy_inside_message() {
         .find(|e| {
             e.text.as_deref().is_some_and(|t| {
                 t.chars().count() > 12
+                    && !t.starts_with(char::is_whitespace)
                     && t.split_whitespace()
                         .next()
                         .is_some_and(|w| w.chars().count() >= 4)
@@ -438,4 +439,381 @@ fn sheen_on_hover_entry() {
     settle(&mut rt, 2);
     assert_eq!(rt.state.sheen[0], 2);
     assert!(find(&rt, "sheen-0-2").is_some());
+}
+
+// Criterion 10a: the client without a mouse.
+
+/// The key of the focused element and whether it shows its keyboard ring (`:focus-visible`).
+fn focused(rt: &Runtime<State>) -> Option<(String, bool)> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.focused && !e.exiting)
+        .map(|e| (e.key.unwrap_or(e.path), e.focus_visible))
+}
+
+fn focused_key(rt: &Runtime<State>) -> String {
+    focused(rt).map(|(k, _)| k).unwrap_or_default()
+}
+
+fn press(rt: &mut Runtime<State>, k: Key, mods: Mods) {
+    rt.key(key(k, mods));
+    rt.frame(DT);
+    rt.frame(DT);
+}
+
+fn typed(rt: &mut Runtime<State>, s: &str) {
+    press(rt, Key::Text(s.into()), Mods::default());
+}
+
+/// The platform's primary modifier: a `Mods` with `cmd` alone is Cmd on macOS and Ctrl
+/// elsewhere, as a `Chord`'s `mod` (`rune_edit::held`).
+fn primary() -> Mods {
+    Mods {
+        cmd: true,
+        ..Mods::default()
+    }
+}
+
+fn shift() -> Mods {
+    Mods {
+        shift: true,
+        ..Mods::default()
+    }
+}
+
+#[test]
+fn tab_cycles_regions() {
+    let mut rt = runtime((1280.0, 800.0), &[]);
+    assert_eq!(focused(&rt), None);
+    let order = ["session-1", "conversation", "dock-0", "composer"];
+    for round in 0..2 {
+        for want in order {
+            press(&mut rt, Key::Tab, Mods::default());
+            assert_eq!(
+                focused(&rt),
+                Some((want.to_string(), true)),
+                "Tab, round {round}"
+            );
+        }
+    }
+    for want in ["dock-0", "conversation", "session-1", "composer"] {
+        press(&mut rt, Key::Tab, shift());
+        assert_eq!(focused(&rt), Some((want.to_string(), true)), "Shift-Tab");
+    }
+}
+
+#[test]
+fn session_list_keys() {
+    let mut rt = runtime((1280.0, 800.0), &[]);
+    press(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&rt), "session-1");
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(
+        (rt.state.selected_session, focused_key(&rt).as_str()),
+        (2, "session-2")
+    );
+    typed(&mut rt, "j");
+    typed(&mut rt, "j");
+    assert_eq!(rt.state.selected_session, 4);
+    typed(&mut rt, "j");
+    assert_eq!(rt.state.selected_session, 0, "wraps");
+    typed(&mut rt, "k");
+    press(&mut rt, Key::Up, Mods::default());
+    assert_eq!(
+        (rt.state.selected_session, focused_key(&rt).as_str()),
+        (3, "session-3")
+    );
+    // Enter opens the session: the feed takes focus with the cursor on the last message.
+    press(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(focused_key(&rt), "conversation");
+    assert_eq!(rt.state.cursor, Some(rt.state.msgs.len() - 1));
+    let header = find(&rt, "header").expect("header");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.path.starts_with(&header.path) && e.text.as_deref() == Some("dotfiles")),
+        "the header names the opened session"
+    );
+    // Shift-Tab goes back to the selected session's row.
+    press(&mut rt, Key::Tab, shift());
+    assert_eq!(focused_key(&rt), "session-3");
+}
+
+#[test]
+fn feed_cursor_keys() {
+    let mut rt = runtime((1280.0, 800.0), &[]);
+    press(&mut rt, Key::Tab, Mods::default());
+    press(&mut rt, Key::Enter, Mods::default());
+    let n = rt.state.msgs.len();
+    for _ in 0..30 {
+        typed(&mut rt, "k");
+    }
+    press(&mut rt, Key::Up, Mods::default());
+    let at = n - 1 - 31;
+    assert_eq!(rt.state.cursor, Some(at));
+    settle(&mut rt, 20);
+    // The cursor's row is scrolled into view and draws the cursor bar.
+    let id = format!("msg-{}", rt.state.msgs[at].id);
+    let row = rect(&rt, &id);
+    let view = rect(&rt, "conversation");
+    assert!(
+        row[1] < view[1] + view[3] && row[1] + row[3] > view[1],
+        "{id} {row:?} outside {view:?}"
+    );
+    assert!(
+        keyed(&rt, "cursor").iter().any(|e| e.path.contains(&id)),
+        "cursor bar on {id}"
+    );
+    typed(&mut rt, "j");
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.cursor, Some(at + 2));
+    // Escape goes back to the session list.
+    press(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(focused_key(&rt), "session-1");
+}
+
+#[test]
+fn dock_keys() {
+    let mut rt = runtime((1280.0, 800.0), &[]);
+    for _ in 0..3 {
+        press(&mut rt, Key::Tab, Mods::default());
+    }
+    assert_eq!(focused_key(&rt), "dock-0");
+    // Arrows rove the dock's buttons (a focus group): one Tab stop, two buttons.
+    press(&mut rt, Key::Right, Mods::default());
+    assert_eq!(focused_key(&rt), "dock-1");
+    typed(&mut rt, "a");
+    assert_eq!(rt.state.dock.answers, ["Bash: allow"]);
+    // The next request is a question: digits pick its options.
+    assert_eq!(rt.state.dock.current().tool, "AskUserQuestion");
+    assert!(find(&rt, "dock-2").is_some(), "three options");
+    typed(&mut rt, "2");
+    typed(&mut rt, "d");
+    assert_eq!(
+        rt.state.dock.answers,
+        ["Bash: allow", "AskUserQuestion: #2 (new)", "Edit: deny"]
+    );
+    assert_eq!(focused_key(&rt), "dock-0", "focus stays in the dock");
+    // Escape leaves the dock for the feed.
+    press(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(focused_key(&rt), "conversation");
+}
+
+#[test]
+fn global_shortcuts() {
+    let mut rt = runtime((1280.0, 800.0), &[]);
+    // Nothing focused: the window's on_key hears them.
+    typed(&mut rt, "/");
+    assert_eq!(focused(&rt), Some(("composer".into(), true)));
+    // In the composer "/" and "g" are text, and Escape goes to the feed.
+    typed(&mut rt, "/");
+    typed(&mut rt, "g");
+    assert_eq!(rt.state.draft.text, "/g");
+    press(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(focused_key(&rt), "conversation");
+    typed(&mut rt, "g");
+    typed(&mut rt, "s");
+    assert_eq!(focused_key(&rt), "session-1");
+    typed(&mut rt, "g");
+    typed(&mut rt, "f");
+    assert_eq!(focused_key(&rt), "conversation");
+    // Ctrl+. (Cmd+. on macOS) interrupts, also from inside the composer.
+    press(&mut rt, Key::Command('.'), primary());
+    typed(&mut rt, "/");
+    press(&mut rt, Key::Command('.'), primary());
+    assert_eq!(rt.state.interrupts, 2);
+    assert_eq!(
+        find(&rt, "status").and_then(|e| e.text).as_deref(),
+        Some("interrupted ×2")
+    );
+}
+
+/// Palette rows top to bottom.
+fn palette_rows(rt: &Runtime<State>) -> Vec<String> {
+    let mut rows = keyed(rt, "palette-option-");
+    rows.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
+    rows.into_iter()
+        .map(|e| e.key.unwrap()["palette-option-".len()..].to_string())
+        .collect()
+}
+
+#[test]
+fn palette_fuzzy() {
+    let mut rt = runtime((1280.0, 800.0), &[]);
+    press(&mut rt, Key::Command('k'), primary());
+    assert!(rt.state.palette.is_open());
+    settle(&mut rt, 10);
+    let all = palette_rows(&rt);
+    assert!(all.len() >= 8, "palette rows {all:?}");
+    // rune-kit's fuzzy ranking: subsequence, contiguous runs and word starts first.
+    for (query, first) in [
+        ("dif", "diff-mode"),
+        ("intr", "interrupt"),
+        ("gts", "sessions"),
+    ] {
+        press(&mut rt, Key::Command('a'), primary());
+        typed(&mut rt, query);
+        settle(&mut rt, 5);
+        let rows = palette_rows(&rt);
+        eprintln!("palette {query:?}: {rows:?}");
+        assert_eq!(
+            rows.first().map(String::as_str),
+            Some(first),
+            "{query}: {rows:?}"
+        );
+        assert!(rows.len() < all.len(), "{query} filters");
+    }
+    // Down then Up comes back to the first row; Enter runs it and closes the palette.
+    press(&mut rt, Key::Down, Mods::default());
+    press(&mut rt, Key::Up, Mods::default());
+    press(&mut rt, Key::Enter, Mods::default());
+    settle(&mut rt, 10);
+    assert!(!rt.state.palette.is_open());
+    assert_eq!(focused_key(&rt), "session-1", "Go to sessions ran");
+    // Escape closes it without running anything.
+    press(&mut rt, Key::Command('k'), primary());
+    typed(&mut rt, "diff");
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.palette.is_open());
+    assert_eq!(rt.state.diff_rev, 0);
+}
+
+#[test]
+fn chords_follow_platform() {
+    use rune::{Chord, KeyPlatform};
+    let k = Chord::parse("mod+k").unwrap();
+    assert_eq!(k.label_on(KeyPlatform::Mac), "⌘K");
+    assert_eq!(k.label_on(KeyPlatform::Windows), "Ctrl+K");
+    assert_eq!(k.label_on(KeyPlatform::Linux), "Ctrl+K");
+    let ev = |ctrl: bool, logo: bool| {
+        key(
+            Key::Command('k'),
+            Mods {
+                cmd: true,
+                ctrl,
+                logo,
+                ..Mods::default()
+            },
+        )
+    };
+    // As each build reports them: Ctrl+K off macOS, Cmd+K on macOS.
+    if cfg!(target_os = "macos") {
+        assert!(k.matches_on(&ev(false, true), KeyPlatform::Mac));
+        assert!(!k.matches_on(&ev(true, true), KeyPlatform::Mac));
+    } else {
+        assert!(k.matches_on(&ev(true, false), KeyPlatform::Windows));
+        assert!(!k.matches_on(&ev(true, true), KeyPlatform::Windows));
+    }
+    assert_eq!(
+        Chord::parse("mod+.").unwrap().label_on(KeyPlatform::Mac),
+        "⌘."
+    );
+}
+
+// Criterion 10b: rich rendering inside the 5000-message list.
+
+#[test]
+fn rich_rendering() {
+    use rune_client::fixture::Kind;
+    use rune_kit::diff::DiffMode;
+    let rt = runtime((1280.0, 800.0), &["rich"]);
+    let n = rt.state.msgs.len();
+    let tail = &rt.state.msgs[n - 3..];
+    let edits: Vec<_> = tail.iter().filter(|m| m.kind == Kind::Edit).collect();
+    assert_eq!(edits.len(), 2);
+    let modes: Vec<_> = edits.iter().map(|m| rt.state.diffs[&m.id].mode()).collect();
+    assert!(
+        modes.contains(&DiffMode::Unified) && modes.contains(&DiffMode::Split),
+        "{modes:?}"
+    );
+    let elements = rt.elements();
+    for m in &edits {
+        // Word-level change: the changed `let free = ...` line pairs with its old one.
+        let file = &rt.state.diffs[&m.id].files()[0];
+        assert!(
+            file.hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|l| !l.changes.is_empty() && l.pair.is_some()),
+            "{}: no word-level change",
+            m.id
+        );
+        let key = format!("diff-{}", m.id);
+        let view = rect(&rt, &key);
+        assert!(view[3] > 100.0, "{key} drawn {view:?}");
+        assert!(
+            elements.iter().any(|e| e.path.contains(&key)
+                && e.text.as_deref().is_some_and(|t| t.contains("or_else"))),
+            "{key} shows the new line"
+        );
+    }
+    // GFM: heading, task list, quote, nested list, table, by their drawn text.
+    let rich = tail.iter().find(|m| m.kind == Kind::Rich).unwrap();
+    let row = format!("msg-{}", rich.id);
+    let texts: Vec<String> = elements
+        .iter()
+        .filter(|e| e.path.contains(&row))
+        .filter_map(|e| e.text.clone())
+        .collect();
+    let has = |needle: &str| texts.iter().any(|t| t.contains(needle));
+    for needle in [
+        "Slot reuse, plan",
+        "A topic is a slot",
+        "buffer",
+        "rename on",
+        "lang",
+        "status",
+    ] {
+        assert!(has(needle), "rich message lacks {needle:?}: {texts:?}");
+    }
+    // Every fence language the fixture uses is lexed by rune-highlights (via rune-kit syntax).
+    for lang in [
+        "rust",
+        "json",
+        "python",
+        "typescript",
+        "go",
+        "swift",
+        "bash",
+        "sql",
+        "yaml",
+    ] {
+        let spans = rune_kit::syntax::highlight(Some(lang), "let x = \"a\"; // c\nfn f() {}\n");
+        assert!(!spans.is_empty(), "{lang}: no highlight spans");
+    }
+}
+
+#[test]
+fn diff_mode_toggles_from_the_palette() {
+    let mut rt = runtime((1280.0, 800.0), &["rich"]);
+    let before: Vec<_> = rt
+        .state
+        .diffs
+        .iter()
+        .map(|(k, d)| (k.clone(), d.mode()))
+        .collect();
+    press(&mut rt, Key::Command('k'), primary());
+    typed(&mut rt, "split");
+    press(&mut rt, Key::Enter, Mods::default());
+    settle(&mut rt, 10);
+    assert_eq!(rt.state.diff_rev, 1);
+    for (id, mode) in before {
+        assert_ne!(rt.state.diffs[&id].mode(), mode, "{id} flipped");
+    }
+    // Nothing had focus: nothing has it after the command, so "/" is the shortcut, not text.
+    assert_eq!(focused(&rt), None);
+    typed(&mut rt, "/");
+    assert_eq!(
+        (focused_key(&rt).as_str(), rt.state.draft.text.as_str()),
+        ("composer", "")
+    );
+    // From the feed, a command that moves no focus hands it back to the feed.
+    press(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(focused_key(&rt), "conversation");
+    press(&mut rt, Key::Command('k'), primary());
+    typed(&mut rt, "split");
+    press(&mut rt, Key::Enter, Mods::default());
+    settle(&mut rt, 5);
+    assert_eq!(rt.state.diff_rev, 2);
+    assert_eq!(focused_key(&rt), "conversation");
 }
