@@ -144,10 +144,11 @@ pub fn diffs_for(msgs: &[Msg]) -> HashMap<String, DiffState> {
 /// read it.
 pub struct Persist {
     pub prefs: Prefs,
-    /// Scroll offset last seen by `poll`, when it was first seen, and the one saved.
+    /// Scroll offset last seen by `poll`, when it was first seen, and the one saved (`None`
+    /// until the file holds one; 0.0, the top of the list, is a real value).
     seen: f32,
     since: f64,
-    saved: f32,
+    saved: Option<f32>,
 }
 
 const DETAIL_KEY: &str = "detail";
@@ -163,20 +164,18 @@ impl Persist {
         };
         #[cfg(target_arch = "wasm32")]
         let prefs = Prefs::memory();
-        let saved = prefs.get::<f32>(SCROLL_KEY).unwrap_or(0.0);
+        let saved = prefs.get::<f32>(SCROLL_KEY);
         Persist {
             prefs,
-            seen: saved,
+            // NaN: the first offset `poll` sees counts as a move and waits 0.5 s like any other.
+            seen: f32::NAN,
             since: 0.0,
             saved,
         }
     }
 
     pub fn saved_scroll(&self) -> Option<f32> {
-        self.prefs
-            .is_persistent()
-            .then_some(self.saved)
-            .filter(|y| *y > 0.0)
+        self.saved.filter(|_| self.prefs.is_persistent())
     }
 }
 
@@ -278,9 +277,9 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         p.seen = y;
         p.since = t;
         tx.wake_at(t + 0.5);
-    } else if t - p.since >= 0.5 && y != p.saved {
+    } else if t - p.since >= 0.5 && p.saved != Some(y) {
         let _ = p.prefs.set(SCROLL_KEY, &y);
-        p.saved = y;
+        p.saved = Some(y);
     }
     false
 }

@@ -78,7 +78,7 @@ def main():
         m = f"{statistics.median(mems) / 2**20:.1f}" if mems else "-"
         lines.append(f"| {n} | {p95:.3f} | {sp95:.3f} | {m} |")
         if n == "5000":
-            verdict = sp95 <= THRESHOLD_MS and p95 <= THRESHOLD_MS
+            verdict = sp95 <= THRESHOLD_MS
     lines += ["", f"Q3 threshold: p95 scroll frame CPU at 5000 <= {THRESHOLD_MS} ms: {'PASS' if verdict else 'FAIL'}", ""]
     Path(out).write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
