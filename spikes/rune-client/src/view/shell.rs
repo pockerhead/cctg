@@ -1,15 +1,63 @@
 //! Wide layout: rail, sessions, conversation, inspector. Narrow: conversation and bottom tabs.
 
 use rune::tok::type_;
-use rune::{El, col, el, row, text};
+use rune::{El, Transition, col, el, row, text};
 
 use super::Tokens;
 use super::composer::composer;
 use super::list::conversation;
 use crate::state::{Detail, SESSIONS, State};
 
+/// Matte glass: blurs what is drawn behind it (the stage), as the prototype's
+/// `backdrop-filter: blur(22px)`, then its translucent fill and a hairline edge. No ancestor of a
+/// panel has opacity below 1, so the backdrop is the whole frame behind it.
 fn panel(t: &Tokens) -> El {
-    col().fill(t.panel).border(1.0, t.line).radius(14.0)
+    col()
+        .backdrop_blur(22.0)
+        .fill(t.panel)
+        .border(1.0, t.line)
+        .radius(14.0)
+}
+
+/// A card outside any scroll viewport with a one-shot sheen: every hover entry bumps
+/// `State::sheen[i]`, which keys a new strip that slides across once and rests clipped past the
+/// right edge. Rows of the conversation never get this (it commits on hover).
+fn sheen_card(s: &State, t: &Tokens, i: usize, label: String, color: rune::color::Color) -> El {
+    let n = s.sheen[i];
+    let mut card = el()
+        .key(format!("card-{i}"))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .center_y()
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(t.raised)
+        .border(1.0, t.line)
+        .child(text(label).font(type_::BODY).color(color))
+        .on_hover_change(move |s: &mut State, hovered: bool, _: &mut rune::Tx| {
+            if hovered {
+                s.sheen[i] = s.sheen[i].wrapping_add(1);
+            }
+        });
+    if n > 0 {
+        card = card.child(
+            el().key(format!("sheen-{i}-{n}"))
+                .absolute(260.0, 0.0)
+                .size(48.0, 34.0)
+                .fill(rune::color::Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.10,
+                })
+                .transition(Transition::asymmetric(
+                    Transition::offset(-330.0, 0.0),
+                    Transition::none(),
+                )),
+        );
+    }
+    card
 }
 
 fn rail(t: &Tokens) -> El {
@@ -126,17 +174,15 @@ fn inspector(s: &State, t: &Tokens) -> El {
         .padding(12.0)
         .gap(8.0)
         .child(text("Session").font(type_::TITLE).color(t.text))
-        .child(
-            text(format!("{} messages", s.msgs.len()))
-                .font(type_::BODY)
-                .color(t.muted),
-        )
-        .child(
-            text(format!("{tools} tool calls"))
-                .font(type_::BODY)
-                .color(t.muted),
-        )
-        .child(text("slot #1 · live").font(type_::BODY).color(t.live))
+        .child(sheen_card(
+            s,
+            t,
+            0,
+            format!("{} messages", s.msgs.len()),
+            t.muted,
+        ))
+        .child(sheen_card(s, t, 1, format!("{tools} tool calls"), t.muted))
+        .child(sheen_card(s, t, 2, "slot #1 · live".into(), t.live))
 }
 
 pub(super) fn wide(s: &State, t: &Tokens) -> El {

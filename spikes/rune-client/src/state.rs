@@ -2,7 +2,7 @@
 
 use rune::edit::TextEdit;
 use rune::prefs::Prefs;
-use rune::{Live, Tx};
+use rune::{Live, LiveText, Tx};
 use rune_kit::Kit;
 
 use crate::fixture::{Msg, fixture};
@@ -46,6 +46,12 @@ pub struct State {
     pub sent: Vec<String>,
     pub kit: Kit,
     pub persist: Persist,
+    /// GPU backend of the stage's device, set by the compositor on its first frame there.
+    pub backend: String,
+    /// The frame counter in the corner (`fps · backend`), written by `App::on_frame_drawn`.
+    pub hud: LiveText,
+    /// Hover entries per sheen card: a new value replays that card's one-shot sheen.
+    pub sheen: [u32; 3],
 }
 
 /// Restart-mode persistence (Q1): `detail`, `selected_session` and the conversation's scroll
@@ -105,13 +111,17 @@ impl State {
             msgs: fixture(DEFAULT_N, SEED),
             selected_session,
             detail,
-            pointer: Live::new([0.0, 0.0]),
+            // Off the window until the pointer first moves: no light at rest, as in the prototype.
+            pointer: Live::new([-10_000.0, -10_000.0]),
             ring: Ring::default(),
             scroll_y: Live::new(0.0),
             draft: TextEdit::new(""),
             sent: Vec::new(),
             kit: Kit::neutral(true),
             persist,
+            backend: String::new(),
+            hud: LiveText::new(""),
+            sheen: [0; 3],
         }
     }
 

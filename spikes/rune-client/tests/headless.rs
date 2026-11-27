@@ -1,7 +1,7 @@
 //! Criteria 2-4 (and the motion rules of 9) checked on a headless runtime: no window, no GPU.
 
 use rune::{App, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
-use rune_client::stage::{FLAG_LIGHT, FLAG_RING, RING_SECONDS, frame_params};
+use rune_client::stage::{FLAG_LIGHT, FLAG_RING, RING_SECONDS, STAGE, frame_params, slot_data};
 use rune_client::state::State;
 use rune_client::{scene, spec};
 
@@ -376,4 +376,66 @@ fn brief_vs_full() {
             );
         }
     }
+}
+
+/// TASK_FINAL items 11 and 12: with an active OS backdrop the root drops its base fill and the
+/// stage slot asks the shader for translucent light only; without one (headless default, web,
+/// fallbacks) the root keeps the dark base and the stage draws its placeholder desktop.
+#[test]
+fn window_backdrop_paths() {
+    use rune::WindowBackdrop;
+    let stage_data = |rt: &Runtime<State>| rt.effect_slot(STAGE).expect("stage slot").data;
+    let root_alpha = |rt: &Runtime<State>| find(rt, "root").expect("root").fill.a;
+
+    let mut rt = runtime((1280.0, 800.0), &["glass"]);
+    assert_eq!(stage_data(&rt), slot_data(false));
+    assert_eq!(root_alpha(&rt), 1.0, "no backdrop: opaque dark base");
+    let panels = keyed(&rt, "")
+        .into_iter()
+        .filter(|e| ["rail", "sessions", "main", "inspector"].contains(&e.key.as_deref().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(panels.len(), 4);
+    assert!(
+        panels.iter().all(|p| p.backdrop_blur > 0.0),
+        "glass panels blur"
+    );
+
+    for backdrop in [WindowBackdrop::Acrylic, WindowBackdrop::Blur] {
+        rt.set_window_backdrop_supported(backdrop, true);
+        rt.set_window_backdrop(backdrop);
+        settle(&mut rt, 2);
+        assert_eq!(
+            stage_data(&rt),
+            slot_data(true),
+            "{backdrop:?}: translucent stage"
+        );
+        let a = root_alpha(&rt);
+        match backdrop {
+            WindowBackdrop::Blur => assert!(a > 0.0 && a < 1.0, "Blur keeps a tint: {a}"),
+            _ => assert_eq!(a, 0.0, "Acrylic: DWM tints, no fill"),
+        }
+    }
+
+    rt.set_window_backdrop(WindowBackdrop::None);
+    settle(&mut rt, 2);
+    assert_eq!(stage_data(&rt), slot_data(false), "back to the placeholder");
+    assert_eq!(root_alpha(&rt), 1.0);
+}
+
+/// One-shot sheen: a hover entry keys a new strip; leaving and entering again replaces it.
+#[test]
+fn sheen_on_hover_entry() {
+    let mut rt = runtime((1280.0, 800.0), &["glass"]);
+    assert!(keyed(&rt, "sheen-").is_empty());
+    let card = center(rect(&rt, "card-0"));
+    rt.pointer_move(card.0, card.1);
+    settle(&mut rt, 2);
+    assert_eq!(rt.state.sheen[0], 1);
+    assert!(find(&rt, "sheen-0-1").is_some());
+    rt.pointer_move(card.0, card.1 + 200.0);
+    settle(&mut rt, 2);
+    rt.pointer_move(card.0, card.1);
+    settle(&mut rt, 2);
+    assert_eq!(rt.state.sheen[0], 2);
+    assert!(find(&rt, "sheen-0-2").is_some());
 }

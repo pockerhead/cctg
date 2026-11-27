@@ -6,7 +6,7 @@ mod list;
 mod shell;
 
 use rune::color::{Color, hex};
-use rune::{Cx, El, PointerButton, PointerEvent, Tx, col, effect};
+use rune::{Cx, El, PointerButton, PointerEvent, Tx, WindowBackdrop, col, effect, text};
 
 use crate::stage::STAGE;
 use crate::state::State;
@@ -48,11 +48,46 @@ pub(crate) fn tokens() -> Tokens {
     }
 }
 
+/// Whether the OS shows the real desktop blurred through the window (TASK_FINAL item 11): an
+/// active `WindowBackdrop` (Windows 11 Acrylic, Wayland Blur), or on macOS a live window, where
+/// the root's `system_material` is the backdrop and rune reports `WindowBackdrop::None`. Headless,
+/// web and every fallback say false, and the stage then draws its own placeholder desktop under
+/// a matte base (item 12).
+fn os_backdrop_live(cx: &Cx<State>) -> bool {
+    #[cfg(target_os = "macos")]
+    if rune::tooling::headless_run().is_none() {
+        return true;
+    }
+    cx.window_backdrop().is_active()
+}
+
+/// The root's own fill: the dark base without an OS backdrop, none over Acrylic (DWM tints it),
+/// a translucent tint over Wayland's untinted blur.
+fn root_fill(t: &Tokens, backdrop: WindowBackdrop, live: bool) -> Color {
+    match backdrop {
+        WindowBackdrop::Blur => t.bg.alpha(0.55),
+        _ if live => t.bg.alpha(0.0),
+        _ => t.bg,
+    }
+}
+
+fn hud(s: &State, t: &Tokens) -> El {
+    text("")
+        .live_text(&s.hud)
+        .key("hud")
+        .font(rune::tok::type_::LABEL)
+        .color(t.muted)
+        .pin(None, Some(4.0), Some(8.0), None)
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tokens();
     let narrow = cx.layout_with("root", |r| r[2] < NARROW).unwrap_or(false);
+    let backdrop = cx.window_backdrop();
+    let live = os_backdrop_live(cx);
     let stage = effect(STAGE)
         .key("stage")
+        .effect_data(crate::stage::slot_data(live))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -72,11 +107,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         shell::wide(s, &t)
     };
-    col()
+    let root = col()
         .key("root")
         .w_full()
         .h_full()
-        .fill(t.bg)
-        .child(stage)
-        .child(shell)
+        .fill(root_fill(&t, backdrop, live));
+    // macOS: the native material behind the root is the frosted desktop; opaque windows and
+    // headless renders draw the root's fill instead.
+    #[cfg(target_os = "macos")]
+    let root = root.system_material(rune::SystemMaterial::Sidebar);
+    root.child(stage).child(shell).child(hud(s, &t))
 }
