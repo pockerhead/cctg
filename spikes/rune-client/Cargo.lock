@@ -2979,6 +2979,7 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

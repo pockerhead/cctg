@@ -74,9 +74,19 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let [x, y, w, h] = PET;
     let fill = if s.over {
-        Color { r: 0.35, g: 0.85, b: 0.75, a: 0.95 }
+        Color {
+            r: 0.35,
+            g: 0.85,
+            b: 0.75,
+            a: 0.95,
+        }
     } else {
-        Color { r: 0.25, g: 0.55, b: 0.95, a: 0.85 }
+        Color {
+            r: 0.25,
+            g: 0.55,
+            b: 0.95,
+            a: 0.85,
+        }
     };
     // The root has no fill: everything outside the pet stays at alpha 0.
     el().w_full().h_full().child(
@@ -96,7 +106,15 @@ fn headless_args() -> bool {
     std::env::args().any(|a| {
         matches!(
             a.as_str(),
-            "--snap" | "--trace" | "--tree" | "--frames" | "--strip" | "--first-pixels" | "--list-scenes" | "--list-windows" | "--script"
+            "--snap"
+                | "--trace"
+                | "--tree"
+                | "--frames"
+                | "--strip"
+                | "--first-pixels"
+                | "--list-scenes"
+                | "--list-windows"
+                | "--script"
         )
     })
 }
@@ -121,14 +139,19 @@ fn main() {
             poll: Some(poll),
             min_size: Some((0.0, 0.0)),
             // The window's state is supplied below; this one only backs tools that ask the spec.
-            ..AppSpec::new("cctg overlay spike", WINDOW, || State {
-                origin: (0, 0),
-                scale: 1.0,
-                windowed: false,
-                over: false,
-                clicks: 0,
-                window: Arc::default(),
-            }, view)
+            ..AppSpec::new(
+                "cctg overlay spike",
+                WINDOW,
+                || State {
+                    origin: (0, 0),
+                    scale: 1.0,
+                    windowed: false,
+                    over: false,
+                    clicks: 0,
+                    window: Arc::default(),
+                },
+                view,
+            )
         };
         // Explicit fields, no preset: in claude-tyan the overlay preset's physical size left
         // the window opaque white on Windows.
@@ -142,11 +165,16 @@ fn main() {
             position: Some(origin),
             ..Default::default()
         };
-        vec![WindowSpec::new("overlay", spec).state(state).options(options).on_created(move |handle| {
-            if let Ok(mut w) = window.lock() {
-                *w = Some(handle);
-            }
-        })]
+        vec![
+            WindowSpec::new("overlay", spec)
+                .state(state)
+                .options(options)
+                .on_created(move |handle| {
+                    if let Ok(mut w) = window.lock() {
+                        *w = Some(handle);
+                    }
+                }),
+        ]
     });
 }
 
