@@ -409,8 +409,8 @@ use crate::files;
 use crate::wire::{
     AgentMsg, Answered, Behavior, Client, CommandOutcome, ConsoleKey, FileChunk, FileKind,
     FileOutcome, FilePart, HookEvent, HookPost, HubMsg, MAX_ALBUM, PermissionPost,
-    PermissionRequest, QUESTION_TOOL, SandboxOutcome, SandboxState, SessionAnswer, SessionAsk,
-    StreamItem, StreamLine, UpdateOutcome,
+    PermissionRequest, QUESTION_TOOL, Role, SandboxOutcome, SandboxState, SessionAnswer,
+    SessionAsk, StreamItem, StreamLine, UpdateOutcome,
 };
 
 /// The longest text one session read may bring, as the agent sends at most
@@ -13558,6 +13558,7 @@ impl Slots {
                     joined: files::date(entry.joined),
                     seen,
                     confirm: armed == Some(id),
+                    frontend: entry.role == Role::Frontend,
                 })
             })
             .collect();
@@ -13568,12 +13569,14 @@ impl Slots {
     }
 
     /// A devices press of owner `owner` (TASK-074); `on_menu`: it was on
-    /// their current menu. The page to show and the answer.
+    /// their current menu; `display_name`: theirs, for a client (TASK-097).
+    /// The page to show and the answer.
     fn press_devices(
         &mut self,
         owner: PrivateChat,
         press: MenuPress,
         on_menu: bool,
+        display_name: Option<&str>,
     ) -> (Page, String) {
         let Some(devices) = self.options.devices.clone() else {
             return (Page::Sessions(0), menu::ANSWER_UNCHANGED.to_owned());
@@ -13637,6 +13640,22 @@ impl Slots {
                     "Строка установки придёт ниже".to_owned()
                 } else {
                     "Код сделать не вышло, попробуйте /join".to_owned()
+                }
+            }
+            MenuPress::FrontendAdd => {
+                let asked = self.options.roster.as_ref().is_some_and(|roster| {
+                    roster
+                        .send(roster::Input::JoinFrontend {
+                            owner,
+                            name: display_name.map(str::to_owned),
+                        })
+                        .is_ok()
+                });
+                if asked {
+                    info!("frontend link asked from the menu");
+                    "Ссылка для клиента придёт ниже".to_owned()
+                } else {
+                    "Ссылку сделать не вышло, попробуйте /join client".to_owned()
                 }
             }
             _ => String::new(),
@@ -14324,7 +14343,10 @@ impl Slots {
             MenuPress::Hub => (Page::Hub, String::new()),
             MenuPress::DeviceRevoke { .. }
             | MenuPress::DeviceRevokeConfirm { .. }
-            | MenuPress::DeviceAdd => self.press_devices(chat, press, on_menu),
+            | MenuPress::DeviceAdd
+            | MenuPress::FrontendAdd => {
+                self.press_devices(chat, press, on_menu, input.display_name.as_deref())
+            }
             MenuPress::CleanupDays(_)
             | MenuPress::Cleanup { .. }
             | MenuPress::CleanupConfirm { .. } => self.press_hub(chat, press, on_menu),
@@ -39409,11 +39431,32 @@ again"
             Ok(roster::Input::Join(owner)) if owner == owner_chat()
         ));
         // Without a roster worker the button says so.
+        // TASK-097: 🖥 asks the roster for a client link of the owner, named
+        // as Telegram shows them.
+        slots.on_control(menu_press(MENU, "menu:fa"));
+        assert_eq!(
+            callback_answers(&all_work(&mut work)),
+            [Some("Ссылка для клиента придёт ниже".to_owned())]
+        );
+        match roster_rx.try_recv() {
+            Ok(roster::Input::JoinFrontend { owner, name }) => {
+                assert_eq!(owner, owner_chat());
+                assert_eq!(name.as_deref(), Some(SHARER));
+            }
+            other => panic!("{other:?}"),
+        }
         slots.options.roster = None;
         slots.on_control(menu_press(MENU, "menu:da"));
         assert_eq!(
             callback_answers(&all_work(&mut work)),
             [Some("Код сделать не вышло, попробуйте /join".to_owned())]
+        );
+        slots.on_control(menu_press(MENU, "menu:fa"));
+        assert_eq!(
+            callback_answers(&all_work(&mut work)),
+            [Some(
+                "Ссылку сделать не вышло, попробуйте /join client".to_owned()
+            )]
         );
     }
 
@@ -39440,6 +39483,7 @@ again"
             "menu:dr:00000001",
             "menu:drc:00000001",
             "menu:da",
+            "menu:fa",
             "menu:hb",
             "menu:hd:0",
             "menu:hx:0:1:1",

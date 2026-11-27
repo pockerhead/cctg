@@ -16,6 +16,7 @@ pub mod mirror;
 pub mod offset;
 pub mod people;
 pub mod permissions;
+pub mod qr;
 pub mod questions;
 pub mod registry;
 pub mod roster;

@@ -13,6 +13,8 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sy
 base64 = "0.23"
 clap.workspace = true
 dotenvy.workspace = true
+# QR of the frontend join link (TASK-097). No dependencies of its own.
+qrcodegen = "1.8"
 reqwest.workspace = true
 # TLS of the agent link and the hook endpoint (TASK-035). Both already in the
 # lock file through reqwest, with the same aws-lc-rs provider.

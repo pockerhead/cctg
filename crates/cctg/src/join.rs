@@ -18,7 +18,7 @@ use crate::device::{self, ConfigProblem, DEVICE_ENV, DeviceConfig};
 use crate::hub::config::SECRET_VAR;
 use crate::hub::devices::secret_device_id;
 use crate::tls::HubAddr;
-use crate::wire::{JOIN_PATH, JoinAnswer, JoinPost, Secret, VERSION};
+use crate::wire::{JOIN_PATH, JoinAnswer, JoinPost, Role, Secret, VERSION};
 
 /// The code when it is not an argument (install.sh passes it so).
 pub const CODE_VAR: &str = "CCTG_JOIN_CODE";
@@ -121,6 +121,7 @@ pub async fn join(
         v: VERSION,
         code: code.to_owned(),
         name: config.host.clone(),
+        role: Role::Agent,
     };
     let body = serde_json::to_vec(&post).expect("a join post always serializes");
     let answer = tokio::time::timeout(timeout, exchange(&addr, &body))

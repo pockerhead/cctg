@@ -19,6 +19,13 @@
 //! loses those edits (its codes expire all the same). The user who asked
 //! for the code owns the device it enrolls (TASK-063): its sessions show
 //! in that user's private chat too.
+//!
+//! `/join client` (or `/join frontend`, TASK-097) is an owner's only and
+//! only in their private chat: a frontend code bound to them, inside a
+//! `cctg://join?...` link ([`JoinInfo::frontend_link`]) plus a photo with
+//! the link's QR code. The client trades the code like a device
+//! (`POST /v1/join` with `role: "frontend"`) and is that owner's at once;
+//! the used or expired edit goes to the text, the photo is deleted.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -30,12 +37,18 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use super::api::Document;
 use super::chat::{Chat, MessageKey, PrivateChat};
 use super::config::{Allowlist, PublicAddrs};
-use super::devices::{CODE_TTL, Devices, Listed, MAX_CODES, MintError, SharedState, code_key};
+use super::devices::{
+    CODE_TTL, Devices, Listed, MAX_CODES, MAX_FRONTENDS_PER_OWNER, MintError, SharedState, code_key,
+};
+use super::people;
+use super::qr;
 use super::scheduler::{Op, Outbox, Outcome};
 use super::updates::{CallbackInput, Inbound};
 use crate::tls::CertPin;
+use crate::wire::Role;
 
 const PREFIX: &str = "dev";
 const ASK: &str = "r";
@@ -50,6 +63,13 @@ pub enum Input {
     /// «➕ Добавить устройство» of an owner's menu (TASK-074): a `/join`
     /// answered into their private chat.
     Join(PrivateChat),
+    /// «🖥 Подключить клиент» of an owner's menu (TASK-097): `/join client`
+    /// answered into their private chat; `name` is theirs as Telegram
+    /// shows it.
+    JoinFrontend {
+        owner: PrivateChat,
+        name: Option<String>,
+    },
 }
 
 /// Where the install script of a release is: `<RAW_BASE>/<tag>/install.sh`.
@@ -61,6 +81,29 @@ const HOOK_PORT: u16 = 47292;
 pub const EXPIRED: &str = "Код из этого сообщения истёк. Новый: /join.";
 /// The answer to a member's `/join`, `/devices` or press (TASK-081).
 pub const OWNERS_ONLY: &str = "Подключать и отзывать устройства может только владелец.";
+
+/// The answer to `/join client` outside the owner's private chat.
+pub const FRONTEND_PRIVATE_ONLY: &str =
+    "Ссылка для клиента выдаётся только в личном чате с ботом: клиент будет привязан к вам.";
+/// What the `/join client` message says once its code expired.
+pub const EXPIRED_FRONTEND: &str = "Код клиента из этого сообщения истёк. Новый: /join client.";
+/// The caption of the QR photo under the `/join client` message.
+const QR_CAPTION: &str =
+    "QR-код ссылки выше: отсканируйте его в клиенте. Код одноразовый, 10 минут.";
+
+/// What the `/join client` message says once a client took its code.
+fn used_frontend_text(id: &str, name: &str) -> String {
+    format!(
+        "Код использован: подключён клиент «{name}» ({id}). Отозвать: «💻 Устройства» в меню или /devices."
+    )
+}
+
+/// The answer to `/join client` of an owner with all their clients.
+fn owner_full_text() -> String {
+    format!(
+        "У вас уже {MAX_FRONTENDS_PER_OWNER} клиентов: отзовите один в «💻 Устройства» или /devices."
+    )
+}
 
 /// What the `/join` message says once a device took its code.
 fn used_text(id: &str, name: &str) -> String {
@@ -84,6 +127,18 @@ fn command_name(input: &Inbound) -> Option<&'static str> {
     ["devices", "join"]
         .into_iter()
         .find(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// `/join client` or `/join frontend` (any case): a frontend code, not a
+/// device's.
+fn wants_frontend(input: &Inbound) -> bool {
+    input
+        .text
+        .as_deref()
+        .and_then(|text| text.split_whitespace().nth(1))
+        .is_some_and(|word| {
+            word.eq_ignore_ascii_case("client") || word.eq_ignore_ascii_case("frontend")
+        })
 }
 
 /// `/devices` or `/join` (optionally `@bot`) in General. The same text in a
@@ -115,22 +170,61 @@ impl JoinInfo {
         self.public.is_some() && self.pin.is_some()
     }
 
-    /// The install line with `code`.
-    pub fn line(&self, code: &str) -> String {
-        let tag = self.release.as_deref().unwrap_or("main");
-        let (agent, hook) = match &self.public {
+    /// The agent and hook addresses a new device or client dials.
+    fn addrs(&self) -> (String, String) {
+        match &self.public {
             Some(public) if self.for_other_machines() => {
                 (public.agent.clone(), public.hook.clone())
             }
             _ => (local_addr(self.agent_listen), local_addr(self.hook_listen)),
-        };
+        }
+    }
+
+    /// The certificate's sha256 as lowercase hex without colons.
+    fn pin_hex(&self) -> Option<String> {
+        self.pin
+            .as_ref()
+            .map(|pin| pin.to_string().replace(':', "").to_ascii_lowercase())
+    }
+
+    /// The install line with `code`.
+    pub fn line(&self, code: &str) -> String {
+        let tag = self.release.as_deref().unwrap_or("main");
+        let (agent, hook) = self.addrs();
         let mut args = hub_args(&agent, &hook);
-        if let Some(pin) = &self.pin {
-            let hex = pin.to_string().replace(':', "").to_ascii_lowercase();
+        if let Some(hex) = self.pin_hex() {
             args.push_str(&format!(" --pin {hex}"));
         }
         format!("curl -fsSL {RAW_BASE}/{tag}/install.sh | sh -s -- {args} --join {code}")
     }
+
+    /// The link of a frontend code (TASK-097):
+    /// `cctg://join?v=1&agent=..&hook=..[&pin=..]&code=..`. Both addresses:
+    /// the code is traded on the hook listener, the client's link will be on
+    /// the agent one.
+    pub fn frontend_link(&self, code: &str) -> String {
+        let (agent, hook) = self.addrs();
+        let mut link = format!("cctg://join?v=1&agent={}&hook={}", pct(&agent), pct(&hook));
+        if let Some(hex) = self.pin_hex() {
+            link.push_str(&format!("&pin={hex}"));
+        }
+        link.push_str(&format!("&code={}", pct(code)));
+        link
+    }
+}
+
+/// `value` percent-encoded for a query: RFC 3986 unreserved bytes as they
+/// are, any other one `%XX`.
+fn pct(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 /// A listener as the hub's machine reaches it: a wildcard or loopback
@@ -224,6 +318,28 @@ fn join_message(info: &JoinInfo, code: &str) -> (String, String) {
     (text, html)
 }
 
+/// The `/join client` answer: plain text and its HTML (the link in a code
+/// block, one tap copies it).
+fn frontend_message(info: &JoinInfo, code: &str) -> (String, String) {
+    let link = info.frontend_link(code);
+    let minutes = CODE_TTL.as_secs() / 60;
+    let before = format!(
+        "Подключение десктоп-клиента cctg: вставьте ссылку в клиент или отсканируйте QR-код ниже. Код в ней одноразовый и действует {minutes} минут; клиент будет вашим."
+    );
+    let mut text = format!("{before}\n\n{link}");
+    let mut html = format!(
+        "{}\n\n<pre>{}</pre>",
+        transcript::escape_html(&before),
+        transcript::escape_html(&link)
+    );
+    if !info.for_other_machines() {
+        let note = "Этот hub пускает клиентов только со своей машины: у него нет адреса для других машин или TLS.";
+        text.push_str(&format!("\n\n{note}"));
+        html.push_str(&format!("\n\n{}", transcript::escape_html(note)));
+    }
+    (text, html)
+}
+
 /// A button of this worker.
 pub fn is_callback(input: &CallbackInput) -> bool {
     input.data.as_deref().and_then(parse_callback).is_some()
@@ -254,6 +370,31 @@ fn is_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// A `/join` or `/join client` message whose code is not used yet.
+struct Waiting {
+    message: MessageKey,
+    /// When its code expires.
+    until: Instant,
+    /// Who asked for the code.
+    owner: PrivateChat,
+    /// A frontend code (TASK-097).
+    frontend: bool,
+    /// The QR photo under a frontend code's message.
+    photo: Option<MessageKey>,
+}
+
+impl Waiting {
+    fn new(message: MessageKey, owner: PrivateChat) -> Self {
+        Self {
+            message,
+            until: Instant::now() + CODE_TTL,
+            owner,
+            frontend: false,
+            photo: None,
+        }
+    }
+}
+
 /// Serves `/devices`, its buttons and `/join` until `inputs` closes and
 /// every `/join` message got its used or expired edit.
 pub async fn serve(
@@ -267,11 +408,11 @@ pub async fn serve(
     let mut spent = devices.spent();
     // Code key -> the `/join` message, when its code expires and who asked
     // for it. At most MAX_CODES: minting refuses beyond that.
-    let mut waiting: HashMap<String, (MessageKey, Instant, PrivateChat)> = HashMap::new();
+    let mut waiting: HashMap<String, Waiting> = HashMap::new();
     let mut inputs_open = true;
     let mut spent_open = true;
     while inputs_open || !waiting.is_empty() {
-        let next = waiting.values().map(|&(_, at, _)| at).min();
+        let next = waiting.values().map(|entry| entry.until).min();
         tokio::select! {
             input = inputs.recv(), if inputs_open => match input {
                 None => inputs_open = false,
@@ -294,9 +435,26 @@ pub async fn serve(
                         submit(&outbox, refusal).await;
                         continue;
                     }
+                    if command_name(&input) == Some("join") && wants_frontend(&input) {
+                        // A client is bound to who asked: only their own chat.
+                        if input.chat != Chat::Private(input.sender) {
+                            submit(&outbox, plain(input.chat, FRONTEND_PRIVATE_ONLY.to_owned())).await;
+                        } else if let Some((key, entry)) = on_join_frontend(
+                            &outbox,
+                            &devices,
+                            &join,
+                            input.sender,
+                            input.display_name.clone(),
+                        )
+                        .await
+                        {
+                            waiting.insert(key, entry);
+                        }
+                        continue;
+                    }
                     if command_name(&input) == Some("join") {
                         if let Some((key, message)) = on_join(&outbox, &devices, &join, input.chat).await {
-                            waiting.insert(key, (message, Instant::now() + CODE_TTL, input.sender));
+                            waiting.insert(key, Waiting::new(message, input.sender));
                         }
                         continue;
                     }
@@ -317,7 +475,16 @@ pub async fn serve(
                         continue;
                     }
                     if let Some((key, message)) = on_join(&outbox, &devices, &join, Chat::Private(owner)).await {
-                        waiting.insert(key, (message, Instant::now() + CODE_TTL, owner));
+                        waiting.insert(key, Waiting::new(message, owner));
+                    }
+                }
+                Some(Input::JoinFrontend { owner, name }) => {
+                    // The menu refused a member already.
+                    if !allowlist.is_owner(owner.expose()) {
+                        continue;
+                    }
+                    if let Some((key, entry)) = on_join_frontend(&outbox, &devices, &join, owner, name).await {
+                        waiting.insert(key, entry);
                     }
                 }
                 Some(Input::Press(press)) if !allowlist.is_owner(press.sender.expose()) => {
@@ -331,10 +498,18 @@ pub async fn serve(
             },
             used = spent.recv(), if spent_open => match used {
                 Ok(used) => {
-                    if let Some((message, _, owner)) = waiting.remove(&used.key) {
+                    if let Some(entry) = waiting.remove(&used.key) {
                         info!(device_id = used.id, "join message marked used");
-                        own(&devices, &used.id, owner).await;
-                        edit(&outbox, message, used_text(&used.id, &used.name)).await;
+                        if used.role == Role::Frontend {
+                            // Enrolled with its owner already.
+                            edit(&outbox, entry.message, used_frontend_text(&used.id, &used.name)).await;
+                        } else {
+                            own(&devices, &used.id, entry.owner).await;
+                            edit(&outbox, entry.message, used_text(&used.id, &used.name)).await;
+                        }
+                        if let Some(photo) = entry.photo {
+                            delete(&outbox, photo).await;
+                        }
                     }
                 }
                 // Missed ones get the expiry edit.
@@ -345,12 +520,16 @@ pub async fn serve(
                 let now = Instant::now();
                 let due: Vec<String> = waiting
                     .iter()
-                    .filter(|(_, (_, at, _))| *at <= now)
+                    .filter(|(_, entry)| entry.until <= now)
                     .map(|(key, _)| key.clone())
                     .collect();
                 for key in due {
-                    if let Some((message, _, _)) = waiting.remove(&key) {
-                        edit(&outbox, message, EXPIRED.to_owned()).await;
+                    if let Some(entry) = waiting.remove(&key) {
+                        let text = if entry.frontend { EXPIRED_FRONTEND } else { EXPIRED };
+                        edit(&outbox, entry.message, text.to_owned()).await;
+                        if let Some(photo) = entry.photo {
+                            delete(&outbox, photo).await;
+                        }
                     }
                 }
             }
@@ -385,6 +564,32 @@ async fn edit(outbox: &Outbox, message: MessageKey, text: String) {
     .await;
 }
 
+async fn delete(outbox: &Outbox, message: MessageKey) {
+    submit(
+        outbox,
+        Op::Delete {
+            chat: message.chat,
+            message_id: message.id,
+        },
+    )
+    .await;
+}
+
+/// A plain message of this worker into `chat`.
+fn plain(chat: Chat, text: String) -> Op {
+    Op::Send {
+        chat,
+        thread_id: None,
+        text,
+        html: None,
+        rich: None,
+        reply_markup: None,
+        permission: false,
+        reply_to: None,
+        notify: false,
+    }
+}
+
 /// `/devices@other_bot`.
 fn addressed_elsewhere(text: Option<&str>, bot: Option<&str>) -> bool {
     let target = text
@@ -417,15 +622,7 @@ async fn on_join(
         }
         Err(error) => {
             warn!(%error, "no join code for /join");
-            let text = match error {
-                MintError::Full => format!(
-                    "Уже ждут {MAX_CODES} неиспользованных кодов; новый будет, когда они истекут."
-                ),
-                MintError::NoHub | MintError::Io(_) => {
-                    "Код сделать не вышло: hub не может записать его в свой каталог состояния (подробности в логе hub).".to_owned()
-                }
-            };
-            (text, None)
+            (mint_error_text(&error), None)
         }
     };
     let op = Op::Send {
@@ -454,14 +651,113 @@ async fn on_join(
     key.zip(sent)
 }
 
+/// Why a code was not minted, for the person who asked.
+fn mint_error_text(error: &MintError) -> String {
+    match error {
+        MintError::Full => {
+            format!("Уже ждут {MAX_CODES} неиспользованных кодов; новый будет, когда они истекут.")
+        }
+        MintError::NoHub | MintError::Io(_) => {
+            "Код сделать не вышло: hub не может записать его в свой каталог состояния (подробности в логе hub).".to_owned()
+        }
+    }
+}
+
+/// `/join client` of `owner` (TASK-097): a frontend code bound to them, its
+/// link in a message of their private chat and the link's QR as a photo
+/// under it. `Some((code key, message))` when the link went out; an owner
+/// with [`MAX_FRONTENDS_PER_OWNER`] clients or a failed mint is told why.
+async fn on_join_frontend(
+    outbox: &Outbox,
+    devices: &Devices,
+    join: &JoinInfo,
+    owner: PrivateChat,
+    name: Option<String>,
+) -> Option<(String, Waiting)> {
+    let chat = Chat::Private(owner);
+    if devices.frontends_of(owner) >= MAX_FRONTENDS_PER_OWNER {
+        submit(outbox, plain(chat, owner_full_text())).await;
+        return None;
+    }
+    let minting = devices.clone();
+    let owner_name = name.unwrap_or_else(|| people::NO_NAME.to_owned());
+    let minted =
+        tokio::task::spawn_blocking(move || minting.mint_frontend_code(owner, &owner_name))
+            .await
+            .unwrap_or(Err(MintError::NoHub));
+    let code = match minted {
+        Ok(code) => code,
+        Err(error) => {
+            warn!(%error, "no join code for /join client");
+            submit(outbox, plain(chat, mint_error_text(&error))).await;
+            return None;
+        }
+    };
+    info!("frontend join code minted from Telegram");
+    let (text, html) = frontend_message(join, &code);
+    let op = Op::Send {
+        chat,
+        thread_id: None,
+        text,
+        html: Some(html),
+        rich: None,
+        reply_markup: None,
+        permission: false,
+        reply_to: None,
+        notify: false,
+    };
+    let message = sent(outbox, chat, op).await?;
+    let photo = match qr::png(&join.frontend_link(&code)) {
+        Some(bytes) => {
+            let op = Op::SendPhoto {
+                chat,
+                thread_id: None,
+                document: Document {
+                    file_name: "cctg-join.png".into(),
+                    bytes,
+                    caption: Some(QR_CAPTION.into()),
+                },
+                notify: false,
+            };
+            sent(outbox, chat, op).await
+        }
+        None => {
+            warn!("the frontend join link does not fit a QR code");
+            None
+        }
+    };
+    let entry = Waiting {
+        frontend: true,
+        photo,
+        ..Waiting::new(message, owner)
+    };
+    Some((code_key(&code)?, entry))
+}
+
+/// The message `op` made in `chat`, when it went out.
+async fn sent(outbox: &Outbox, chat: Chat, op: Op) -> Option<MessageKey> {
+    match outbox.submit(op).await.await {
+        Ok(Ok(Outcome::Sent(message))) => Some(MessageKey::new(chat, message.message_id)),
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => {
+            warn!(%error, "frontend join message not delivered");
+            None
+        }
+        Err(_) => {
+            warn!("frontend join message dropped: the scheduler stopped");
+            None
+        }
+    }
+}
+
 async fn on_press(outbox: &Outbox, devices: &Devices, input: CallbackInput) {
     let pressed = input.message();
     let Some(press) = input.data.as_deref().and_then(parse_callback) else {
         return;
     };
     let (answer, edit) = match press {
-        Press::Ask(id) => match devices.name(&id) {
-            Some(name) => (None, confirm(&id, &name)),
+        Press::Ask(id) => match devices.list().0.into_iter().find(|entry| entry.id == id) {
+            Some(entry) => (None, confirm(&id, &entry.name, entry.role)),
             None => (Some("Этого устройства уже нет."), list(devices, None)),
         },
         Press::No => (None, list(devices, None)),
@@ -525,10 +821,15 @@ async fn submit(outbox: &Outbox, op: Op) {
 }
 
 /// The confirmation of a revoke.
-fn confirm(id: &str, name: &str) -> (String, Option<Value>) {
-    let text = format!(
-        "Отозвать «{name}» ({id})? Его агенты сразу потеряют связь с hub, хуки перестанут приниматься. Вернуть устройство можно только новым кодом."
-    );
+fn confirm(id: &str, name: &str, role: Role) -> (String, Option<Value>) {
+    let text = match role {
+        Role::Agent => format!(
+            "Отозвать «{name}» ({id})? Его агенты сразу потеряют связь с hub, хуки перестанут приниматься. Вернуть устройство можно только новым кодом."
+        ),
+        Role::Frontend => format!(
+            "Отозвать клиент «{name}» ({id})? Клиент сразу потеряет связь с hub. Вернуть его можно только новым кодом: /join client."
+        ),
+    };
     let keyboard = json!({ "inline_keyboard": [[
         { "text": "Да, отозвать", "callback_data": format!("{PREFIX}:{YES}:{id}") },
         { "text": "Отмена", "callback_data": format!("{PREFIX}:{NO}") },
@@ -570,8 +871,12 @@ fn render(listed: &[Listed], shared: SharedState, notice: Option<&str>, now: Sys
             Some(at) => format!("последний вход {}", ago(now, at)),
             None => "с запуска hub не входило".to_owned(),
         };
+        let mark = match entry.role {
+            Role::Frontend => "🖥 ",
+            Role::Agent => "",
+        };
         text.push_str(&format!(
-            "{}. {} · {} · с {} · {seen}\n",
+            "{}. {mark}{} · {} · с {} · {seen}\n",
             index + 1,
             entry.name,
             entry.id,
@@ -581,7 +886,7 @@ fn render(listed: &[Listed], shared: SharedState, notice: Option<&str>, now: Sys
     text.push('\n');
     text.push_str(&shared_line(shared, now));
     text.push_str(&format!(
-        "\n\nНовое устройство: /join здесь даёт строку установки с кодом на {} минут (или «cctg hub code» на машине hub, в Docker: docker compose exec hub cctg hub code; на устройстве install.sh --join КОД или cctg join КОД).",
+        "\n\nНовое устройство: /join здесь даёт строку установки с кодом на {} минут (или «cctg hub code» на машине hub, в Docker: docker compose exec hub cctg hub code; на устройстве install.sh --join КОД или cctg join КОД). Клиент: /join client в личке с ботом.",
         CODE_TTL.as_secs() / 60
     ));
     text
@@ -628,14 +933,14 @@ mod tests {
     #[derive(Default)]
     struct Fake(Mutex<Vec<Op>>);
 
-    /// Sent messages get ids 501, 502, ...
+    /// Sent messages and photos get ids 501, 502, ...
     impl Transport for Fake {
         async fn execute(&self, op: &Op) -> Delivery {
             let mut ops = self.0.lock().unwrap();
             ops.push(op.clone());
             let sent = ops
                 .iter()
-                .filter(|op| matches!(op, Op::Send { .. }))
+                .filter(|op| matches!(op, Op::Send { .. } | Op::SendPhoto { .. }))
                 .count();
             Ok(Outcome::Sent(Message {
                 message_id: 500 + sent as i64,
@@ -1257,25 +1562,299 @@ mod tests {
     #[test]
     fn a_full_list_fits_one_message() {
         let now = SystemTime::now();
-        let listed: Vec<Listed> = (0..MAX_DEVICES)
-            .map(|index| Listed {
-                id: format!("{index:08x}"),
-                name: "Ж".repeat(NAME_LIMIT),
-                joined: now,
-                seen: Some(now - Duration::from_secs(90_000)),
-                owner: None,
+        // TASK-097: a list of clients only is the longest (their 🖥 mark).
+        for role in [Role::Agent, Role::Frontend] {
+            let listed: Vec<Listed> = (0..MAX_DEVICES)
+                .map(|index| Listed {
+                    id: format!("{index:08x}"),
+                    name: "Ж".repeat(NAME_LIMIT),
+                    joined: now,
+                    seen: Some(now - Duration::from_secs(90_000)),
+                    owner: None,
+                    role,
+                })
+                .collect();
+            let text = render(
+                &listed,
+                SharedState::On(Some(now)),
+                Some(&format!("«{}» отозвано (Иван).", "Ж".repeat(NAME_LIMIT))),
+                now,
+            );
+            assert!(
+                transcript::telegram_len(&text) <= 4096,
+                "{role:?}: {}",
+                transcript::telegram_len(&text)
+            );
+            assert!(
+                text.ends_with("Клиент: /join client в личке с ботом."),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("1. 🖥 Ж"),
+                role == Role::Frontend,
+                "{role:?}: {text}"
+            );
+        }
+    }
+
+    /// The owner's `/join client` in their private chat.
+    fn join_client() -> Inbound {
+        Inbound {
+            chat: Chat::Private(PrivateChat::of_user(OWNER)),
+            display_name: Some("Анна".into()),
+            ..command("/join client", None)
+        }
+    }
+
+    /// Join codes waiting in `dir`.
+    fn codes(dir: &TempDir) -> usize {
+        std::fs::read_dir(dir.path().join("join"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    /// TASK-097: `/join client` of an owner in their private chat sends the
+    /// link and its QR; the client that takes the code is the owner's, the
+    /// text says so and the photo goes. A member's menu press sends nothing.
+    #[tokio::test(start_paused = true)]
+    async fn join_client_sends_a_link_and_its_qr_bound_to_the_owner() {
+        let dir = TempDir::new("roster-join-client");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let fake = Arc::new(Fake::default());
+        let (scheduler, outbox) = Scheduler::new(fake.clone(), BucketConfig::default());
+        let scheduler = tokio::spawn(scheduler.run());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(serve(
+            rx,
+            outbox,
+            devices.clone(),
+            join_info(),
+            Some("cctg_bot".into()),
+            allowlist(),
+        ));
+        let ops = || fake.0.lock().unwrap().clone();
+        let owner = PrivateChat::of_user(OWNER);
+        tx.send(Input::JoinFrontend {
+            owner: PrivateChat::of_user(MEMBER),
+            name: Some("Член".into()),
+        })
+        .unwrap();
+        tx.send(Input::Command(join_client())).unwrap();
+        while ops().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let sent = ops();
+        let [
+            Op::Send {
+                chat,
+                thread_id: None,
+                text,
+                html: Some(html),
+                ..
+            },
+            Op::SendPhoto {
+                chat: photo_chat,
+                thread_id: None,
+                document,
+                ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(*chat, Chat::Private(owner));
+        assert_eq!(*photo_chat, Chat::Private(owner));
+        assert!(document.bytes.starts_with(b"\x89PNG"), "a PNG");
+        let link = text
+            .lines()
+            .find(|line| line.starts_with("cctg://"))
+            .unwrap();
+        assert!(
+            html.contains(&format!("<pre>{}</pre>", transcript::escape_html(link))),
+            "{html}"
+        );
+        let hex: String = (0..32u8).map(|byte| format!("{byte:02x}")).collect();
+        let code = link.rsplit("&code=").next().unwrap();
+        assert_eq!(
+            link,
+            format!(
+                "cctg://join?v=1&agent=hub.example.org%3A47291&hook=hub.example.org%3A47292&pin={hex}&code={code}"
+            )
+        );
+        assert!(devices.join(code, "agent box").is_err(), "no device code");
+        let enrolled = devices.join_as(code, "desk", Role::Frontend).unwrap();
+        assert_eq!(enrolled.display_name.as_deref(), Some("Анна"));
+        while ops().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(tx);
+        worker.await.unwrap();
+        scheduler.await.unwrap();
+        let ops = ops();
+        let [
+            _,
+            _,
+            Op::Edit {
+                chat: edited,
+                message_id: 501,
+                text,
+                ..
+            },
+            Op::Delete {
+                chat: deleted,
+                message_id: 502,
+            },
+        ] = ops.as_slice()
+        else {
+            panic!("{ops:?}");
+        };
+        assert_eq!(*edited, Chat::Private(owner));
+        assert_eq!(*deleted, Chat::Private(owner));
+        assert_eq!(*text, used_frontend_text(&enrolled.id, "desk"));
+        assert_eq!(devices.owner(&enrolled.id), Some(owner));
+    }
+
+    /// TASK-097: a member's `/join client` and menu press, the owner's in
+    /// the group and the owner with all their clients mint no code.
+    #[tokio::test(start_paused = true)]
+    async fn join_client_is_an_owners_own_chat_only_and_capped() {
+        let dir = TempDir::new("roster-join-client-refused");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let member = PrivateChat::of_user(MEMBER);
+        let before = codes(&dir);
+        let ops = run(
+            &devices,
+            vec![
+                Input::Command(Inbound {
+                    chat: Chat::Private(member),
+                    sender: member,
+                    ..join_client()
+                }),
+                Input::JoinFrontend {
+                    owner: member,
+                    name: None,
+                },
+                Input::Command(Inbound {
+                    chat: Chat::GROUP,
+                    ..join_client()
+                }),
+            ],
+        )
+        .await;
+        assert_eq!(codes(&dir), before, "no code minted");
+        let sends: Vec<(Chat, &str)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Send { chat, text, .. } => Some((*chat, text.as_str())),
+                _ => None,
             })
             .collect();
-        let text = render(
-            &listed,
-            SharedState::On(Some(now)),
-            Some(&format!("«{}» отозвано (Иван).", "Ж".repeat(NAME_LIMIT))),
-            now,
+        assert_eq!(
+            sends,
+            [
+                (Chat::Private(member), OWNERS_ONLY),
+                (Chat::GROUP, FRONTEND_PRIVATE_ONLY)
+            ],
+            "{ops:?}"
         );
+        assert_eq!(ops.len(), 2, "{ops:?}");
+
+        // Eight clients of the owner: a ninth code is refused up front.
+        let owner = PrivateChat::of_user(OWNER);
+        for index in 0..MAX_FRONTENDS_PER_OWNER {
+            let code = devices.mint_frontend_code(owner, "Анна").unwrap();
+            devices
+                .join_as(&code, &format!("desk {index}"), Role::Frontend)
+                .unwrap();
+        }
+        let before = codes(&dir);
+        let ops = run(&devices, vec![Input::Command(join_client())]).await;
+        assert_eq!(codes(&dir), before, "no code minted");
+        let [
+            Op::Send {
+                chat,
+                text,
+                html: None,
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            panic!("{ops:?}");
+        };
+        assert_eq!(*chat, Chat::Private(owner));
+        assert_eq!(*text, owner_full_text());
+    }
+
+    /// TASK-097: an unused client code expires in its message, and its QR
+    /// photo goes.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_client_code_says_so_and_deletes_its_qr() {
+        let dir = TempDir::new("roster-join-client-expired");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let started = tokio::time::Instant::now();
+        let ops = run(&devices, vec![Input::Command(join_client())]).await;
+        let [
+            Op::Send { .. },
+            Op::SendPhoto { .. },
+            Op::Edit {
+                message_id: 501,
+                text,
+                ..
+            },
+            Op::Delete {
+                message_id: 502, ..
+            },
+        ] = ops.as_slice()
+        else {
+            panic!("{ops:?}");
+        };
+        assert!(started.elapsed() >= CODE_TTL);
+        assert_eq!(text, EXPIRED_FRONTEND);
+    }
+
+    /// TASK-097: the client link percent-encodes its addresses, has a pin
+    /// only with TLS, and the install line stays as it was.
+    #[test]
+    fn the_client_link_says_how_to_reach_the_hub() {
+        let hex: String = (0..32u8).map(|byte| format!("{byte:02x}")).collect();
+        let code = "ABCD-EFGH-JKMN-PQRS";
+        let v6 = JoinInfo {
+            public: Some(PublicAddrs {
+                agent: "[2001:db8::1]:52191".into(),
+                hook: "[2001:db8::1]:52192".into(),
+            }),
+            ..join_info()
+        };
+        assert_eq!(
+            v6.frontend_link(code),
+            format!(
+                "cctg://join?v=1&agent=%5B2001%3Adb8%3A%3A1%5D%3A52191&hook=%5B2001%3Adb8%3A%3A1%5D%3A52192&pin={hex}&code={code}"
+            )
+        );
+        let plain = JoinInfo {
+            pin: None,
+            ..join_info()
+        };
+        assert_eq!(
+            plain.frontend_link(code),
+            format!("cctg://join?v=1&agent=127.0.0.1%3A47291&hook=127.0.0.1%3A47292&code={code}")
+        );
+        let (text, html) = frontend_message(&plain, code);
+        assert!(text.contains("только со своей машины"), "{text}");
+        assert!(html.contains("&amp;code="), "{html}");
+        let (text, _) = frontend_message(&join_info(), code);
         assert!(
-            transcript::telegram_len(&text) <= 4096,
-            "{}",
-            transcript::telegram_len(&text)
+            text.contains("клиент будет вашим") && !text.contains("только со своей машины"),
+            "{text}"
+        );
+        assert_eq!(pct("a-Z_0.9~ /é"), "a-Z_0.9~%20%2F%C3%A9");
+        let (agent, _) = confirm("0123abcd", "laptop", Role::Agent);
+        assert!(agent.contains("Его агенты сразу потеряют связь"), "{agent}");
+        let (client, _) = confirm("0123abcd", "desk", Role::Frontend);
+        assert!(
+            client.starts_with("Отозвать клиент «desk»")
+                && client.contains("Клиент сразу потеряет связь"),
+            "{client}"
         );
     }
 

@@ -421,6 +421,10 @@ async fn agent_session(
         let Some(who) = who else {
             return Err(Rejection::Auth);
         };
+        // A frontend secret is no agent; its own link is TASK-101.
+        if matches!(who, Who::Frontend { .. }) {
+            return Err(Rejection::Auth);
+        }
         line.clear();
         wire::read_line(&mut reader, &mut line)
             .await
@@ -462,7 +466,7 @@ async fn agent_session(
     // (TASK-063); never taken from the wire.
     register.enrolled = match &who {
         Who::Device(id) => Some(id.clone()),
-        Who::Shared => None,
+        Who::Shared | Who::Frontend { .. } => None,
     };
     let session = short(&register.session_id).to_owned();
     let mut liveness = Liveness::new(register.heartbeat.then_some(heartbeat));
@@ -1105,14 +1109,18 @@ async fn join_request(
         }
     };
     let joining = devices.clone();
-    let joined = tokio::task::spawn_blocking(move || joining.join(&post.code, &post.name)).await;
+    let joined =
+        tokio::task::spawn_blocking(move || joining.join_as(&post.code, &post.name, post.role))
+            .await;
     match joined {
         Ok(Ok(enrolled)) => {
-            info!(%peer, device_id = enrolled.id, "device enrolled with a join code");
+            info!(%peer, device_id = enrolled.id, role = ?enrolled.role, "device enrolled with a join code");
             let answer = JoinAnswer {
                 device_id: enrolled.id,
                 name: enrolled.name,
                 secret: enrolled.secret,
+                role: enrolled.role,
+                display_name: enrolled.display_name,
             };
             let body = serde_json::to_vec(&answer).expect("a join answer always serializes");
             respond(&mut stream, Status::Ok, &body).await;
@@ -1160,7 +1168,7 @@ fn accept_hook(
     // (TASK-063); never taken from the wire.
     post.enrolled = match who {
         Some(Who::Device(id)) => Some(id),
-        Some(Who::Shared) | None => None,
+        Some(Who::Shared | Who::Frontend { .. }) | None => None,
     };
     let (id, kind, session, frequent) = (
         post.event_id.clone(),
@@ -1328,7 +1336,9 @@ async fn read_request<S: AsyncRead + Unpin>(
             authorized = Some(
                 token
                     .filter(|_| route != Route::Join)
-                    .and_then(|token| devices.check(token.as_bytes())),
+                    .and_then(|token| devices.check(token.as_bytes()))
+                    // A frontend secret opens no hook route (TASK-097).
+                    .filter(|who| !matches!(who, Who::Frontend { .. })),
             );
         }
     }
@@ -2687,6 +2697,7 @@ mod tests {
             v: wire::VERSION,
             code: code.into(),
             name: "laptop".into(),
+            role: wire::Role::Agent,
         })
         .unwrap()
     }
@@ -2964,5 +2975,180 @@ mod tests {
             "no answer at all"
         );
         drop(ask);
+    }
+
+    // ---------------------------------------------- frontends (TASK-097)
+
+    fn anna() -> crate::hub::chat::PrivateChat {
+        crate::hub::chat::PrivateChat::of_user(7_319_402_518)
+    }
+
+    fn frontend_body(code: &str) -> Vec<u8> {
+        serde_json::to_vec(&wire::JoinPost {
+            v: wire::VERSION,
+            code: code.into(),
+            name: "desk".into(),
+            role: wire::Role::Frontend,
+        })
+        .unwrap()
+    }
+
+    fn post_to(path: &str, auth: &str, body: &[u8]) -> Vec<u8> {
+        [
+            format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: {auth}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes(),
+            body.to_vec(),
+        ]
+        .concat()
+    }
+
+    #[tokio::test]
+    async fn a_frontend_secret_is_neither_an_agent_nor_a_hook() {
+        let dir = TempDir::new("ingress-frontend-auth");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let (agent_addr, hook_addr, mut agents, mut hooks) = device_hub(&devices).await;
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        let joined = devices
+            .join_as(&code, "desk", wire::Role::Frontend)
+            .unwrap();
+        assert!(matches!(
+            devices.check(joined.secret.expose().as_bytes()),
+            Some(Who::Frontend { .. })
+        ));
+
+        let mut peer = Peer::connect(agent_addr).await;
+        peer.send(&AgentMsg::Hello {
+            secret: joined.secret.clone(),
+        })
+        .await;
+        peer.send(&AgentMsg::Register(register())).await;
+        assert_eq!(
+            peer.recv().await,
+            Ok(HubMsg::Rejected {
+                reason: Rejection::Auth
+            })
+        );
+
+        // `device_hub` answers no permission or question: a secret let
+        // through would get 404 there, 204 on the hook and ping routes.
+        let bearer = format!("Bearer {}", joined.secret.expose());
+        for path in [HOOK_PATH, PING_PATH, PERMISSION_PATH, QUESTION_PATH] {
+            let body = if path == HOOK_PATH {
+                body_of_start()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                exchange(hook_addr, &post_to(path, &bearer, &body)).await,
+                401,
+                "{path}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(agents.try_recv().is_err(), "no agent event");
+        assert!(hooks.try_recv().is_err(), "no hook event");
+    }
+
+    #[tokio::test]
+    async fn a_frontend_code_is_traded_over_join() {
+        let dir = TempDir::new("ingress-frontend-join");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let (_, addr, _agents, _hooks) = device_hub(&devices).await;
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        let (status, body) = answer(addr, &join_request(&frontend_body(&code), None)).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let text = String::from_utf8(body.clone()).unwrap();
+        assert!(text.contains(r#""role":"frontend""#), "{text}");
+        assert!(!text.contains("7319402518"), "{text}");
+        let joined: JoinAnswer = serde_json::from_slice(&body).unwrap();
+        assert_eq!(joined.display_name.as_deref(), Some("Анна"));
+        assert!(joined.secret.expose().starts_with("cctgf_"));
+        assert_eq!(devices.owner(&joined.device_id), Some(anna()));
+        let (status, _) = answer(addr, &join_request(&frontend_body(&code), None)).await;
+        assert_eq!(status, 403, "used");
+
+        // An agent's join with a frontend code: refused, the code kept.
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        let (status, _) = answer(addr, &join_request(&join_body(&code), None)).await;
+        assert_eq!(status, 403);
+        let (status, _) = answer(addr, &join_request(&frontend_body(&code), None)).await;
+        assert_eq!(status, 200, "the code stayed good");
+        assert_eq!(devices.frontends_of(anna()), 2);
+    }
+
+    /// A frontend code minted before its owner reached the cap: `503` as
+    /// `JOIN_PATH` says, no ninth record, and the code is spent.
+    #[tokio::test]
+    async fn a_frontend_code_of_a_full_owner_is_not_served() {
+        let dir = TempDir::new("ingress-frontend-full");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let (_, addr, _agents, _hooks) = device_hub(&devices).await;
+        let late = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        for index in 0..crate::hub::devices::MAX_FRONTENDS_PER_OWNER {
+            let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+            devices
+                .join_as(&code, &format!("f{index}"), wire::Role::Frontend)
+                .unwrap();
+        }
+        let (status, body) = answer(addr, &join_request(&frontend_body(&late), None)).await;
+        assert_eq!(status, 503, "{}", String::from_utf8_lossy(&body));
+        assert!(body.is_empty());
+        assert_eq!(
+            devices.frontends_of(anna()),
+            crate::hub::devices::MAX_FRONTENDS_PER_OWNER
+        );
+        let (status, _) = answer(addr, &join_request(&frontend_body(&late), None)).await;
+        assert_eq!(status, 403, "spent");
+    }
+
+    /// The watch TASK-101 hangs on a frontend link wakes only for the
+    /// revoked frontend, never for another one of the same person or an
+    /// agent of theirs.
+    #[tokio::test]
+    async fn revoking_one_frontend_wakes_only_its_watch() {
+        let dir = TempDir::new("ingress-frontend-revoke");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let (agent_addr, _, mut agents, _hooks) = device_hub(&devices).await;
+        let enroll = || {
+            let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+            let joined = devices
+                .join_as(&code, "desk", wire::Role::Frontend)
+                .unwrap();
+            let who = devices.check(joined.secret.expose().as_bytes()).unwrap();
+            (joined.id, who)
+        };
+        let (first_id, first) = enroll();
+        let (_, second) = enroll();
+        let code = mint_code(dir.path(), std::time::SystemTime::now()).unwrap();
+        let agent = devices.join(&code, "box").unwrap();
+        devices.set_owner(&agent.id, anna()).unwrap();
+        let mut link = Peer::connect(agent_addr).await;
+        link.send(&AgentMsg::Hello {
+            secret: agent.secret.clone(),
+        })
+        .await;
+        link.send(&AgentMsg::Register(register())).await;
+        assert!(matches!(link.recv().await, Ok(HubMsg::Registered { .. })));
+        assert!(matches!(
+            within(agents.recv()).await,
+            Some(AgentEvent::Registered { .. })
+        ));
+
+        let watch = |who: Who| {
+            let devices = devices.clone();
+            let mut changes = devices.subscribe();
+            tokio::spawn(async move { revoked(&mut changes, &devices, &who).await })
+        };
+        let (first_watch, second_watch) = (watch(first), watch(second));
+        tokio::task::yield_now().await;
+        assert!(devices.revoke(&first_id).is_some());
+        within(first_watch).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!second_watch.is_finished(), "the other frontend stays");
+        assert!(agents.try_recv().is_err(), "the agent link stays");
+        second_watch.abort();
     }
 }

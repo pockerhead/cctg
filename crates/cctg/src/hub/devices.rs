@@ -14,6 +14,12 @@
 //! agents and hooks need no change. The hub keeps only its sha256 in
 //! `<state>/devices.json`: a random 256-bit value needs no slow hash.
 //!
+//! A frontend (TASK-097) is a desktop client of one person: its secret is
+//! `cctgf_<id>_<64 hex>` and its record has `role: frontend` and an owner,
+//! both taken from its code. Only the hub mints a frontend code (`/join
+//! client` of an owner), and its file holds the owner and their name next
+//! to the expiry. The shared secret is never a frontend.
+//!
 //! [`Devices`] is what the listeners check secrets against: the shared
 //! secret while it is on (`CCTG_SHARED_SECRET`, default on), and the
 //! enrolled devices. A revoke takes effect at once: hooks are checked per
@@ -33,12 +39,15 @@ use tokio::sync::{broadcast, watch};
 use tracing::warn;
 
 use super::chat::PrivateChat;
-use crate::wire::Secret;
+use crate::wire::{Role, Secret};
 
 /// How long a join code is good.
 pub const CODE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Enrolled devices at most; a join beyond it is refused.
 pub const MAX_DEVICES: usize = 32;
+/// Frontends of one person at most (TASK-097, user decision); they count
+/// against [`MAX_DEVICES`] too.
+pub const MAX_FRONTENDS_PER_OWNER: usize = 8;
 /// Unused, unexpired codes at most; minting one more fails.
 pub const MAX_CODES: usize = 32;
 pub const DEVICES_FILE: &str = "devices.json";
@@ -46,6 +55,7 @@ const DEVICES_TEMP: &str = "devices.json.tmp";
 pub const CODES_DIR: &str = "join";
 const VERSION: u32 = 1;
 const SECRET_PREFIX: &str = "cctgd_";
+const FRONTEND_PREFIX: &str = "cctgf_";
 const ID_LEN: usize = 8;
 /// Characters of a code, without the dashes.
 pub const CODE_LEN: usize = 16;
@@ -63,10 +73,12 @@ pub enum Who {
     Shared,
     /// An enrolled device, by its id.
     Device(String),
+    /// A frontend client of `owner` (TASK-097); never the shared secret.
+    Frontend { id: String, owner: PrivateChat },
 }
 
 /// One enrolled device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     /// 8 hex digits; public, in the device's secret too.
     pub id: String,
@@ -80,6 +92,26 @@ pub struct Device {
     /// prints the id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<PrivateChat>,
+    /// An agent device or a frontend client (TASK-097).
+    #[serde(default, skip_serializing_if = "Role::is_agent")]
+    pub role: Role,
+    /// A frontend's owner as named when the code was issued: the fallback
+    /// of TASK-101's display name. Never logged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_name: Option<String>,
+}
+
+/// No hash and no owner's name.
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("joined", &self.joined)
+            .field("role", &self.role)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,6 +132,8 @@ pub struct Listed {
     /// Who enrolled it (TASK-063), for the devices tab of the menu
     /// (TASK-074). `Debug` never prints the id.
     pub owner: Option<PrivateChat>,
+    /// An agent device or a frontend client (TASK-097).
+    pub role: Role,
 }
 
 /// What `/devices` shows about the shared secret.
@@ -110,11 +144,15 @@ pub enum SharedState {
     On(Option<SystemTime>),
 }
 
-/// A new device's secret. `Debug` never shows it.
+/// A new device's secret. `Debug` never shows it, nor the owner's name.
 pub struct Enrolled {
     pub id: String,
     pub name: String,
     pub secret: Secret,
+    /// What its code enrolled (TASK-097).
+    pub role: Role,
+    /// A frontend's owner as named at issue time; `None` for an agent.
+    pub display_name: Option<String>,
 }
 
 impl std::fmt::Debug for Enrolled {
@@ -122,6 +160,7 @@ impl std::fmt::Debug for Enrolled {
         f.debug_struct("Enrolled")
             .field("id", &self.id)
             .field("name", &self.name)
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }
@@ -133,6 +172,9 @@ pub enum JoinError {
     Refused,
     #[error("the hub has {MAX_DEVICES} devices already")]
     Full,
+    /// The owner of a frontend code has [`MAX_FRONTENDS_PER_OWNER`].
+    #[error("this person has {MAX_FRONTENDS_PER_OWNER} frontends already")]
+    OwnerFull,
     #[error("cannot save {DEVICES_FILE} ({0:?})")]
     Io(io::ErrorKind),
 }
@@ -168,6 +210,8 @@ pub struct Spent {
     pub key: String,
     pub id: String,
     pub name: String,
+    /// What the code enrolled (TASK-097).
+    pub role: Role,
 }
 
 /// A revoke that took effect; `saved`: also in `devices.json`.
@@ -281,19 +325,25 @@ impl Devices {
             self.lock().shared_seen = Some(now);
             return Some(Who::Shared);
         }
-        let id = device_id(offered)?;
+        let (role, id) = parse_secret(offered)?;
         let hash = sha256_hex(offered);
         let mut inner = self.lock();
-        let known = inner
+        let device = inner
             .devices
             .iter()
             .find(|device| device.id == id)
-            .is_some_and(|device| bool::from(device.hash.as_bytes().ct_eq(hash.as_bytes())));
-        if !known {
-            return None;
-        }
+            .filter(|device| bool::from(device.hash.as_bytes().ct_eq(hash.as_bytes())))?;
+        // The prefix, the record's role and its owner must agree.
+        let who = match (role, device.role, device.owner) {
+            (Role::Agent, Role::Agent, _) => Who::Device(id.to_owned()),
+            (Role::Frontend, Role::Frontend, Some(owner)) => Who::Frontend {
+                id: id.to_owned(),
+                owner,
+            },
+            _ => return None,
+        };
         inner.seen.insert(id.to_owned(), now);
-        Some(Who::Device(id.to_owned()))
+        Some(who)
     }
 
     /// Whether `who` still gets in.
@@ -301,6 +351,9 @@ impl Devices {
         match who {
             Who::Shared => self.0.shared.is_some(),
             Who::Device(id) => self.lock().devices.iter().any(|device| &device.id == id),
+            Who::Frontend { id, owner } => self.lock().devices.iter().any(|device| {
+                &device.id == id && device.role == Role::Frontend && device.owner == Some(*owner)
+            }),
         }
     }
 
@@ -320,16 +373,25 @@ impl Devices {
     /// code is spent by the attempt that takes it, also when the save then
     /// fails. Blocking file I/O.
     pub fn join(&self, code: &str, name: &str) -> Result<Enrolled, JoinError> {
+        self.join_as(code, name, Role::Agent)
+    }
+
+    /// [`Self::join`] for a code of `role` (TASK-097): a code of the other
+    /// role is refused and stays good. A frontend gets the owner its code
+    /// was minted for.
+    pub fn join_as(&self, code: &str, name: &str, role: Role) -> Result<Enrolled, JoinError> {
         let dir = self.0.state_dir.as_deref().ok_or(JoinError::Refused)?;
         let code = normalize_code(code).ok_or(JoinError::Refused)?;
-        if !take_code(&dir.join(CODES_DIR), &code, SystemTime::now()) {
-            return Err(JoinError::Refused);
-        }
-        let enrolled = self.enroll(name)?;
+        let enrolled = match take_code(&dir.join(CODES_DIR), &code, SystemTime::now(), role) {
+            Taken::Refused => return Err(JoinError::Refused),
+            Taken::Agent => self.enroll(name, None)?,
+            Taken::Frontend(grant) => self.enroll(name, Some(grant))?,
+        };
         let _ = self.0.spent.send(Spent {
             key: sha256_hex(code.as_bytes()),
             id: enrolled.id.clone(),
             name: enrolled.name.clone(),
+            role: enrolled.role,
         });
         Ok(enrolled)
     }
@@ -342,10 +404,38 @@ impl Devices {
         mint_code(dir, SystemTime::now())
     }
 
-    fn enroll(&self, name: &str) -> Result<Enrolled, JoinError> {
+    /// A new frontend code for `owner` (TASK-097), named `owner_name` at
+    /// issue time; only the hub mints these. Blocking file I/O.
+    pub fn mint_frontend_code(
+        &self,
+        owner: PrivateChat,
+        owner_name: &str,
+    ) -> Result<String, MintError> {
+        let dir = self.0.state_dir.as_deref().ok_or(MintError::NoHub)?;
+        mint_into(
+            dir,
+            SystemTime::now(),
+            Some(Grant {
+                owner,
+                owner_name: owner_name.to_owned(),
+            }),
+        )
+    }
+
+    /// The frontends of `owner` (TASK-097).
+    pub fn frontends_of(&self, owner: PrivateChat) -> usize {
+        frontends_of(&self.lock().devices, owner)
+    }
+
+    fn enroll(&self, name: &str, frontend: Option<Grant>) -> Result<Enrolled, JoinError> {
         let mut inner = self.lock();
         if inner.devices.len() >= MAX_DEVICES {
             return Err(JoinError::Full);
+        }
+        if let Some(grant) = &frontend
+            && frontends_of(&inner.devices, grant.owner) >= MAX_FRONTENDS_PER_OWNER
+        {
+            return Err(JoinError::OwnerFull);
         }
         let id = loop {
             let id = hex(&random::<4>());
@@ -353,13 +443,23 @@ impl Devices {
                 break id;
             }
         };
-        let token = format!("{SECRET_PREFIX}{id}_{}", hex(&random::<32>()));
+        let (role, prefix) = match frontend {
+            Some(_) => (Role::Frontend, FRONTEND_PREFIX),
+            None => (Role::Agent, SECRET_PREFIX),
+        };
+        let token = format!("{prefix}{id}_{}", hex(&random::<32>()));
+        let (owner, owner_name) = match frontend {
+            Some(grant) => (Some(grant.owner), Some(grant.owner_name)),
+            None => (None, None),
+        };
         let device = Device {
             id: id.clone(),
             name: clean_name(name),
             joined: unix(SystemTime::now()),
             hash: sha256_hex(token.as_bytes()),
-            owner: None,
+            owner,
+            role,
+            owner_name: owner_name.clone(),
         };
         let name = device.name.clone();
         inner.devices.push(device);
@@ -369,7 +469,13 @@ impl Devices {
         }
         let secret =
             Secret::parse(&token).expect("a device secret is visible ASCII, 79 characters");
-        Ok(Enrolled { id, name, secret })
+        Ok(Enrolled {
+            id,
+            name,
+            secret,
+            role,
+            display_name: owner_name,
+        })
     }
 
     /// Removes device `id` at once; `None`: no such device. Blocking file
@@ -409,6 +515,7 @@ impl Devices {
                     .unwrap_or(UNIX_EPOCH),
                 seen: inner.seen.get(&device.id).copied(),
                 owner: device.owner,
+                role: device.role,
             })
             .collect();
         let shared = match self.0.shared {
@@ -492,13 +599,32 @@ fn private_file(path: &Path) -> io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// The id of a device secret, when `offered` has that form.
-fn device_id(offered: &[u8]) -> Option<&str> {
-    let rest = std::str::from_utf8(offered)
-        .ok()?
-        .strip_prefix(SECRET_PREFIX)?;
+/// The role and id of an enrolled secret, when `offered` has that form:
+/// `cctgd_` an agent device, `cctgf_` a frontend (TASK-097).
+fn parse_secret(offered: &[u8]) -> Option<(Role, &str)> {
+    let text = std::str::from_utf8(offered).ok()?;
+    let (role, rest) = if let Some(rest) = text.strip_prefix(SECRET_PREFIX) {
+        (Role::Agent, rest)
+    } else {
+        (Role::Frontend, text.strip_prefix(FRONTEND_PREFIX)?)
+    };
     let (id, secret) = rest.split_once('_')?;
-    (is_id(id) && is_hex(secret, 64)).then_some(id)
+    (is_id(id) && is_hex(secret, 64)).then_some((role, id))
+}
+
+/// The id of a device secret, when `offered` has that form; never a
+/// frontend's.
+fn device_id(offered: &[u8]) -> Option<&str> {
+    parse_secret(offered)
+        .filter(|(role, _)| role.is_agent())
+        .map(|(_, id)| id)
+}
+
+fn frontends_of(devices: &[Device], owner: PrivateChat) -> usize {
+    devices
+        .iter()
+        .filter(|device| device.role == Role::Frontend && device.owner == Some(owner))
+        .count()
 }
 
 /// Whether `secret` has the form of a device secret (`cctg doctor`, `cctg
@@ -608,6 +734,23 @@ pub fn normalize_code(typed: &str) -> Option<String> {
 struct CodeFile {
     /// Unix seconds.
     expires: u64,
+    /// A frontend code's owner (TASK-097); an agent code has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontend: Option<Grant>,
+}
+
+/// Whose frontend a code enrolls (TASK-097), and their name at issue time.
+#[derive(Clone, Serialize, Deserialize)]
+struct Grant {
+    owner: PrivateChat,
+    owner_name: String,
+}
+
+/// What [`take_code`] got.
+enum Taken {
+    Agent,
+    Frontend(Grant),
+    Refused,
 }
 
 /// The key of a code as typed: the name of its file ([`code_path`]) and of
@@ -625,6 +768,16 @@ fn code_path(dir: &Path, normalized: &str) -> PathBuf {
 /// ([`Devices::open`] of a hub makes it): a code minted anywhere else would
 /// never be taken. Blocking file I/O.
 pub fn mint_code(state_dir: &Path, now: SystemTime) -> Result<String, MintError> {
+    mint_into(state_dir, now, None)
+}
+
+/// [`mint_code`] of an agent code (`frontend: None`) or of a frontend code
+/// for the grant's owner.
+fn mint_into(
+    state_dir: &Path,
+    now: SystemTime,
+    frontend: Option<Grant>,
+) -> Result<String, MintError> {
     let dir = state_dir.join(CODES_DIR);
     let io = |error: io::Error| MintError::Io(error.kind());
     if !dir.is_dir() {
@@ -639,6 +792,7 @@ pub fn mint_code(state_dir: &Path, now: SystemTime) -> Result<String, MintError>
     let temp = path.with_extension("tmp");
     let body = serde_json::to_vec(&CodeFile {
         expires: unix(now + CODE_TTL),
+        frontend,
     })
     .expect("a code file always serializes");
     let mut file = private_file(&temp).map_err(io)?;
@@ -688,37 +842,58 @@ fn sweep(dir: &Path, now: SystemTime) -> usize {
 /// more than [`CODE_TTL`] after `now` (a minting clock that ran ahead, a
 /// hand-written file) is no deadline at all (0). `None`: unreadable.
 fn deadline(path: &Path, now: SystemTime) -> Option<u64> {
+    read_code(path, now).map(|(until, _)| until)
+}
+
+/// [`deadline`] and the frontend grant of a code file, from one read.
+fn read_code(path: &Path, now: SystemTime) -> Option<(u64, Option<Grant>)> {
     let bytes = std::fs::read(path).ok()?;
-    let expires = serde_json::from_slice::<CodeFile>(&bytes).ok()?.expires;
+    let file = serde_json::from_slice::<CodeFile>(&bytes).ok()?;
     let written = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()?;
     let ttl = CODE_TTL.as_secs();
-    let until = expires.min(unix(written).saturating_add(ttl));
-    Some(if until > unix(now).saturating_add(ttl) {
+    let until = file.expires.min(unix(written).saturating_add(ttl));
+    let until = if until > unix(now).saturating_add(ttl) {
         0
     } else {
         until
-    })
+    };
+    Some((until, file.frontend))
 }
 
-/// Spends `normalized`: true when it was minted, unused and unexpired.
+/// Spends `normalized` when it was minted for `want`, unused and unexpired.
+/// A code of the other role is refused and left in place (TASK-097).
 /// Takes run one at a time: on Windows two racing `remove_file` calls of
 /// one file can both succeed (each deletes through its own handle), so the
 /// removal alone would let one code enroll two devices. One hub takes
 /// codes from its state directory. An expired code is removed too.
-fn take_code(dir: &Path, normalized: &str, now: SystemTime) -> bool {
+fn take_code(dir: &Path, normalized: &str, now: SystemTime, want: Role) -> Taken {
     static TAKING: Mutex<()> = Mutex::new(());
     let _one_at_a_time = TAKING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = code_path(dir, normalized);
-    let Some(until) = deadline(&path, now) else {
-        return false;
+    let Some((until, grant)) = read_code(&path, now) else {
+        return Taken::Refused;
     };
+    let role = if grant.is_some() {
+        Role::Frontend
+    } else {
+        Role::Agent
+    };
+    if role != want {
+        return Taken::Refused;
+    }
     let removed = std::fs::remove_file(&path).is_ok();
     sweep(dir, now);
-    removed && unix(now) < until
+    if !(removed && unix(now) < until) {
+        return Taken::Refused;
+    }
+    match grant {
+        Some(grant) => Taken::Frontend(grant),
+        None => Taken::Agent,
+    }
 }
 
 #[cfg(test)]
@@ -730,6 +905,240 @@ mod tests {
 
     fn shared() -> Secret {
         Secret::parse(SHARED).unwrap()
+    }
+
+    /// Takes an agent code.
+    fn take(dir: &Path, normalized: &str, now: SystemTime) -> bool {
+        matches!(take_code(dir, normalized, now, Role::Agent), Taken::Agent)
+    }
+
+    // ------------------------------------------------ frontends (TASK-097)
+
+    fn anna() -> PrivateChat {
+        PrivateChat::of_user(7_319_402_518)
+    }
+
+    fn frontend(devices: &Devices, owner: PrivateChat, name: &str) -> Enrolled {
+        let code = devices.mint_frontend_code(owner, "Анна").unwrap();
+        devices.join_as(&code, name, Role::Frontend).unwrap()
+    }
+
+    #[test]
+    fn a_frontend_code_enrolls_a_frontend_bound_to_its_owner() {
+        let dir = TempDir::new("devices-frontend");
+        let devices = Devices::open(dir.path(), Some(shared())).unwrap();
+        let mut spent = devices.spent();
+        let joined = frontend(&devices, anna(), "desk");
+        let secret = joined.secret.expose().to_owned();
+        assert!(
+            secret.starts_with("cctgf_") && secret.len() == 79,
+            "{secret}"
+        );
+        assert_eq!(joined.role, Role::Frontend);
+        assert_eq!(joined.display_name.as_deref(), Some("Анна"));
+        assert!(!format!("{joined:?}").contains("Анна"));
+        assert_eq!(secret_device_id(&joined.secret), None, "no agent secret");
+        let who = Some(Who::Frontend {
+            id: joined.id.clone(),
+            owner: anna(),
+        });
+        assert_eq!(devices.check(secret.as_bytes()), who);
+        assert_eq!(spent.try_recv().unwrap().role, Role::Frontend);
+        assert_eq!(devices.owner(&joined.id), Some(anna()));
+        assert_eq!(devices.list().0[0].role, Role::Frontend);
+
+        let file = std::fs::read_to_string(dir.path().join(DEVICES_FILE)).unwrap();
+        assert!(file.contains(r#""role": "frontend""#), "{file}");
+        assert!(file.contains("7319402518"), "{file}");
+        assert!(!file.contains(&secret[15..]), "{file}");
+        let reopened = Devices::open(dir.path(), None).unwrap();
+        assert_eq!(reopened.check(secret.as_bytes()), who);
+        let shown = format!("{:?}", reopened.0.inner.lock().unwrap().devices);
+        assert!(
+            !shown.contains("7319402518") && !shown.contains("Анна"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn the_shared_secret_is_never_a_frontend() {
+        let devices = Devices::from(shared());
+        assert_eq!(devices.check(SHARED.as_bytes()), Some(Who::Shared));
+        assert!(!devices.is_active(&Who::Frontend {
+            id: "00000000".into(),
+            owner: anna(),
+        }));
+    }
+
+    #[test]
+    fn mismatched_records_are_refused() {
+        let dir = TempDir::new("devices-frontend-mismatch");
+        let token = |prefix: &str, id: &str| format!("{prefix}{id}_{}", "ab".repeat(32));
+        let ownerless = token("cctgf_", "0000000a");
+        let agent_with_frontend = token("cctgf_", "0000000b");
+        let frontend_with_agent = token("cctgd_", "0000000c");
+        let record = |id: &str, hash: &str, extra: &str| {
+            format!(r#"{{"id":"{id}","name":"x","joined":1,"hash":"{hash}"{extra}}}"#)
+        };
+        let file = format!(
+            r#"{{"version":1,"devices":[{},{},{}]}}"#,
+            record(
+                "0000000a",
+                &sha256_hex(ownerless.as_bytes()),
+                r#","role":"frontend""#
+            ),
+            record("0000000b", &sha256_hex(agent_with_frontend.as_bytes()), ""),
+            record(
+                "0000000c",
+                &sha256_hex(frontend_with_agent.as_bytes()),
+                r#","role":"frontend","owner":7"#
+            ),
+        );
+        std::fs::write(dir.path().join(DEVICES_FILE), file).unwrap();
+        let devices = Devices::open(dir.path(), None).unwrap();
+        assert_eq!(devices.list().0.len(), 3);
+        for offered in [ownerless, agent_with_frontend, frontend_with_agent] {
+            assert_eq!(devices.check(offered.as_bytes()), None, "{offered}");
+        }
+        assert!(devices.list().0.iter().all(|entry| entry.seen.is_none()));
+    }
+
+    #[test]
+    fn a_device_list_without_roles_still_loads() {
+        let dir = TempDir::new("devices-frontend-old");
+        let old = format!(
+            r#"{{"version":1,"devices":[{{"id":"0123abcd","name":"x","joined":1,"hash":"{}","owner":7}}]}}"#,
+            "0".repeat(64)
+        );
+        std::fs::write(dir.path().join(DEVICES_FILE), old).unwrap();
+        let devices = Devices::open(dir.path(), None).unwrap();
+        assert!(
+            devices
+                .list()
+                .0
+                .iter()
+                .all(|entry| entry.role == Role::Agent)
+        );
+        assert!(devices.set_owner("0123abcd", anna()).unwrap());
+        let file = std::fs::read_to_string(dir.path().join(DEVICES_FILE)).unwrap();
+        assert!(
+            !file.contains("role") && !file.contains("owner_name"),
+            "{file}"
+        );
+    }
+
+    #[test]
+    fn codes_of_the_wrong_role_are_refused_and_kept() {
+        let dir = TempDir::new("devices-frontend-roles");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let codes = || {
+            std::fs::read_dir(dir.path().join(CODES_DIR))
+                .unwrap()
+                .count()
+        };
+        let agent = devices.mint_code().unwrap();
+        assert_eq!(
+            devices.join_as(&agent, "x", Role::Frontend).unwrap_err(),
+            JoinError::Refused
+        );
+        assert_eq!(codes(), 1, "kept");
+        assert_eq!(devices.join(&agent, "box").unwrap().role, Role::Agent);
+
+        let client = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        assert_eq!(devices.join(&client, "x").unwrap_err(), JoinError::Refused);
+        assert_eq!(codes(), 1, "kept");
+        assert_eq!(
+            devices
+                .join_as(&client, "desk", Role::Frontend)
+                .unwrap()
+                .role,
+            Role::Frontend
+        );
+
+        // `cctg hub code` mints agent codes only.
+        let hub_code = mint_code(dir.path(), SystemTime::now()).unwrap();
+        assert_eq!(
+            devices.join_as(&hub_code, "x", Role::Frontend).unwrap_err(),
+            JoinError::Refused
+        );
+        assert_eq!(devices.list().0.len(), 2);
+    }
+
+    #[test]
+    fn eight_frontends_per_owner() {
+        let dir = TempDir::new("devices-frontend-cap");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        for index in 0..MAX_FRONTENDS_PER_OWNER {
+            frontend(&devices, anna(), &format!("f{index}"));
+        }
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        assert_eq!(
+            devices
+                .join_as(&code, "one more", Role::Frontend)
+                .unwrap_err(),
+            JoinError::OwnerFull
+        );
+        let boris = PrivateChat::of_user(8);
+        frontend(&devices, boris, "theirs");
+        let code = devices.mint_code().unwrap();
+        devices.join(&code, "agent").unwrap();
+        assert_eq!(devices.frontends_of(anna()), MAX_FRONTENDS_PER_OWNER);
+        assert_eq!(devices.frontends_of(boris), 1);
+    }
+
+    #[test]
+    fn two_frontends_of_one_owner_are_revoked_one_by_one() {
+        let dir = TempDir::new("devices-frontend-revoke");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let first = frontend(&devices, anna(), "desk");
+        let second = frontend(&devices, anna(), "laptop");
+        let code = devices.mint_code().unwrap();
+        let agent = devices.join(&code, "box").unwrap();
+        devices.set_owner(&agent.id, anna()).unwrap();
+        assert_eq!(
+            devices.owned_by(anna()),
+            [first.id.clone(), second.id.clone(), agent.id.clone()]
+        );
+        let check = |enrolled: &Enrolled| devices.check(enrolled.secret.expose().as_bytes());
+        let (second_who, agent_who) = (check(&second).unwrap(), check(&agent).unwrap());
+        let mut changes = devices.subscribe();
+        assert!(devices.revoke(&first.id).is_some());
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+        assert_eq!(check(&first), None);
+        assert_eq!(
+            check(&second),
+            Some(Who::Frontend {
+                id: second.id.clone(),
+                owner: anna()
+            })
+        );
+        assert_eq!(check(&agent), Some(Who::Device(agent.id.clone())));
+        assert!(devices.is_active(&second_who) && devices.is_active(&agent_who));
+        assert!(!changes.has_changed().unwrap());
+    }
+
+    /// A frontend's `Who` carries the owner it was checked with: after the
+    /// record's owner changes, that `Who` is no longer active and a new
+    /// check names the new owner.
+    #[test]
+    fn a_frontend_who_is_bound_to_the_owner_it_was_checked_with() {
+        let dir = TempDir::new("devices-frontend-owner");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let joined = frontend(&devices, anna(), "desk");
+        let secret = joined.secret.expose().as_bytes().to_vec();
+        let before = devices.check(&secret).unwrap();
+        assert!(devices.is_active(&before));
+        let boris = PrivateChat::of_user(8);
+        assert!(devices.set_owner(&joined.id, boris).unwrap());
+        assert!(!devices.is_active(&before));
+        assert_eq!(
+            devices.check(&secret),
+            Some(Who::Frontend {
+                id: joined.id.clone(),
+                owner: boris
+            })
+        );
     }
 
     #[test]
@@ -850,12 +1259,12 @@ mod tests {
         let code = mint_code(dir.path(), SystemTime::now()).unwrap();
         forever(&code);
         let normalized = normalize_code(&code).unwrap();
-        assert!(take_code(&codes, &normalized, SystemTime::now()));
+        assert!(take(&codes, &normalized, SystemTime::now()));
         // Taken later than 10 minutes after it was written.
         let code = mint_code(dir.path(), SystemTime::now()).unwrap();
         forever(&code);
         let later = SystemTime::now() + CODE_TTL + Duration::from_secs(2);
-        assert!(!take_code(&codes, &normalize_code(&code).unwrap(), later));
+        assert!(!take(&codes, &normalize_code(&code).unwrap(), later));
         // Written more than 10 minutes ago.
         let code = mint_code(dir.path(), SystemTime::now()).unwrap();
         let path = forever(&code);
@@ -865,7 +1274,7 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - CODE_TTL - Duration::from_secs(2))
             .unwrap();
-        assert!(!take_code(
+        assert!(!take(
             &codes,
             &normalize_code(&code).unwrap(),
             SystemTime::now()
@@ -880,7 +1289,7 @@ mod tests {
             .unwrap()
             .set_modified(ahead)
             .unwrap();
-        assert!(!take_code(
+        assert!(!take(
             &codes,
             &normalize_code(&code).unwrap(),
             SystemTime::now()
@@ -900,7 +1309,7 @@ mod tests {
                     .map(|_| {
                         scope.spawn(|| {
                             start.wait();
-                            take_code(&codes, &code, SystemTime::now())
+                            take(&codes, &code, SystemTime::now())
                         })
                     })
                     .collect();
@@ -1092,7 +1501,7 @@ mod tests {
         let dir = TempDir::new("devices-full");
         let devices = Devices::open(dir.path(), None).unwrap();
         for index in 0..MAX_DEVICES {
-            devices.enroll(&format!("d{index}")).unwrap();
+            devices.enroll(&format!("d{index}"), None).unwrap();
         }
         let code = mint_code(dir.path(), SystemTime::now()).unwrap();
         assert_eq!(

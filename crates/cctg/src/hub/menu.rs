@@ -500,6 +500,7 @@ pub fn change(
         | MenuPress::DeviceRevoke { .. }
         | MenuPress::DeviceRevokeConfirm { .. }
         | MenuPress::DeviceAdd
+        | MenuPress::FrontendAdd
         | MenuPress::Hub
         | MenuPress::CleanupDays(_)
         | MenuPress::Cleanup { .. }
@@ -642,6 +643,8 @@ pub enum MenuPress {
     },
     /// ➕: the install line of `/join`, as a message of its own.
     DeviceAdd,
+    /// 🖥: the frontend link and its QR, as messages of their own (TASK-097).
+    FrontendAdd,
     /// The hub tab (TASK-074), an owner's only.
     Hub,
     /// The age of a cleanup, one of [`CLEANUP_DAYS`].
@@ -702,6 +705,7 @@ impl MenuPress {
                     | Self::DeviceRevoke { .. }
                     | Self::DeviceRevokeConfirm { .. }
                     | Self::DeviceAdd
+                    | Self::FrontendAdd
                     | Self::Hub
                     | Self::CleanupDays(_)
                     | Self::Cleanup { .. }
@@ -780,6 +784,7 @@ pub fn data(press: &MenuPress) -> String {
         MenuPress::DeviceRevoke { id } => format!("dr:{id:08x}"),
         MenuPress::DeviceRevokeConfirm { id } => format!("drc:{id:08x}"),
         MenuPress::DeviceAdd => "da".to_owned(),
+        MenuPress::FrontendAdd => "fa".to_owned(),
         MenuPress::Hub => "hb".to_owned(),
         MenuPress::CleanupDays(days) => format!("hd:{days}"),
         MenuPress::Cleanup {
@@ -906,6 +911,7 @@ pub fn parse_callback(data: &str) -> Option<MenuPress> {
             id: device_number(id)?,
         },
         ["da"] => MenuPress::DeviceAdd,
+        ["fa"] => MenuPress::FrontendAdd,
         ["hb"] => MenuPress::Hub,
         ["hd", days] => MenuPress::CleanupDays(cleanup_days(days)?),
         _ => return None,
@@ -1053,6 +1059,8 @@ pub struct DeviceRow {
     pub seen: String,
     /// Its 🗑 asks for its second press.
     pub confirm: bool,
+    /// A frontend client (TASK-097).
+    pub frontend: bool,
 }
 
 /// The devices tab of an owner (TASK-074).
@@ -1575,8 +1583,9 @@ fn render_devices(view: &DevicesView, rows: &mut Vec<Vec<Value>>) -> String {
     // forbids that name, the crate's module.
     for (index, machine) in view.rows.iter().enumerate() {
         text.push_str(&format!(
-            "\n{}. {} · {:08x} · с {} · {} · {}",
+            "\n{}. {}{} · {:08x} · с {} · {} · {}",
             index + 1,
+            if machine.frontend { "🖥 " } else { "" },
             machine.name,
             machine.id,
             machine.joined,
@@ -1599,7 +1608,8 @@ fn render_devices(view: &DevicesView, rows: &mut Vec<Vec<Value>>) -> String {
     text.push_str(&format!(
         "\n\n{}\n\n\
 🗑 отзывает устройство: его агенты сразу теряют связь с hub, хуки больше не принимаются; вернуть его можно только новым кодом.\n\
-➕ присылает ниже отдельным сообщением строку установки с одноразовым кодом на {} минут; устройство с этим кодом будет вашим.",
+➕ присылает ниже отдельным сообщением строку установки с одноразовым кодом на {} минут; устройство с этим кодом будет вашим.\n\
+🖥 присылает ссылку и QR для десктоп-клиента, клиент будет вашим.",
         view.shared,
         CODE_TTL.as_secs() / 60
     ));
@@ -1607,6 +1617,7 @@ fn render_devices(view: &DevicesView, rows: &mut Vec<Vec<Value>>) -> String {
         button("➕ Добавить устройство", MenuPress::DeviceAdd),
         button("↻", MenuPress::Devices),
     ]);
+    rows.push(vec![button("🖥 Подключить клиент", MenuPress::FrontendAdd)]);
     text
 }
 
@@ -1816,6 +1827,7 @@ mod tests {
                     joined: "2026-09-29".into(),
                     seen: "последний вход 2 ч назад".into(),
                     confirm: index == 31,
+                    frontend: true,
                 })
                 .collect(),
             shared: "Общий секрет hub (CCTG_HUB_SECRET) отключён.".into(),
@@ -1895,6 +1907,13 @@ mod tests {
         );
         assert!(text.starts_with("Устройства (32):"), "{text}");
         assert!(transcript::telegram_len(&text) <= transcript::TELEGRAM_TEXT_LIMIT);
+        // TASK-097: 32 clients keep the whole explanation (render cuts at
+        // the limit, so its tail is the proof); each is marked.
+        assert!(
+            text.ends_with("🖥 присылает ссылку и QR для десктоп-клиента, клиент будет вашим."),
+            "{text}"
+        );
+        assert!(text.contains("\n1. 🖥 Ж"), "{text}");
         let shown = labels(&keyboard);
         let pressed = datas(&keyboard);
         assert!(shown.contains(&"· 💻 Устройства".to_owned()), "{shown:?}");
@@ -1909,6 +1928,7 @@ mod tests {
             .unwrap();
         assert_eq!(pressed[at], "menu:dr:00000000");
         assert!(pressed.contains(&"menu:da".to_owned()));
+        assert!(pressed.contains(&"menu:fa".to_owned()));
         assert!(pressed.contains(&"menu:dv".to_owned()));
         let empty = OwnerPage::Devices(DevicesView {
             rows: Vec::new(),
@@ -2016,6 +2036,7 @@ mod tests {
             MenuPress::DeviceRevoke { id: 0 },
             MenuPress::DeviceRevokeConfirm { id: u32::MAX },
             MenuPress::DeviceAdd,
+            MenuPress::FrontendAdd,
             MenuPress::Hub,
             MenuPress::CleanupDays(0),
             MenuPress::CleanupDays(90),
@@ -2078,6 +2099,8 @@ mod tests {
         assert!(MenuPress::Hub.navigates());
         assert!(MenuPress::CleanupDays(1).navigates());
         assert!(!MenuPress::DeviceAdd.navigates());
+        assert!(!MenuPress::FrontendAdd.navigates());
+        assert_eq!(parse_callback("menu:fa"), Some(MenuPress::FrontendAdd));
         assert!(
             !MenuPress::Cleanup {
                 days: 1,

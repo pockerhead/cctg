@@ -1330,9 +1330,28 @@ pub fn decode_permission(body: &[u8]) -> Result<PermissionPost, WireError> {
 /// is the credential. `200` with a [`JoinAnswer`]: the device is enrolled;
 /// `403`: the code is unknown, used or expired (one answer for all);
 /// `503`: the hub cannot enroll now (full, disk); `404`: a hub before it.
+/// TASK-097: `role: "frontend"` spends only a frontend code; a code of the
+/// other role gets `403` and stays good. `503` also when the code's owner
+/// has 8 frontends already.
 pub const JOIN_PATH: &str = "/v1/join";
 /// Longest join body: it is read before anything is authenticated.
 pub const MAX_JOIN_BODY: usize = 1024;
+
+/// What a join code enrolls (TASK-097): an agent device or a frontend
+/// client of one person.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    #[default]
+    Agent,
+    Frontend,
+}
+
+impl Role {
+    pub fn is_agent(&self) -> bool {
+        matches!(self, Self::Agent)
+    }
+}
 
 /// Body of a join request. `name`: what `/devices` calls the device (its
 /// host name); the hub cleans it. `Debug` never shows the code.
@@ -1342,12 +1361,16 @@ pub struct JoinPost {
     pub code: String,
     #[serde(default)]
     pub name: String,
+    /// The role the code must have (TASK-097); an older client sends none.
+    #[serde(default, skip_serializing_if = "Role::is_agent")]
+    pub role: Role,
 }
 
 impl fmt::Debug for JoinPost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JoinPost")
             .field("name", &self.name)
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }
@@ -1359,6 +1382,13 @@ pub struct JoinAnswer {
     pub device_id: String,
     pub name: String,
     pub secret: Secret,
+    /// What was enrolled (TASK-097). A frontend keeps its secret only when
+    /// this says `frontend`: an older hub enrolls any code as an agent.
+    #[serde(default, skip_serializing_if = "Role::is_agent")]
+    pub role: Role,
+    /// A frontend's owner as people call them; never the Telegram id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 impl fmt::Debug for JoinAnswer {
@@ -1366,6 +1396,7 @@ impl fmt::Debug for JoinAnswer {
         f.debug_struct("JoinAnswer")
             .field("device_id", &self.device_id)
             .field("name", &self.name)
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }
@@ -2536,14 +2567,21 @@ mod tests {
             v: VERSION,
             code: SECRET.into(),
             name: "box".into(),
+            role: Role::Agent,
         };
         assert!(!format!("{join:?}").contains(SECRET));
         let answer = JoinAnswer {
             device_id: "0123abcd".into(),
             name: "box".into(),
             secret: secret(),
+            role: Role::Frontend,
+            display_name: Some("Анна".into()),
         };
-        assert!(!format!("{answer:?}").contains(SECRET));
+        let shown = format!("{answer:?}");
+        assert!(
+            !shown.contains(SECRET) && !shown.contains("Анна"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -2552,6 +2590,7 @@ mod tests {
             v: VERSION,
             code: "ABCD-EFGH-JKMN-PQRS".into(),
             name: "box".into(),
+            role: Role::Agent,
         };
         assert_eq!(decode_join(&serde_json::to_vec(&post).unwrap()), Ok(post));
         assert_eq!(
@@ -2564,6 +2603,50 @@ mod tests {
         );
         assert_eq!(decode_join(br#"{"v":1}"#), Err(WireError::Malformed));
         assert_eq!(decode_join(b"code"), Err(WireError::Malformed));
+    }
+
+    /// TASK-097: the role rides a join post and answer only for a
+    /// frontend; an older client's body is an agent's.
+    #[test]
+    fn join_roles_round_trip_and_agents_look_as_before() {
+        let post = JoinPost {
+            v: VERSION,
+            code: "ABCD-EFGH-JKMN-PQRS".into(),
+            name: "box".into(),
+            role: Role::Frontend,
+        };
+        let bytes = serde_json::to_vec(&post).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""role":"frontend""#));
+        assert_eq!(decode_join(&bytes), Ok(post));
+        let old = decode_join(br#"{"v":1,"code":"ABCD","name":"box"}"#).unwrap();
+        assert_eq!(old.role, Role::Agent);
+        let agent = serde_json::to_string(&old).unwrap();
+        assert!(!agent.contains("role"), "{agent}");
+
+        let answer = JoinAnswer {
+            device_id: "0123abcd".into(),
+            name: "box".into(),
+            secret: secret(),
+            role: Role::Agent,
+            display_name: None,
+        };
+        let text = serde_json::to_string(&answer).unwrap();
+        assert!(
+            !text.contains("role") && !text.contains("display_name"),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<JoinAnswer>(&text).unwrap(), answer);
+        let frontend = JoinAnswer {
+            role: Role::Frontend,
+            display_name: Some("Анна".into()),
+            ..answer
+        };
+        let text = serde_json::to_string(&frontend).unwrap();
+        assert!(
+            text.contains(r#""role":"frontend""#) && text.contains("Анна"),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<JoinAnswer>(&text).unwrap(), frontend);
     }
 
     #[test]
