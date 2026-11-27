@@ -71,6 +71,9 @@ pub struct State {
     pub g_pending: bool,
     /// Ctrl+. presses (interrupt the running turn).
     pub interrupts: u32,
+    /// macOS: the root's `system_material` shows the real desktop. Set when a native window is
+    /// created (`app()`), so headless runs and test runtimes keep the placeholder stage.
+    pub system_material: bool,
 }
 
 /// Pending requests the answer dock shows one after another: a permission and a question.
@@ -201,6 +204,7 @@ impl State {
             palette_return: None,
             g_pending: false,
             interrupts: 0,
+            system_material: false,
             msgs,
             selected_session,
             detail,

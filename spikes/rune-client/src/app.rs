@@ -98,6 +98,13 @@ pub fn app() -> App<State> {
     let app = app.window_backdrop(rune::WindowBackdrop::Acrylic);
     #[cfg(target_os = "linux")]
     let app = app.window_backdrop(rune::WindowBackdrop::Blur);
+    // macOS: rune reports no `WindowBackdrop` there; the root's material is the backdrop only in
+    // a native window (never in a headless run, which creates none).
+    #[cfg(target_os = "macos")]
+    let app = {
+        let handle = app.handle();
+        app.on_window(move |_| handle.update(|s, _| s.system_material = true))
+    };
     let handle = app.handle();
     app.on_ready(move |_| {
         handle.update(|s, tx| {

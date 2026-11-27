@@ -421,6 +421,21 @@ fn window_backdrop_paths() {
     settle(&mut rt, 2);
     assert_eq!(stage_data(&rt), slot_data(false), "back to the placeholder");
     assert_eq!(root_alpha(&rt), 1.0);
+
+    // macOS native window: rune reports no backdrop, the root's system material is the live one.
+    // Injected through the state so this branch runs on every OS.
+    rt.update(|s, _| s.system_material = true);
+    settle(&mut rt, 2);
+    assert_eq!(
+        stage_data(&rt),
+        slot_data(true),
+        "macOS material: translucent stage"
+    );
+    assert_eq!(root_alpha(&rt), 0.0, "macOS material: no fill");
+    rt.update(|s, _| s.system_material = false);
+    settle(&mut rt, 2);
+    assert_eq!(stage_data(&rt), slot_data(false));
+    assert_eq!(root_alpha(&rt), 1.0);
 }
 
 /// One-shot sheen: a hover entry keys a new strip; leaving and entering again replaces it.

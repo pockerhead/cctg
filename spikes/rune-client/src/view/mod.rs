@@ -50,16 +50,12 @@ pub(crate) fn tokens() -> Tokens {
 }
 
 /// Whether the OS shows the real desktop blurred through the window (TASK_FINAL item 11): an
-/// active `WindowBackdrop` (Windows 11 Acrylic, Wayland Blur), or on macOS a live window, where
-/// the root's `system_material` is the backdrop and rune reports `WindowBackdrop::None`. Headless,
-/// web and every fallback say false, and the stage then draws its own placeholder desktop under
-/// a matte base (item 12).
-fn os_backdrop_live(cx: &Cx<State>) -> bool {
-    #[cfg(target_os = "macos")]
-    if rune::tooling::headless_run().is_none() {
-        return true;
-    }
-    cx.window_backdrop().is_active()
+/// active `WindowBackdrop` (Windows 11 Acrylic, Wayland Blur), or on macOS a native window, where
+/// the root's `system_material` is the backdrop and rune reports `WindowBackdrop::None`
+/// (`State::system_material`). Headless, web and every fallback say false, and the stage then
+/// draws its own placeholder desktop under a matte base (item 12).
+fn os_backdrop_live(s: &State, cx: &Cx<State>) -> bool {
+    s.system_material || cx.window_backdrop().is_active()
 }
 
 /// The root's own fill: the dark base without an OS backdrop, none over Acrylic (DWM tints it),
@@ -85,7 +81,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tokens();
     let narrow = cx.layout_with("root", |r| r[2] < NARROW).unwrap_or(false);
     let backdrop = cx.window_backdrop();
-    let live = os_backdrop_live(cx);
+    let live = os_backdrop_live(s, cx);
     let stage = effect(STAGE)
         .key("stage")
         .effect_data(crate::stage::slot_data(live))
