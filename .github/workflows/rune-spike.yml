@@ -78,6 +78,21 @@ jobs:
         with:
           name: snap-${{ matrix.os }}
           path: spikes/rune-client/snap.png
+      # The committed input scripts are what gen_scripts.py writes (LF on Linux).
+      - name: scripts unchanged
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/gen_scripts.py
+          git diff --exit-code scripts/
+      # Criterion 2 (Q3): one perf-build scroll run over 5000 messages; frame_stats.py exits 1
+      # when the scroll-frame p95 is over 8 ms. A hosted runner renders on lavapipe (software
+      # Vulkan), so a failure here is a signal to re-measure, the Q3 number is the local one.
+      - name: list perf
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --profile perf --bin rune-client
+          target/perf/rune-client --scene list-5000 --script scripts/scroll.json --frames 1200 > run-5000-ci.txt 2> run-5000-ci.txt.err
+          python3 scripts/frame_stats.py perf.md run-5000-ci.txt | tee -a "$GITHUB_STEP_SUMMARY"
       - name: lock unchanged
         run: git diff --exit-code Cargo.lock
 

@@ -1,0 +1,3 @@
+sessions: rect=[80.0, 12.0, 240.0, 776.0] backdropBlur=22.0 var(blur)=0.88 var(noblur)=4.92 ok
+inspector: rect=[1008.0, 12.0, 260.0, 776.0] backdropBlur=22.0 var(blur)=0.70 var(noblur)=3.27 ok
+rail: rect=[12.0, 12.0, 56.0, 776.0] backdropBlur=22.0 var(blur)=0.35 var(noblur)=3.65 ok

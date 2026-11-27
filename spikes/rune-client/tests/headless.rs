@@ -104,7 +104,7 @@ fn mounted_rows_bounded() {
 }
 
 #[test]
-fn scroll_does_not_commit() {
+fn scroll_commits_only_on_window_moves() {
     let mut rt = runtime((1280.0, 800.0), &["list-5000"]);
     rt.check_live_only(false);
     scroll_to(&mut rt, 20_000.0);

@@ -1,0 +1,2 @@
+mean abs diff box 400,500-900,1100: 6.674
+mean abs diff box 2000,0-2500,300: 0.000

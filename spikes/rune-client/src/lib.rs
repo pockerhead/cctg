@@ -27,8 +27,10 @@ fn web_scene() -> Option<fn(&mut State)> {
         .split('&')
         .find_map(|pair| pair.strip_prefix("scene="))?;
     let found = SCENES.iter().find(|(n, _)| *n == name).map(|(_, f)| *f);
-    if found.is_none() {
-        web_sys::console::warn_1(&format!("rune-client: no scene {name:?}").into());
+    match found {
+        // The web smoke waits for this line.
+        Some(_) => web_sys::console::log_1(&format!("rune-client scene={name}").into()),
+        None => web_sys::console::warn_1(&format!("rune-client: no scene {name:?}").into()),
     }
     found
 }

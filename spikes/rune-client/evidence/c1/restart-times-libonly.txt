@@ -1,0 +1,5 @@
+edit 1 px 16.0->48.0 exit 0 save_to_frame_ms 8439
+edit 2 px 48.0->16.0 exit 0 save_to_frame_ms 7973
+edit 3 px 16.0->48.0 exit 0 save_to_frame_ms 7371
+edit 4 px 48.0->16.0 exit 0 save_to_frame_ms 10030
+edit 5 px 16.0->48.0 exit 0 save_to_frame_ms 7869

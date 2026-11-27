@@ -9,7 +9,8 @@ lines on stdout at this rev):
 "All frames" includes the first frame (shaping, uploads). "Scroll frames" are the frames that
 moved something (rune's "animating" frames), the ones a person sees while scrolling. The Q3
 threshold applies to the median over runs of the scroll-frame p95. `--mem` takes lines
-`<run-file-name> <peak private bytes>` and adds a memory column.
+`<run-file-name> <peak private bytes>` and adds a memory column. Exit code 1 when the 5000 runs
+fail the threshold (CI gates on it).
 """
 
 import re
@@ -81,6 +82,7 @@ def main():
     lines += ["", f"Q3 threshold: p95 scroll frame CPU at 5000 <= {THRESHOLD_MS} ms: {'PASS' if verdict else 'FAIL'}", ""]
     Path(out).write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
+    return 0 if verdict else 1
 
 
-main()
+sys.exit(main())

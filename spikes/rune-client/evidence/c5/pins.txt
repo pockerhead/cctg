@@ -1,0 +1,2 @@
+Rune pins agree
+exit=0

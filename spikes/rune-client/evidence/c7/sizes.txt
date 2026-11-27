@@ -1,0 +1,11 @@
+# c7 web build sizes (local, Windows 11, rune web-build.sh release, opt-level s, thin LTO, no wasm-opt)
+| file | bytes |
+|---|---|
+| app_bg.wasm raw | 12484956 |
+| app_bg.wasm gzip (web-build.sh, python gzip default 9) | 4532690 |
+| app_bg.wasm gzip -9 | 4548604 |
+| app_bg.wasm brotli -q 11 | 3197528 |
+| app.js raw | 186200 |
+| app.js brotli -q 11 | 22088 |
+| NotoSansJP-subset.ttf (fetched by font_url, not in the wasm) | 200768 |
+| Inter x3 (copied by web-build.sh) | 888696 |

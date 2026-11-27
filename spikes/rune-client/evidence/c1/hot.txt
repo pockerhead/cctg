@@ -1,0 +1,48 @@
+# Criterion 1: rune dev hot / restart on Windows 11 (headless, no window)
+
+Tools: rune-cli at 9983027, dioxus-cli 0.7.10 (RUNE_DX), toolchain 1.99.1, CARGO_BUILD_JOBS=1.
+Command (spikes/rune-client, Git Bash):
+  rune dev --mode hot -j 1 --bin rune-client --target-dir <repo>/target -- \
+    --snap-on-patch c1/patch.png --hot-control c1/control.json --size 1280x800
+rune dev itself warns: "--mode hot on Windows is experimental because upstream dx 0.7.10 has
+known Windows patching issues"; `rune doctor` says `rune dev` defaults to restart on Windows.
+
+## Hot, run 1 (view in the lib crate, bin = `rune_client::app().run()`): run1-lib/
+- first build 282 s (-j 1), initial PNG + rune-hot-pixels generation 0, pid 34460.
+- control {"id":1,"scroll":[640,400,1200]}: scroll 40573 -> 39373, same pid.
+- 6 body edits of src/view/list.rs and 6 of src/view/shell.rs (header padding 14 -> 60): every
+  edit gave "Hot-patching: ... took 0.3-1.3 s" and a new generation, same pid 34460, scroll kept
+  39373. save->GPU readback 357-944 ms (hot-times-listmemo.txt, hot-times-header.txt).
+- BUT every patched PNG is byte-identical to the pre-edit one (md5, hot-pixel-diff*.txt; a fresh
+  control snapshot after the patch too, hot-probe-*.png). The patches never reached the view:
+  dx/subsecond patches the binary (tip) crate, and the view lived in the lib crate.
+
+## Hot, run 2 (app.rs included into both lib and bin, so the bin owns the view): run2-bin-header/
+- build 6.7 s (cached), generation 0 at 9.2 s, pid 3572, scroll request ok (40573 -> 39373).
+- first edit (shell.rs header padding): "Hot-patching: src\view took 1098ms", then
+  "thread 'main' has overflowed its stack", "Application [server] exited with error: exit code:
+  0xc00000fd". The app died at the first patch that actually reached the view. Later edits were
+  patched into nothing (no app).
+
+## Hot, run 3 (same layout, fresh `rune dev`): run3-fatbin/
+- "Failed to generate fat binary: rust-lld: error: ...\rune-hot\libdeps-03037c93.a: unknown file
+  type", "Build failed". No app started.
+
+Hot verdict: does not work on Windows 11 at this rev with dx 0.7.10 (patch reaches nothing,
+or crashes the app, or the build fails). Candidate upstream issue (stack overflow on the first
+patch, fat-binary link failure).
+
+## Restart (plan step 7.2): restart-binincl/ (current layout), restart-libonly/ (bin links the lib)
+`rune dev --mode restart` reruns `cargo run` after a save. Measured as edit + timed
+`cargo run --locked -j 1 --bin rune-client -- --snap restart-k.png --size 1280x800`, 5 edits of
+src/view/list.rs (row padding 16 <-> 48; the PNGs alternate, so each edit shows):
+- current layout: 9538, 9170, 8653, 7825, 8539 ms (median 8653); compile 4.8-6.0 s of it.
+- lib-only layout: 8439, 7973, 7371, 10030, 7869 ms (median 7973); compile 4.3-7.0 s.
+- the rest is process start, GPU init ~0.23 s, debug first frame ~0.59 s and the 2x PNG
+  encode; a window has no PNG encode, so a window's save->frame is about compile + 1 s.
+- add up to 150 ms of restart polling (restart.rs:13).
+State survives a restart through `SPIKE_PERSIST_DIR` prefs (detail, session, scroll); that the
+window comes back in the same place is a user check (U1).
+
+Q1 reading: hot fails; restart works but save->frame is ~8-9 s at -j 1, over the 5 s the partial
+pass asks for. Not "no live reload at all" either. The number is with the machine's -j 1 rule.

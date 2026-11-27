@@ -1,0 +1,7 @@
+sessions: focused=['session-1'] composer=[None, ''] status/dock=[None, None, None, '', 'Bash · cargo test -p hub slots', '']
+feed: focused=['conversation'] composer=[None, ''] status/dock=[None, None, None, '', 'Bash · cargo test -p hub slots', '']
+dock: focused=['dock-0'] composer=[None, ''] status/dock=[None, None, None, '', 'Bash · cargo test -p hub slots', '']
+question: focused=['dock-0'] composer=[None, ''] status/dock=[None, None, None, '', 'AskUserQuestion · Which slot takes the new session?', 'Bash: allow']
+palette: focused=['input'] composer=[None, ''] status/dock=[None, None, None, '', 'AskUserQuestion · Which slot takes the new session?', 'Bash: allow']
+composer: focused=['composer'] composer=[None, 'привет, 日本語'] status/dock=[None, None, None, '', 'AskUserQuestion · Which slot takes the new session?', 'Bash: allow']
+end: focused=['conversation'] composer=[None, 'привет, 日本語'] status/dock=[None, None, None, 'interrupted ×1', 'AskUserQuestion · Which slot takes the new session?', 'Bash: allow']

@@ -1,0 +1,116 @@
+    Updating git repository `https://github.com/anomalyco/rune`
+    Updating crates.io index
+     Locking 23 packages to highest Rust 1.99.1 compatible versions
+      Adding accesskit_atspi_common v0.21.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding accesskit_macos v0.27.2 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding accesskit_windows v0.35.2 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+    Removing assert_matches v1.5.0
+    Removing atomig v0.4.3
+    Removing atomig-macro v0.4.0
+    Removing avif-decode v3.0.0
+    Removing avif-parse v2.1.0
+    Removing bincode-next v3.1.1
+    Removing bit-set v0.11.1
+    Removing bit-vec v0.10.1
+    Removing bitreader v0.3.11
+    Removing borsh v1.8.1
+    Removing borsh-derive v1.8.1
+    Removing bstr v1.13.1
+    Removing byteorder v1.5.0
+    Removing chacha20 v0.10.2
+    Removing derive_more v2.1.1
+    Removing derive_more-impl v2.1.1
+    Removing either v1.19.0
+    Removing either-or-both v0.3.1
+    Removing erased-serde v0.4.11
+    Removing fallible_collections v0.5.2
+    Removing fixed_decimal v0.7.3
+    Removing fnv v1.0.7
+    Removing gungraun v0.20.0
+    Removing gungraun-common v0.1.0
+    Removing gungraun-macros v0.10.0
+    Removing gungraun-runner v0.20.0
+    Removing heck v0.5.0
+    Removing icu_decimal v2.3.0
+    Removing icu_decimal_data v2.3.0
+    Removing icu_list v2.3.0
+    Removing icu_list_data v2.3.0
+    Removing icu_locale v2.3.1
+    Removing icu_locale_data v2.3.0
+    Removing icu_plurals v2.3.0
+    Removing icu_plurals_data v2.3.0
+    Removing imgref v1.12.3
+    Removing inotify v0.11.5
+    Removing inotify-sys v0.1.8
+    Removing kqueue v1.2.1
+    Removing kqueue-sys v1.1.2
+    Removing leb128 v0.2.7
+    Removing linkme v0.3.37
+    Removing linkme-impl v0.3.37
+    Removing lodepng v3.12.2
+    Removing luau0-src v0.23.0+luau745
+    Removing mio v1.2.4
+    Removing mlua v0.12.2 (https://github.com/mlua-rs/mlua?rev=a0ad4535fc72ba89967a931c5be57b162b5f0f3f#a0ad4535)
+    Removing mlua-sys v0.13.0 (https://github.com/mlua-rs/mlua?rev=a0ad4535fc72ba89967a931c5be57b162b5f0f3f#a0ad4535)
+      Adding naga v30.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+    Removing nasm-rs v0.3.2
+    Removing notify v8.2.1
+    Removing notify-types v2.2.0
+    Removing objc2-core-services v0.3.2
+    Removing ordered-float v2.10.1
+      Adding parley_engine v0.12.0 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+    Removing paste v1.0.15
+    Removing pastey v0.2.3
+    Removing proc-macro-error-attr3 v3.1.1
+    Removing proc-macro-error3 v3.1.1
+    Removing proptest v1.12.0
+    Removing quick-error v1.2.3
+    Removing rand v0.10.3
+    Removing rand_core v0.10.1
+    Removing rand_xorshift v0.5.0
+    Removing rapidhash v4.5.1
+    Removing rav1d v1.1.0
+    Removing raw-cpuid v11.6.0
+    Removing regex-automata v0.4.18
+    Removing regex-syntax v0.8.11
+    Removing rfd v0.17.2
+      Adding rune v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-client v0.0.0 (spikes/rune-client)
+      Adding rune-core v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-edit v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-gpu v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-highlights v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-image v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-kit v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-media v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-motion v0.1.0 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-spell v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-staging v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-taffy v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-text v0.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding rune-tiny-skia-path v0.11.4 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+    Removing rusty-fork v0.3.1
+    Removing ryu v1.0.23
+      Adding sctk-adwaita v0.10.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+    Removing serde-value v0.7.0
+    Removing spin v0.9.9
+    Removing strum v0.26.3
+    Removing strum_macros v0.26.4
+    Removing to_method v1.1.0
+    Removing toml_writer v1.2.0+spec-1.1.0
+    Removing typeid v1.0.3
+    Removing unarray v0.1.4
+    Removing unty-next v0.1.2
+    Removing wait-timeout v0.2.1
+    Removing wasi v0.11.1+wasi-snapshot-preview1
+    Removing wasmi v1.1.0
+    Removing wasmi_collections v1.1.0
+    Removing wasmi_core v1.1.0
+    Removing wasmi_ir v1.1.0
+    Removing wasmparser v0.239.0
+      Adding wgpu-hal v30.0.1 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+      Adding winit v0.30.13 (https://github.com/anomalyco/rune?rev=9983027377bb666599b34c803adefc6e968e6b9b#99830273)
+    Removing yuv v0.8.20
+    Removing zerocopy v0.7.35
+    Removing zerocopy-derive v0.7.35
+note: pass `--verbose` to see 77 unchanged dependencies behind latest
