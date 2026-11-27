@@ -72,7 +72,7 @@
     Removing regex-syntax v0.8.11
     Removing rfd v0.17.2
       Adding rune v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
-      Adding rune-client v0.0.0 (C:\Users\user\dev\cctg\spikes\rune-client)
+      Adding rune-client v0.0.0 (spikes/rune-client)
       Adding rune-core v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
       Adding rune-edit v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
       Adding rune-gpu v0.0.1 (https://github.com/anomalyco/rune?rev=dacf5d89ba56939c5ff2565c7e6a2983f7f7e276#dacf5d89)
