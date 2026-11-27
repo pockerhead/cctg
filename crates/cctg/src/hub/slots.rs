@@ -356,6 +356,19 @@
 //! has its own scheduler and its own twin budget; the right to delete is
 //! each group's own.
 //!
+//! Fleet events (TASK-099, see [`fleet`]): with [`Slots::fleet_asks`], the
+//! actor projects what a frontend may see after every `pump()` and its bus
+//! emits the differences under its own epoch and sequence number, keeping
+//! the last [`fleet::RING`] for replay. A frontend link attaches through
+//! `fleet_asks` and gets a snapshot, a replay or a resync plus the live
+//! events, with nothing lost or repeated between them. The actor never
+//! waits on a reader; Telegram's pacing and barriers do not apply to this
+//! stream. Known limits: the end of a call without `PostToolUse` and an
+//! interrupt come from the transcript read, which waits while Telegram is
+//! behind (or with `Stop`); a compaction counts only in a slot with a topic;
+//! a prompt that ended before it reached Telegram leaves as removed, not
+//! closed; a question of a session without a topic is not there.
+//!
 //! Logs carry short session ids, slot ordinals, group numbers and fixed
 //! text; never a path, a folder, a title, a chat id, message text, a file
 //! name or a caption.
@@ -381,6 +394,7 @@ use super::config::Allowlist;
 use super::console;
 use super::devices::{Devices, Revoked};
 use super::fetch::{self, Fetch, Fetched};
+use super::fleet;
 use super::groups::{self, GroupLookup, KnownGroups, Membership, Missing, PickAction, PickRow};
 use super::ingress::{AgentEvent, MAX_PERMISSION_WAITS, PermissionAsk, QuestionAsk};
 use super::mention;
@@ -2003,6 +2017,10 @@ pub struct Slots {
     asks: Option<mpsc::Receiver<PermissionAsk>>,
     /// `/brief` and `/full`, see [`Slots::transcript_asks`].
     transcript_asks: Option<mpsc::Receiver<TranscriptAsk>>,
+    /// The neutral fleet event bus (TASK-099), on with [`Slots::fleet_asks`].
+    fleet: Option<fleet::Bus>,
+    /// Frontend links attaching to [`Slots::fleet`].
+    fleet_asks: Option<mpsc::Receiver<fleet::FleetAsk>>,
     /// Session reads out to agents, by read id.
     reads: HashMap<u64, Pending>,
     /// Slots whose front message waits for its history's compression
@@ -2319,6 +2337,8 @@ impl Slots {
             prompts: Prompts::default(),
             asks: None,
             transcript_asks: None,
+            fleet: None,
+            fleet_asks: None,
             reads: HashMap::new(),
             compressing: HashSet::new(),
             mention_albums: HashMap::new(),
@@ -2555,6 +2575,55 @@ impl Slots {
         asks
     }
 
+    /// The channel frontend links attach to the fleet events through; call
+    /// before [`Self::run`]. Turns the fleet event bus on.
+    pub fn fleet_asks(&mut self) -> mpsc::Sender<fleet::FleetAsk> {
+        self.fleet = Some(fleet::Bus::new(fleet::RING, Instant::now()));
+        let (asks, asks_rx) = mpsc::channel(16);
+        self.fleet_asks = Some(asks_rx);
+        asks
+    }
+
+    /// Publishes what changed for frontends since the last call.
+    fn publish_fleet(&mut self) {
+        let Some(bus) = self.fleet.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let compacting = self
+            .compactions
+            .iter()
+            .filter(|(_, compaction)| compaction.done.is_none() && compaction.settled.is_none())
+            .map(|(session, compaction)| (session.as_str(), compaction.auto))
+            .collect();
+        let inputs = fleet::Inputs {
+            registry: &self.registry,
+            prompts: &self.prompts,
+            questions: &self.questions,
+            activity: &self.activity,
+            compacting,
+            started_agents: &self.started_agents,
+            now,
+        };
+        let next = fleet::project(&inputs, bus.current(), bus.epoch());
+        bus.publish(next, now);
+        if let Some(rate) = bus.report_due(now) {
+            info!(
+                total = rate.total,
+                last_hour = rate.last_hour,
+                busiest_minute = rate.busiest_minute,
+                "fleet events"
+            );
+        }
+    }
+
+    fn on_fleet_ask(&mut self, ask: fleet::FleetAsk) {
+        if let Some(bus) = &self.fleet {
+            // A link that went away meanwhile is fine.
+            let _ = ask.reply.send(bus.attach(ask.since));
+        }
+    }
+
     /// Runs until [`Control::Stop`]; a closed input channel is just no
     /// longer polled. On stop, hook posts and agent frames already queued are
     /// handled and the last registry snapshot is on disk before it returns;
@@ -2569,7 +2638,9 @@ impl Slots {
         let mut asks = self.asks.take();
         let mut question_asks = self.question_asks.take();
         let mut transcript_asks = self.transcript_asks.take();
+        let mut fleet_asks = self.fleet_asks.take();
         self.pump();
+        self.publish_fleet();
         loop {
             let deadline = self.next_deadline();
             let ask = async {
@@ -2590,12 +2661,19 @@ impl Slots {
                     None => std::future::pending().await,
                 }
             };
+            let fleet_ask = async {
+                match fleet_asks.as_mut() {
+                    Some(asks) => asks.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 Some(event) = agents.recv() => self.on_agent(event),
                 Some(post) = hooks.recv() => self.on_hook(&post),
                 Some(ask) = ask => self.on_permission_ask(ask),
                 Some(ask) = question_ask => self.on_question_ask(ask),
                 Some(ask) = transcript_ask => self.on_transcript_ask(ask),
+                Some(ask) = fleet_ask => self.on_fleet_ask(ask),
                 Some(control) = control.recv() => {
                     if control == Control::Stop {
                         break;
@@ -2606,6 +2684,7 @@ impl Slots {
                 () = sleep_until(deadline) => self.on_tick(),
             }
             self.pump();
+            self.publish_fleet();
         }
         // New posts and frames now fail at ingress (a hook gets 503 and
         // spools it) instead of being accepted and lost with the receiver.
@@ -16424,6 +16503,8 @@ mod tests {
         stream_ids: bool,
         /// The id each new message got, by the index of its op.
         ids: Mutex<HashMap<usize, i64>>,
+        /// Every call is answered with a long `retry_after` (TASK-099).
+        flood: AtomicBool,
     }
 
     impl Fake {
@@ -16454,6 +16535,9 @@ mod tests {
 
     impl Fake {
         async fn answer(&self, op: &Op) -> Delivery {
+            if self.flood.load(Ordering::SeqCst) {
+                return Err(ApiError::RetryAfter(Duration::from_secs(600)));
+            }
             let send = matches!(
                 op,
                 Op::Send { .. } | Op::SendDocument { .. } | Op::SendPhoto { .. }
@@ -16557,6 +16641,7 @@ mod tests {
         _to_agent: Vec<mpsc::Receiver<HubMsg>>,
         asks: mpsc::Sender<PermissionAsk>,
         questions: mpsc::Sender<QuestionAsk>,
+        fleet: mpsc::Sender<fleet::FleetAsk>,
     }
 
     fn options() -> Options {
@@ -16584,6 +16669,7 @@ mod tests {
         let mut slots = Slots::new(registry, store, outbox, options);
         let asks = slots.permission_asks();
         let questions = slots.question_asks();
+        let fleet = slots.fleet_asks();
         let (agents, agents_rx) = mpsc::channel(16);
         let (hooks, hooks_rx) = mpsc::channel(16);
         let (control, control_rx) = mpsc::unbounded_channel();
@@ -16597,6 +16683,7 @@ mod tests {
             _to_agent: Vec::new(),
             asks,
             questions,
+            fleet,
         }
     }
 
@@ -22741,6 +22828,7 @@ again"
         let mut slots = Slots::new(registry, store, outbox, options);
         let asks = slots.permission_asks();
         let questions = slots.question_asks();
+        let fleet = slots.fleet_asks();
         let (agents, agents_rx) = mpsc::channel(16);
         let (hooks, hooks_rx) = mpsc::channel(16);
         let (control, control_rx) = mpsc::unbounded_channel();
@@ -22754,6 +22842,7 @@ again"
             _to_agent: Vec::new(),
             asks,
             questions,
+            fleet,
         }
     }
 
@@ -41050,5 +41139,299 @@ again"
             got(&mut agent).files,
             [format!("(голосовое, распознано) {WORDS}")]
         );
+    }
+
+    // TASK-099: the neutral fleet event stream of the actor.
+
+    impl Rig {
+        async fn attach(&self, since: Option<crate::fleet::Cursor>) -> fleet::Attached {
+            let (reply, attached) = oneshot::channel();
+            self.fleet
+                .send(fleet::FleetAsk { since, reply })
+                .await
+                .unwrap();
+            tokio::time::timeout(WAIT, attached)
+                .await
+                .expect("attached in time")
+                .expect("the actor answers")
+        }
+
+        async fn feed(&self) -> fleet::Feed {
+            let (start, feed) = fleet::Feed::start(self.attach(None).await, fleet::Viewer::Owner);
+            assert!(matches!(start, fleet::FeedStart::Snapshot(_)), "{start:?}");
+            feed
+        }
+    }
+
+    /// The events of `feed` until `enough` holds for all seen so far.
+    async fn fleet_until(
+        feed: &mut fleet::Feed,
+        enough: impl Fn(&[crate::fleet::Event]) -> bool,
+    ) -> Vec<crate::fleet::Event> {
+        let mut seen = Vec::new();
+        let reached = async {
+            while !enough(&seen) {
+                match feed.recv().await {
+                    fleet::FeedItem::Event { event, .. } => seen.push(event),
+                    other => panic!("not an event: {other:?}"),
+                }
+            }
+        };
+        if tokio::time::timeout(WAIT, reached).await.is_err() {
+            panic!("fleet events never came: {seen:?}");
+        }
+        seen
+    }
+
+    /// The views of session `id` among `events`, in order.
+    fn session_views<'a>(
+        events: &'a [crate::fleet::Event],
+        id: &str,
+    ) -> Vec<&'a crate::fleet::SessionView> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                crate::fleet::Event::SessionUpsert(view) if view.id == id => Some(&**view),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn running_ids(view: &crate::fleet::SessionView) -> Vec<&str> {
+        view.running.iter().map(|run| run.id.as_str()).collect()
+    }
+
+    /// Fails on a Telegram-looking key, number or string anywhere in `value`.
+    fn assert_no_telegram_ids(
+        value: &serde_json::Value,
+        numbers: &HashSet<i64>,
+        strings: &HashSet<String>,
+    ) {
+        const KEYS: [&str; 10] = [
+            "chat",
+            "chat_id",
+            "thread_id",
+            "topic_id",
+            "message_id",
+            "message_thread_id",
+            "from_id",
+            "user_id",
+            "callback_data",
+            "request_id",
+        ];
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, inner) in map {
+                    assert!(!KEYS.contains(&key.as_str()), "key {key} in {value}");
+                    assert!(!strings.contains(key), "key {key} in {value}");
+                    assert_no_telegram_ids(inner, numbers, strings);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for inner in items {
+                    assert_no_telegram_ids(inner, numbers, strings);
+                }
+            }
+            serde_json::Value::Number(number) => {
+                assert!(
+                    !number.as_i64().is_some_and(|n| numbers.contains(&n)),
+                    "number {number}"
+                );
+            }
+            serde_json::Value::String(text) => {
+                assert!(!strings.contains(text), "string {text}");
+            }
+            serde_json::Value::Bool(_) | serde_json::Value::Null => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_events_carry_no_telegram_ids() {
+        let mut rig = rig(Fake::default(), message_options());
+        let mut feed = rig.feed().await;
+        two_live_slots(&mut rig, false).await;
+        rig.agents.send(permission(1, "abcde", "p")).await.unwrap();
+        let ops = settled(&rig, |ops| prompts(ops).len() == 1).await;
+        let (_, _, message_id) = prompts(&ops).remove(0);
+        // Let Done::Permission record the message id.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rig.control
+            .send(press("q1", Some(message_id), "allow:abcde"))
+            .unwrap();
+        let _answered = question_ask(&rig, A).await;
+        let ops = settled(&rig, |ops| prompts(ops).len() == 2).await;
+        let question = question_id(&ops, 0);
+        rig.hook(tool_start(A, 1)).await;
+        rig.hook(hook(
+            A,
+            HookEvent::ToolEnd {
+                tool_use_id: "t1".into(),
+            },
+        ))
+        .await;
+        let events = fleet_until(&mut feed, |events| {
+            let decided = events.iter().any(|event| {
+                matches!(
+                    event,
+                    crate::fleet::Event::InteractionUpsert(view)
+                        if matches!(view.body, crate::fleet::Body::Permission { .. })
+                            && view.state != crate::fleet::InteractionState::Open
+                )
+            });
+            let asked = events.iter().any(|event| {
+                matches!(
+                    event,
+                    crate::fleet::Event::InteractionUpsert(view)
+                        if matches!(view.body, crate::fleet::Body::Question { .. })
+                )
+            });
+            let views = session_views(events, A);
+            let ran = views
+                .iter()
+                .position(|view| running_ids(view) == ["t1"])
+                .is_some_and(|at| views[at..].iter().any(|view| view.running.is_empty()));
+            decided && asked && ran
+        })
+        .await;
+        let snapshot = match fleet::Feed::start(rig.attach(None).await, fleet::Viewer::Owner).0 {
+            fleet::FeedStart::Snapshot(snapshot) => snapshot,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(snapshot.slots.len(), 1);
+        assert_eq!(snapshot.interactions.len(), 2, "{snapshot:?}");
+
+        let mut numbers: HashSet<i64> = HashSet::from([1001, message_id]);
+        numbers.extend(100..*rig.fake.next_topic.lock().unwrap());
+        numbers.extend(1000..*rig.fake.next_message.lock().unwrap());
+        numbers.extend(rig.fake.ids.lock().unwrap().values().copied());
+        let mut strings: HashSet<String> = numbers.iter().map(i64::to_string).collect();
+        strings.insert("abcde".into());
+        strings.insert(question);
+        for event in &events {
+            assert_no_telegram_ids(&serde_json::to_value(event).unwrap(), &numbers, &strings);
+        }
+        assert_no_telegram_ids(
+            &serde_json::to_value(&snapshot).unwrap(),
+            &numbers,
+            &strings,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_burst_reaches_the_fleet_while_the_scheduler_waits_out_a_retry_after() {
+        let rig = rig(Fake::default(), options());
+        let mut feed = rig.feed().await;
+        rig.hook(start(A, 10)).await;
+        settled(&rig, |ops| count(ops, is_create) == 1).await;
+        // Let the start's own ops (icon, status) go out first.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        rig.fake.flood.store(true, Ordering::SeqCst);
+        let before = rig.fake.ops().len();
+        rig.hook(stop(A, Some("x"))).await;
+        settled(&rig, |ops| ops.len() > before).await;
+        // That op got a retry_after of 600 s: the queue waits.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let paused = rig.fake.ops().len();
+        for step in 0..20 {
+            rig.hook(tool_start(A, step)).await;
+            rig.hook(hook(
+                A,
+                HookEvent::ToolEnd {
+                    tool_use_id: format!("t{step}"),
+                },
+            ))
+            .await;
+        }
+        let events = fleet_until(&mut feed, |events| {
+            let views = session_views(events, A);
+            let every = (0..20).all(|step| {
+                let id = format!("t{step}");
+                views.iter().any(|view| running_ids(view) == [id.as_str()])
+            });
+            every && views.last().is_some_and(|view| view.running.is_empty())
+        })
+        .await;
+        assert!(!session_views(&events, A).is_empty());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake.ops().len(),
+            paused,
+            "Telegram got nothing during the burst"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_after_restart_asks_for_resync() {
+        let rig = rig(Fake::default(), options());
+        rig.hook(start(A, 10)).await;
+        settled(&rig, |ops| count(ops, is_create) == 1).await;
+        let (start, mut feed) = fleet::Feed::start(rig.attach(None).await, fleet::Viewer::Owner);
+        let fleet::FeedStart::Snapshot(before) = start else {
+            panic!("{start:?}");
+        };
+        assert_eq!(before.slots.len(), 1);
+        rig.control.send(Control::Stop).unwrap();
+        let closed = async { while feed.recv().await != fleet::FeedItem::Closed {} };
+        tokio::time::timeout(WAIT, closed)
+            .await
+            .expect("the feed closes with the actor");
+        let saved = async {
+            loop {
+                let registry = RegistryStore::open(rig.dir.path())
+                    .unwrap()
+                    .load(GroupChat::UNIT)
+                    .unwrap();
+                if !registry.slots.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, saved)
+            .await
+            .expect("registry.json has the slot");
+        let Rig { dir, .. } = rig;
+        let rig = rig_in(Fake::default(), options(), dir);
+        let (start, _feed) =
+            fleet::Feed::start(rig.attach(Some(before.cursor)).await, fleet::Viewer::Owner);
+        let fleet::FeedStart::Resync(why, snapshot) = start else {
+            panic!("{start:?}");
+        };
+        assert_eq!(why, crate::fleet::Resync::Restarted);
+        assert_eq!(snapshot.slots.len(), 1, "{snapshot:?}");
+        assert_ne!(snapshot.cursor.epoch, before.cursor.epoch);
+    }
+
+    #[tokio::test]
+    async fn fleet_session_shows_a_running_compaction() {
+        let dir = TempDir::new("slots-fleet-compact");
+        let (_fake, mut slots) = live_slots(&dir, message_options());
+        let _fleet = slots.fleet_asks();
+        slots.on_hook(&start(A, 10));
+        slots
+            .registry
+            .topic_created(SlotId(0), Chat::GROUP, 100, "a", None);
+        let compacting = |slots: &mut Slots| {
+            slots.publish_fleet();
+            let bus = slots.fleet.as_ref().expect("bus");
+            let snapshot = bus
+                .current()
+                .snapshot_for(fleet::Viewer::Owner, bus.cursor());
+            snapshot
+                .sessions
+                .iter()
+                .find(|view| view.id == A)
+                .expect("session view")
+                .compacting
+                .clone()
+        };
+        assert_eq!(compacting(&mut slots), None);
+        slots.on_hook(&hook(A, compact("auto")));
+        assert_eq!(
+            compacting(&mut slots),
+            Some(crate::fleet::Compacting { auto: Some(true) })
+        );
+        slots.on_hook(&hook(A, compacted(10)));
+        assert_eq!(compacting(&mut slots), None);
     }
 }

@@ -468,6 +468,11 @@ impl Asks {
         self.asks.remove(&key)
     }
 
+    /// Every ask with its key, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &Ask)> + '_ {
+        self.asks.iter().map(|(key, ask)| (*key, ask))
+    }
+
     /// Every key, oldest first.
     pub fn keys(&self) -> Vec<u64> {
         self.asks.keys().copied().collect()

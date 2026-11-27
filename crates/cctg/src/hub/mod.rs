@@ -8,6 +8,7 @@ pub mod config;
 pub mod console;
 pub mod devices;
 pub mod fetch;
+pub mod fleet;
 pub mod groups;
 pub mod ingress;
 pub mod mention;
@@ -481,6 +482,9 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     let permission_asks = slots.permission_asks();
     let question_asks = slots.question_asks();
     let transcript_asks = slots.transcript_asks();
+    // TASK-099: the bus runs for the rate counter; TASK-101 hands this
+    // sender to the frontend link.
+    let _fleet_asks = slots.fleet_asks();
     slots.fetch_files(api.clone());
     // TASK-085: voice messages to text, when the helper and its model are
     // here (the hub image has them). Paths are never logged.

@@ -301,6 +301,22 @@ impl Activity {
     pub fn working(&self) -> bool {
         self.turn || !self.running.is_empty()
     }
+
+    /// Between a prompt and the end of its turn.
+    pub fn in_turn(&self) -> bool {
+        self.turn
+    }
+
+    pub fn interrupt_sent(&self) -> bool {
+        self.interrupt_sent
+    }
+
+    /// `(id, line)` of the calls that run, oldest first.
+    pub fn running(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.running
+            .iter()
+            .map(|running| (running.id.as_str(), running.line.as_str()))
+    }
 }
 
 /// The first line of the status message.

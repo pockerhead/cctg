@@ -10,6 +10,7 @@ pub mod device;
 pub mod doctor;
 pub mod download;
 pub mod files;
+pub mod fleet;
 pub mod hook;
 pub mod hub;
 pub mod join;

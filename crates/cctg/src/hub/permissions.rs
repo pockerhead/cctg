@@ -213,6 +213,10 @@ pub struct Prompt {
     /// The team member whose press fixed the answer (TASK-036); `None`
     /// outside a team.
     pub decided_by: Option<String>,
+    /// Of the request, for the neutral fleet view (TASK-099).
+    pub tool_name: String,
+    pub description: String,
+    pub input_preview: String,
 }
 
 impl Prompt {
@@ -240,6 +244,9 @@ impl Prompt {
             hook: false,
             opened: Instant::now(),
             decided_by: None,
+            tool_name: request.tool_name.clone(),
+            description: request.description.clone(),
+            input_preview: request.input_preview.clone(),
         }
     }
 
@@ -343,6 +350,13 @@ impl Prompts {
 
     pub fn get(&self, key: u64) -> Option<&Prompt> {
         self.prompts.get(&key)
+    }
+
+    /// Every prompt with its key, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &Prompt)> + '_ {
+        self.order
+            .iter()
+            .filter_map(|key| self.prompts.get(key).map(|prompt| (*key, prompt)))
     }
 
     pub fn get_mut(&mut self, key: u64) -> Option<&mut Prompt> {
