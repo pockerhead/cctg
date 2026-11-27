@@ -16,6 +16,10 @@ crate-type = ["cdylib", "rlib"]
 name = "rune-client"
 path = "src/main.rs"
 
+[[bin]]
+name = "overlay"
+path = "src/bin/overlay.rs"
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b", features = ["markdown"] }
@@ -25,6 +29,10 @@ bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b", features = ["tooling"] }
+
+# The overlay bin reads the OS cursor while its window is click-through (same major as rune's).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "9983027377bb666599b34c803adefc6e968e6b9b", features = ["webgl"] }

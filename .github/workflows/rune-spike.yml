@@ -1,0 +1,162 @@
+# TASK-098 rune spike (spikes/rune-client, branch research/rune-spike only): the pinned rune
+# rev builds and tests on Linux, Windows and macOS, the web build comes out of rune's own
+# web-build.sh, a headless Chromium smoke checks WebGPU and the WebGL2 fallback, and the page
+# goes to GitHub Pages for the phone and Telegram Mini App checks. Actions are pinned to
+# commits. No secret is used.
+name: rune-spike
+
+on:
+  push:
+    branches: ["research/rune-spike"]
+    paths: ["spikes/rune-client/**", ".github/workflows/rune-spike.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rune-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.99.1"
+  WASM_BINDGEN: "0.2.129"
+  PLAYWRIGHT: "1.65.1"
+
+defaults:
+  run:
+    working-directory: spikes/rune-client
+    shell: bash
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: spikes/rune-client
+      - name: linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers
+      - name: rune pins
+        if: runner.os == 'Linux'
+        run: python3 ci/check_rune_pins.py --rune-manifest ci/rune-Cargo.toml --wasm-bindgen-cli "$WASM_BINDGEN"
+      - name: fmt
+        run: cargo fmt -- --check
+      - name: build
+        run: cargo build --locked
+      - name: test
+        run: cargo test --locked -- --test-threads 1
+      # Headless render of one scene. Hosted Windows runners have no GPU; a failure there is
+      # recorded, not fatal (README of the spike says so).
+      - name: snapshot
+        id: snap
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        run: |
+          if ! cargo run --locked --bin rune-client -- --scene brief --snap snap.png --settle; then
+            if [ "$RUNNER_OS" = macOS ]; then
+              echo "::warning::native Metal snapshot failed, retrying with RUNE_GPU_BACKEND=wgpu"
+              RUNE_GPU_BACKEND=wgpu cargo run --locked --bin rune-client -- --scene brief --snap snap.png --settle
+            else
+              exit 1
+            fi
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.snap.outcome == 'success'
+        with:
+          name: snap-${{ matrix.os }}
+          path: spikes/rune-client/snap.png
+      - name: lock unchanged
+        run: git diff --exit-code Cargo.lock
+
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: spikes/rune-client
+          cache-all-crates: true
+      - name: wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+      - name: brotli
+        run: sudo apt-get update && sudo apt-get install -y brotli
+      - name: web build
+        run: bash scripts/web.sh "$GITHUB_WORKSPACE/web-out"
+      - name: sizes
+        run: |
+          wasm="$GITHUB_WORKSPACE/web-out/app_bg.wasm"
+          {
+            echo "| file | bytes |"
+            echo "|---|---|"
+            echo "| app_bg.wasm raw | $(wc -c < "$wasm") |"
+            echo "| app_bg.wasm gzip -9 | $(gzip -9 -c "$wasm" | wc -c) |"
+            echo "| app_bg.wasm brotli -q 11 | $(brotli -q 11 -c "$wasm" | wc -c) |"
+            echo "| app.js raw | $(wc -c < "$GITHUB_WORKSPACE/web-out/app.js") |"
+            echo "| NotoSansJP-subset.ttf (fetched, not in the wasm) | $(wc -c < "$GITHUB_WORKSPACE/web-out/NotoSansJP-subset.ttf") |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-spike
+          path: web-out
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: web-out
+
+  web-smoke:
+    needs: wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-spike
+          path: web-out
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: playwright
+        run: |
+          npm i --no-save "playwright@$PLAYWRIGHT"
+          npx playwright install --with-deps chromium
+      - name: smoke
+        run: node ci/web-smoke.mjs "$GITHUB_WORKSPACE/web-out" "$GITHUB_WORKSPACE/web-shots"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: web-smoke-shots
+          path: web-shots
+
+  pages:
+    needs: [wasm, web-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deploy
