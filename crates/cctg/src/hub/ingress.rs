@@ -2449,7 +2449,7 @@ mod tests {
         let connected = tokio::time::Instant::now();
         tokio::time::sleep(late).await;
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let connector = tokio_rustls::TlsConnector::from(crate::tls::pinned_config(pin).unwrap());
+        let connector = tokio_rustls::TlsConnector::from(cctg_pin::pinned_config(pin).unwrap());
         let stream = connector.connect(name, tcp).await.expect("in time");
         let (mut read, mut write) = tokio::io::split(stream);
         let trickle = async {

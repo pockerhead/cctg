@@ -1,8 +1,9 @@
-const SOURCES: [(&str, &str); 7] = [
+const SOURCES: [(&str, &str); 8] = [
     ("claude.rs", include_str!("../src/claude.rs")),
     ("lib.rs", include_str!("../src/lib.rs")),
     ("markdown.rs", include_str!("../src/markdown.rs")),
     ("render.rs", include_str!("../src/render.rs")),
+    ("rows.rs", include_str!("../src/rows.rs")),
     ("split.rs", include_str!("../src/split.rs")),
     ("stream.rs", include_str!("../src/stream.rs")),
     ("subagent.rs", include_str!("../src/subagent.rs")),

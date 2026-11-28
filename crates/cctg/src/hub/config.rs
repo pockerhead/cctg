@@ -56,6 +56,8 @@ pub const VOICE_MODEL_VAR: &str = "CCTG_VOICE_MODEL";
 /// Optional (TASK-101): `ip:port` of the WebSocket listener of browser
 /// frontends, always TLS; unset: no such listener.
 pub const FRONT_WS_LISTEN_VAR: &str = "CCTG_FRONT_WS_LISTEN";
+/// Optional web bundle served by the frontend WebSocket listener (TASK-103).
+pub const WEB_DIR_VAR: &str = "CCTG_FRONT_WEB_DIR";
 /// With [`FRONT_WS_LISTEN_VAR`]: the DNS name its Let's Encrypt certificate
 /// is for (`<ip-with-dashes>.sslip.io`); the hub gets and renews it itself.
 pub const FRONT_WS_NAME_VAR: &str = "CCTG_FRONT_WS_NAME";
@@ -111,6 +113,8 @@ pub enum ConfigError {
         "{FRONT_WS_NAME_VAR}, {FRONT_WS_CERT_VAR} and {FRONT_WS_KEY_VAR} need {FRONT_WS_LISTEN_VAR}"
     )]
     FrontWsListen,
+    #[error("{WEB_DIR_VAR} needs {FRONT_WS_LISTEN_VAR}")]
+    WebDirNeedsWs,
     #[error(
         "{FRONT_WS_LISTEN_VAR} needs either {FRONT_WS_NAME_VAR} or both {FRONT_WS_CERT_VAR} and {FRONT_WS_KEY_VAR}"
     )]
@@ -285,6 +289,7 @@ pub struct Config {
     /// [`FRONT_WS_LISTEN_VAR`] and its certificate (TASK-101); `None`: no
     /// WebSocket listener.
     pub front_ws: Option<FrontWs>,
+    pub front_web: Option<PathBuf>,
 }
 
 /// The WebSocket listener of browser frontends (TASK-101).
@@ -441,6 +446,10 @@ impl Config {
             _ => None,
         };
         let front_ws = front_ws(&optional)?;
+        let front_web = optional(WEB_DIR_VAR).map(PathBuf::from);
+        if front_web.is_some() && front_ws.is_none() {
+            return Err(ConfigError::WebDirNeedsWs);
+        }
 
         Ok(Self {
             token: BotToken(token),
@@ -457,6 +466,7 @@ impl Config {
             proxy: None,
             voice,
             front_ws,
+            front_web,
         })
     }
 }
@@ -939,6 +949,11 @@ mod tests {
             let all = [base, extra].concat();
             Config::from_vars(vars(&all)).map(|config| config.front_ws)
         }
+        let web = (WEB_DIR_VAR, "web-out");
+        assert_eq!(
+            Config::from_vars(vars(&[base.as_slice(), &[web]].concat())).unwrap_err(),
+            ConfigError::WebDirNeedsWs
+        );
         let with = |extra: &[(&str, &str)]| front_ws_of(&base, extra);
         assert_eq!(with(&[]), Ok(None));
         // ACME settings alone change nothing.

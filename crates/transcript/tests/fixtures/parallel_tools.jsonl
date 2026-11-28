@@ -1,0 +1,5 @@
+{"type":"user","message":{"content":"Read both files"}}
+{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"read-a","name":"Read","input":{"file_path":"a.txt"}},{"type":"tool_use","id":"read-b","name":"Read","input":{"file_path":"b.txt"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-a","content":"first"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-b","content":"second"}]}}
+{"type":"assistant","message":{"stop_reason":"end_turn","content":"Read both."}}

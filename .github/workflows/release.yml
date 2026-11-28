@@ -1,6 +1,7 @@
 # Publishing (TASK-035). A push to main: the hub image as :main and
 # :sha-<commit>. A tag v*: the image as :<version> and :latest, and the
-# client binaries (Windows x86_64, static Linux x86_64, macOS arm64) in a
+# client binaries (Windows x86_64, static Linux x86_64, macOS arm64) and the
+# frontend client (cctg-desktop-*, cctg-web-*.tar.gz, TASK-103) in a
 # GitHub Release. Image and binaries of one run are built with the same
 # CCTG_BUILD_ID, so a hub and a client of one commit report the same build.
 # A tag run also bakes CCTG_RELEASE=<tag> (TASK-050): its hub offers the
@@ -130,9 +131,81 @@ jobs:
           name: client-${{ matrix.target }}
           path: dist/
 
+  desktop:
+    if: startsWith(github.ref, 'refs/tags/v')
+    name: desktop (${{ matrix.target }})
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: .exe
+          - os: macos-14
+            target: aarch64-apple-darwin
+            suffix: ""
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CCTG_BUILD_ID: ${{ github.sha }}
+    defaults:
+      run:
+        working-directory: crates/desktop
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.1 --profile minimal --target "${{ matrix.target }}"
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers
+      - name: build and stage desktop binary
+        run: |
+          cargo build --release --locked -j 1 --target "${{ matrix.target }}" --bin cctg-desktop
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "target/${{ matrix.target }}/release/cctg-desktop${{ matrix.suffix }}" \
+            "$GITHUB_WORKSPACE/dist/cctg-desktop-${GITHUB_REF_NAME}-${{ matrix.target }}${{ matrix.suffix }}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  web:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CCTG_BUILD_ID: ${{ github.sha }}
+    defaults:
+      run:
+        working-directory: crates/desktop
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
+      - run: cargo install -j 1 wasm-bindgen-cli --version 0.2.129 --locked
+      - name: build and pack the PWA
+        run: |
+          bash scripts/web.sh "$RUNNER_TEMP/cctg-web"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          tar czf "$GITHUB_WORKSPACE/dist/cctg-web-${GITHUB_REF_NAME}.tar.gz" -C "$RUNNER_TEMP/cctg-web" .
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: web
+          path: dist/
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [image, client]
+    needs: [image, client, desktop, web]
     runs-on: ubuntu-latest
     permissions:
       contents: write

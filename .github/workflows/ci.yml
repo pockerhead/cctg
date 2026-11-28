@@ -9,6 +9,7 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -51,9 +52,9 @@ jobs:
         run: shellcheck --shell=sh install.sh
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: wasm32 check of cctg-front and cctg-items (TASK-101, TASK-102)
+      - name: wasm32 check of the frontend crates and client core (TASK-103)
         if: runner.os == 'Linux'
-        run: rustup target add wasm32-unknown-unknown --toolchain "$RUST_TOOLCHAIN" && cargo check -p cctg-front -p cctg-items --target wasm32-unknown-unknown --locked
+        run: rustup target add wasm32-unknown-unknown --toolchain "$RUST_TOOLCHAIN" && cargo check -j 1 -p cctg-front -p cctg-items -p transcript -p cctg-client-core --target wasm32-unknown-unknown --locked
       - name: test
         run: cargo test --workspace --locked --no-fail-fast
       - name: windows sandbox e2e (creates local users; hosted runners are admins with UAC off)
@@ -78,6 +79,134 @@ jobs:
           cargo fmt --manifest-path crates/voice/Cargo.toml -- --check
           cargo clippy --manifest-path crates/voice/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path crates/voice/Cargo.toml --locked
+
+  desktop:
+    name: desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "1"
+    defaults:
+      run:
+        working-directory: crates/desktop
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: desktop toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: crates/desktop
+      - name: Linux packages (including offscreen Vulkan)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers
+      - name: Rune pins
+        if: runner.os == 'Linux'
+        run: python3 ci/check_rune_pins.py --rune-manifest ci/rune-Cargo.toml --wasm-bindgen-cli 0.2.129
+      - run: cargo fmt -- --check
+      - run: cargo clippy -j 1 --all-targets --locked -- -D warnings
+      - run: cargo build -j 1 --locked
+      # Keep the offscreen AppHandle test on all runners. The brief scene's
+      # scrollbar snapshot is checked only on Linux and macOS (Q7).
+      - name: desktop tests
+        run: |
+          args=(--test-threads 1)
+          if [[ $RUNNER_OS == Windows ]]; then
+            args+=(--skip brief_overflow_snapshot_contains_visible_scroll_thumb)
+          fi
+          cargo test -j 1 --locked -- "${args[@]}"
+      - run: git diff --exit-code Cargo.lock
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "1"
+    defaults:
+      run:
+        working-directory: crates/desktop
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: crates/desktop
+          cache-all-crates: true
+      - run: cargo install -j 1 wasm-bindgen-cli --version 0.2.129 --locked
+      - run: bash scripts/web.sh "$GITHUB_WORKSPACE/web-out"
+      - name: bundle sizes
+        run: |
+          cd "$GITHUB_WORKSPACE/web-out"
+          {
+            printf '| File | Bytes |\n|---|---:|\n'
+            for file in app_bg.wasm app_bg.wasm.gz app.js NotoSansJP-subset.ttf; do
+              printf '| %s | %s |\n' "$file" "$(wc -c < "$file")"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - run: git diff --exit-code Cargo.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web
+          path: web-out
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          path: web-out
+
+  web-smoke:
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: crates/desktop
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web
+          path: web-out
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Playwright
+        run: |
+          npm i --no-save playwright@1.65.1
+          npx playwright install --with-deps chromium
+      - run: node ci/web-smoke.mjs "$GITHUB_WORKSPACE/web-out" "$GITHUB_WORKSPACE/web-shots"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: web-smoke-shots
+          path: web-shots
+
+  pages:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [web, web-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deploy
 
   image:
     runs-on: ubuntu-latest

@@ -1,0 +1,4 @@
+{"type":"user","message":{"content":"Check the file"}}
+{"type":"assistant","message":{"stop_reason":null,"content":[{"type":"tool_use","id":"read-a","name":"Read","input":{"file_path":"a.txt"}},{"type":"text","text":"Checking the file."}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-a","content":"first"}]}}
+{"type":"assistant","message":{"stop_reason":"end_turn","content":"Checked."}}

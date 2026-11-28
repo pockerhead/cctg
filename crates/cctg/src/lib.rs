@@ -29,4 +29,5 @@ pub mod tail;
 pub mod term;
 pub mod tls;
 pub mod update;
+pub mod webroot;
 pub mod wire;

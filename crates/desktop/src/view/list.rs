@@ -1,0 +1,353 @@
+use super::{Tokens, button, panel, tokens};
+use crate::{keys, state::State};
+use cctg_client_core::{
+    ChildBody, FeedKey, Phase, Row, child_body,
+    item::{ItemBody, ToolKind},
+    proto::{CAP_ITEMS, ReadError},
+};
+use rune::{El, GrowthSpec, ScrollSpec, col, el, text, tok::type_};
+use rune_kit::{Markdown, ScrollBar, diff::DiffView};
+
+const LONG_HEIGHT: f32 = 260.0;
+
+pub(crate) fn is_long(text: &str) -> bool {
+    text.len() > 1800 || text.lines().take(20).count() >= 20
+}
+
+fn markdown(s: &State, value: &str) -> El {
+    Markdown::new(value)
+        .selectable(true)
+        .wrap_anywhere(true)
+        .build(&s.kit)
+}
+
+fn text_block(s: &State, key: String, content: El, long: bool, t: &Tokens) -> El {
+    if !long {
+        return content;
+    }
+    col()
+        .key(key)
+        .w_full()
+        .h(LONG_HEIGHT)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .focusable(true)
+        .tab_index(-1)
+        .focus_ring(2.0, -1.0, t.accent)
+        .on_key(keys::message)
+        .child(content)
+        .scroll_bar(&s.kit)
+}
+
+fn mono(value: &str, color: rune::color::Color) -> El {
+    text(value)
+        .font(type_::MONO_CAPTION.mono())
+        .selectable(true)
+        .wrap_anywhere()
+        .w_full()
+        .color(color)
+}
+
+fn tool_icon(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "≡",
+        ToolKind::Edit => "±",
+        ToolKind::Delete => "−",
+        ToolKind::Move => "⇢",
+        ToolKind::Search => "⌕",
+        ToolKind::Execute => "›_",
+        ToolKind::Think => "…",
+        ToolKind::Fetch => "↓",
+        ToolKind::SwitchMode => "⇄",
+        ToolKind::Other => "·",
+    }
+}
+
+fn child_panel(s: &State, key: &FeedKey, t: &Tokens) -> El {
+    let mut block = col()
+        .key("child-report")
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(t.raised);
+    if let Some(feed) = s.client.feeds().get(key) {
+        if let Some(why) = feed.failed {
+            return block.child(text(read_error(why)).font(type_::LABEL).color(t.warning));
+        }
+        if feed.missing {
+            return block.child(
+                text("Транскрипт недоступен")
+                    .font(type_::LABEL)
+                    .color(t.muted),
+            );
+        }
+        let items: Vec<_> = feed.items.values().cloned().collect();
+        let (body, finished) = match child_body(&items) {
+            ChildBody::Report(report) => (report, true),
+            ChildBody::Brief { text, finished } => (text, finished),
+        };
+        let content = markdown(s, &body);
+        block = block.child(text_block(
+            s,
+            "child-report-scroll".into(),
+            content,
+            is_long(&body),
+            t,
+        ));
+        let running = s
+            .client
+            .fleet()
+            .sessions
+            .get(&key.session)
+            .and_then(|p| {
+                p.children
+                    .iter()
+                    .find(|c| Some(&c.id) == key.agent.as_ref())
+            })
+            .map(|c| c.running);
+        if !finished && running == Some(false) {
+            block = block.child(text("Итог не получен").font(type_::LABEL).color(t.muted));
+        }
+        if items.iter().any(|i| matches!(&i.body, ItemBody::ToolCall { name, cut: true, .. } if name == "SubagentHandback")) {
+            block = block.child(text("Отчёт длиннее 16 KiB, целиком в Telegram").font(type_::LABEL).color(t.muted));
+        }
+    } else {
+        block = block.child(text("Читаем транскрипт…").font(type_::LABEL).color(t.muted));
+    }
+    block
+}
+
+fn message(s: &State, i: usize) -> El {
+    let t = tokens();
+    let row = &s.rows[i];
+    let key = &s.row_keys[i];
+    let mut card = col().w_full().padding(10.0).gap(5.0);
+    if s.cursor.as_ref() == Some(key) {
+        card = card.border(1.0, t.line).radius(8.0).child(
+            el().key("cursor")
+                .absolute(0.0, 6.0)
+                .w(3.0)
+                .h(20.0)
+                .radius(1.5)
+                .fill(t.accent),
+        );
+    }
+    let message_key = format!("body-{key}");
+    match row {
+        Row::Prompt { text: value } | Row::Answer { text: value } | Row::Text { text: value } => {
+            if matches!(row, Row::Prompt { .. }) {
+                card = card
+                    .fill(t.raised)
+                    .radius(8.0)
+                    .child(text("Вы").font(type_::LABEL).color(t.accent));
+            }
+            card.child(text_block(
+                s,
+                message_key,
+                markdown(s, value),
+                is_long(value),
+                &t,
+            ))
+        }
+        Row::Service { text: value } => card.child(text_block(
+            s,
+            message_key,
+            mono(value, t.muted),
+            is_long(value),
+            &t,
+        )),
+        Row::InProgress => card.child(text("в работе…").font(type_::LABEL).color(t.muted)),
+        Row::Call {
+            id,
+            line,
+            kind,
+            input,
+            diffs,
+            child,
+            cut,
+        } => {
+            let child_open = s.child.as_ref().filter(|(open, _)| open == id);
+            let diff_open = s.diff.as_ref().is_some_and(|(open, _)| open == id);
+            let glyph = if child_open.is_some() || diff_open {
+                "⌄"
+            } else {
+                tool_icon(*kind)
+            };
+            let title = format!("{glyph}  {}", line.trim_start_matches("• "));
+            card = if child.is_some() || !diffs.is_empty() {
+                let selected = key.clone();
+                card.child(button("tool-toggle", title, &t).tab_index(-1).on_press_tx(
+                    move |s: &mut State, tx| {
+                        if let Some(i) = s.row_keys.iter().position(|k| k == &selected) {
+                            s.cursor = Some(selected.clone());
+                            s.activate_row(i, tx);
+                        }
+                    },
+                ))
+            } else {
+                card.child(
+                    text(title)
+                        .font(type_::LABEL)
+                        .wrap_anywhere()
+                        .color(t.muted),
+                )
+            };
+            if let Some(value) = input {
+                card = card.child(text_block(
+                    s,
+                    message_key,
+                    mono(value, t.muted).key("tool-in"),
+                    is_long(value),
+                    &t,
+                ));
+            }
+            if *cut {
+                card = card.child(text("обрезано").font(type_::LABEL).color(t.warning));
+            }
+            if let Some((_, key)) = child_open {
+                card = card.child(child_panel(s, key, &t));
+            }
+            if diff_open {
+                let diff = DiffView::new(
+                    |s: &State| &s.diff.as_ref().expect("mounted diff").1,
+                    |s: &mut State| &mut s.diff.as_mut().expect("mounted diff").1,
+                )
+                .key("edit-diff")
+                .scroll_bar(true)
+                .build(s, &s.kit);
+                card = card.child(
+                    col()
+                        .key("diff-focus")
+                        .w_full()
+                        .h(240.0)
+                        .focusable(true)
+                        .tab_index(-1)
+                        .focus_ring(2.0, -1.0, t.accent)
+                        .on_key(keys::message)
+                        .child(diff),
+                );
+            }
+            card
+        }
+        Row::Result {
+            line, failed, cut, ..
+        } => {
+            card = card.child(text_block(
+                s,
+                message_key,
+                mono(line, if *failed { t.warning } else { t.muted }).key("tool-out"),
+                is_long(line),
+                &t,
+            ));
+            if *cut {
+                card = card.child(text("обрезано").font(type_::LABEL).color(t.warning));
+            }
+            card
+        }
+    }
+}
+
+fn read_error(why: ReadError) -> &'static str {
+    match why {
+        ReadError::Unavailable => "Нет живой сессии в этой папке, история недоступна",
+        ReadError::Unsupported => "Агент не поддерживает чтение истории",
+        ReadError::Busy | ReadError::TooMany => "Чтение истории занято",
+        ReadError::NoAnswer => "Агент не ответил вовремя",
+        ReadError::Unknown => "Сессия недоступна",
+        ReadError::NotLive => "Лента больше не обновляется",
+        _ => "Не удалось прочитать историю",
+    }
+}
+
+pub(super) fn conversation(s: &State, t: &Tokens) -> El {
+    let scroll_y = s.scroll_y.clone();
+    let mut viewport = col()
+        .key(keys::FEED)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: true })
+        .scroll_anchor()
+        .focusable(true)
+        .focus_ring(2.0, -2.0, t.accent)
+        .on_key(keys::feed)
+        .on_scroll_offset(move |p| {
+            scroll_y.set(p.offset[1]);
+        });
+    let old_hub = matches!(s.client.phase(), Phase::Attached { caps } if !caps.iter().any(|cap| cap == CAP_ITEMS));
+    let feed = s.open.as_ref().and_then(|key| s.client.feeds().get(key));
+    let caption = if old_hub {
+        Some("Hub без транскриптов, обновите его")
+    } else if let Some(feed) = feed {
+        if feed.removed {
+            Some("Сессия больше не в hub")
+        } else if let Some(why) = feed.failed {
+            Some(read_error(why))
+        } else if feed.missing {
+            Some("Транскрипт отсутствует")
+        } else if s.rows.is_empty() {
+            Some("Пока нет записей")
+        } else {
+            None
+        }
+    } else if s.open.is_some() {
+        Some("Читаем транскрипт…")
+    } else {
+        Some("Откройте сессию в дереве")
+    };
+    if feed.is_some_and(|f| f.can_load_older()) {
+        viewport = viewport.child(
+            button("older", "Показать более ранние записи (Home)", t)
+                .tab_index(-1)
+                .on_press_tx(State::older),
+        );
+    }
+    if !s.rows.is_empty() {
+        viewport = viewport.child(
+            col()
+                .key("rows")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.rows.len(),
+                    80.0,
+                    |s: &State, i| s.row_keys[i].clone().into(),
+                    message,
+                ),
+        );
+    }
+    let viewport = viewport.scroll_bar(&s.kit);
+    let mut feed_panel = panel(t)
+        .key("main")
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(super::detail::title(s, t));
+    if let Some(caption) = caption {
+        feed_panel = feed_panel.child(
+            text(caption)
+                .key("feed-status")
+                .font(type_::LABEL)
+                .color(t.muted)
+                .wrap_anywhere()
+                .px(12.0)
+                .py(4.0),
+        );
+    }
+    if feed.is_some_and(|f| f.more_before && !f.removed && f.history_limited()) {
+        feed_panel = feed_panel.child(
+            text("Достигнут лимит ленты. Показаны последние загруженные записи.")
+                .key("history-limit")
+                .font(type_::LABEL)
+                .color(t.muted)
+                .wrap_anywhere()
+                .px(12.0)
+                .py(4.0),
+        );
+    }
+    feed_panel.child(viewport)
+}

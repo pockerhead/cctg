@@ -1,0 +1,90 @@
+[package]
+name = "cctg-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "cctg-desktop"
+description = "Read-only cctg frontend for desktop and web."
+
+# Its own workspace, like crates/voice: rune, its crates.io patches and toolchain 1.99.1 stay out of cctg's lock and CI (TASK-103).
+[workspace]
+
+[lib]
+# Keep the MSVC PDB distinct from the executable's.
+name = "cctg_desktop_ui"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "cctg-desktop"
+path = "src/main.rs"
+
+[dependencies]
+cctg-client-core = { path = "../client-core" }
+transcript = { path = "../transcript" }
+serde_json = "1"
+rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["markdown"] }
+# rune does not re-export wgpu; Compositor frames hand out wgpu types. Same version as rune's workspace.
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["tooling"] }
+
+cctg-client-net = { path = "../client-net" }
+cctg-pin = { path = "../pin" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["webgl"] }
+wasm-bindgen = "=0.2.129"
+js-sys = "=0.3.106"
+web-sys = { version = "=0.3.106", features = ["Window", "Location", "Storage", "WebSocket", "MessageEvent", "CloseEvent", "Event", "BinaryType", "console"] }
+
+[dev-dependencies]
+cctg-client-core = { path = "../client-core", features = ["test-support"] }
+
+[features]
+hot = ["rune/hot"]
+
+# rune's own [patch.crates-io] (rune Cargo.toml at this rev, 8 entries; tiny-skia-path is a path
+# dependency of rune-text, not a patch). A dependency's [patch] does not apply to the app that
+# depends on it, so the app repeats them, pointing at the same git rev.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
+
+# Profiles copied from rune's Cargo.toml at the pinned rev (wasmi entries left out: no wasmi here).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+codegen-units = 16
+incremental = true
+
+[profile.perf]
+inherits = "release"
+opt-level = 3
+codegen-units = 16
+lto = false
+debug = false
+incremental = false
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3

@@ -1,0 +1,30 @@
+{
+  "v": 1,
+  "type": "snapshot",
+  "snapshot": {
+    "cursor": { "epoch": 1, "seq": 0 },
+    "slots": [
+      { "slot": 1, "host": "smoke-host", "folder": "smoke-folder", "ordinal": 1, "current_session": "aaaaaaaa-0000-4000-8000-000000000001", "state": "alive" }
+    ],
+    "sessions": [
+      {
+        "id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "slot": 1,
+        "host": "smoke-host",
+        "kind": "top_level",
+        "title": "Smoke session",
+        "ended": false,
+        "channel": true,
+        "waiting": false,
+        "turn": false,
+        "interrupt_sent": false,
+        "running": [],
+        "compacting": null,
+        "metrics": null,
+        "children": []
+      }
+    ],
+    "interactions": []
+  },
+  "devices": []
+}

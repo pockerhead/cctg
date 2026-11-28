@@ -30,6 +30,8 @@ services:
     volumes:
       - state:/data
       - ./tls:/tls:ro
+      # Unpacked cctg-web-<tag>.tar.gz (with CCTG_FRONT_WEB_DIR=/web).
+      # - ./web:/web:ro
     # Host port first. Another host port (docs/remote-hub.md, "Порты"):
     # change only the left numbers, e.g. "52191:47291".
     ports:

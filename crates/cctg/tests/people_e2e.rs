@@ -413,6 +413,7 @@ async fn start_hub() -> Hub {
         .unwrap();
     let agent_addr = listener.local_addr().unwrap();
     let join = roster::JoinInfo {
+        ws: None,
         release: None,
         public: None,
         agent_listen: agent_addr,

@@ -16,6 +16,8 @@ base64 = "0.23"
 bytes = "1"
 # Frames of the frontend link (TASK-101).
 cctg-front = { path = "../front" }
+# The hub certificate pin, shared with the frontend client (TASK-103).
+cctg-pin = { path = "../pin" }
 clap.workspace = true
 dotenvy.workspace = true
 # The frontend WebSocket's halves (TASK-101); already in the lock file.

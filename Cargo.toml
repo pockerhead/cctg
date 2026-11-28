@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/cctg", "crates/front", "crates/items", "crates/transcript"]
+members = ["crates/cctg", "crates/client-core", "crates/client-net", "crates/front", "crates/items", "crates/pin", "crates/transcript"]
 resolver = "3"
 
 [workspace.package]

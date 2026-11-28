@@ -161,6 +161,9 @@ pub struct JoinInfo {
     pub hook_listen: SocketAddr,
     /// The certificate's sha256 when the listeners speak TLS.
     pub pin: Option<CertPin>,
+    /// `wss://name:port/v1/front` of the frontend WebSocket listener
+    /// (TASK-101) when it has a public name; the browser client dials it.
+    pub ws: Option<String>,
 }
 
 impl JoinInfo {
@@ -199,7 +202,7 @@ impl JoinInfo {
     }
 
     /// The link of a frontend code (TASK-097):
-    /// `cctg://join?v=1&agent=..&hook=..[&pin=..]&code=..`. Both addresses:
+    /// `cctg://join?v=1&agent=..&hook=..[&pin=..][&ws=..]&code=..`. For TCP:
     /// the code is traded on the hook listener, the client's link will be on
     /// the agent one.
     pub fn frontend_link(&self, code: &str) -> String {
@@ -207,6 +210,9 @@ impl JoinInfo {
         let mut link = format!("cctg://join?v=1&agent={}&hook={}", pct(&agent), pct(&hook));
         if let Some(hex) = self.pin_hex() {
             link.push_str(&format!("&pin={hex}"));
+        }
+        if let Some(ws) = &self.ws {
+            link.push_str(&format!("&ws={}", pct(ws)));
         }
         link.push_str(&format!("&code={}", pct(code)));
         link
@@ -1021,8 +1027,23 @@ mod tests {
     }
 
     /// A hub on a server: TLS, the usual ports, a release build.
+    #[test]
+    fn frontend_link_includes_the_encoded_websocket_before_the_code() {
+        let mut join = join_info();
+        let previous = join.frontend_link("example");
+        join.ws = Some("wss://hub.example.org:8443/v1/front".into());
+        assert_eq!(
+            join.frontend_link("example"),
+            previous.replace(
+                "&code=",
+                "&ws=wss%3A%2F%2Fhub.example.org%3A8443%2Fv1%2Ffront&code="
+            )
+        );
+    }
+
     fn join_info() -> JoinInfo {
         JoinInfo {
+            ws: None,
             release: Some("v9.9.9".into()),
             public: Some(PublicAddrs {
                 agent: "hub.example.org:47291".into(),
@@ -1182,6 +1203,7 @@ mod tests {
         );
         // Other host ports (a changed compose.yml).
         let other_ports = JoinInfo {
+            ws: None,
             public: Some(PublicAddrs {
                 agent: "hub.example.org:52191".into(),
                 hook: "hub.example.org:47292".into(),
@@ -1198,6 +1220,7 @@ mod tests {
         // No TLS: only the hub's own machine, on loopback, whatever the
         // public addresses say; a local build takes main's script.
         let plain = JoinInfo {
+            ws: None,
             release: None,
             pin: None,
             ..join_info()
@@ -1212,6 +1235,7 @@ mod tests {
         // TLS without an address for others: loopback with the pin; an IPv6
         // wildcard is reached on [::1] (on Windows it takes IPv6 only).
         let local_tls = JoinInfo {
+            ws: None,
             public: None,
             agent_listen: "0.0.0.0:5000".parse().unwrap(),
             hook_listen: "[::]:5001".parse().unwrap(),
@@ -1226,6 +1250,7 @@ mod tests {
         );
         // An [IPv6] address is quoted: unquoted it is a glob pattern.
         let v6 = JoinInfo {
+            ws: None,
             public: Some(PublicAddrs {
                 agent: "[2001:db8::1]:47291".into(),
                 hook: "[2001:db8::1]:47292".into(),
@@ -1239,6 +1264,7 @@ mod tests {
             v6.line(code)
         );
         let v6_ports = JoinInfo {
+            ws: None,
             public: Some(PublicAddrs {
                 agent: "[2001:db8::1]:52191".into(),
                 hook: "[2001:db8::1]:47292".into(),
@@ -1253,6 +1279,7 @@ mod tests {
             v6_ports.line(code)
         );
         let v6_listener = JoinInfo {
+            ws: None,
             public: None,
             agent_listen: "[2001:db8::5]:5000".parse().unwrap(),
             hook_listen: "[::1]:5001".parse().unwrap(),
@@ -1819,6 +1846,7 @@ mod tests {
         let hex: String = (0..32u8).map(|byte| format!("{byte:02x}")).collect();
         let code = "ABCD-EFGH-JKMN-PQRS";
         let v6 = JoinInfo {
+            ws: None,
             public: Some(PublicAddrs {
                 agent: "[2001:db8::1]:52191".into(),
                 hook: "[2001:db8::1]:52192".into(),
@@ -1832,6 +1860,7 @@ mod tests {
             )
         );
         let plain = JoinInfo {
+            ws: None,
             pin: None,
             ..join_info()
         };

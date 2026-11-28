@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#05070a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>cctg</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none;background:#05070a}#status{font:16px system-ui;padding:24px;color:#c8d0da}</style>
+<div id="status" role="status">Загрузка…</div>
+<script type="module">
+const cpu = new URLSearchParams(location.search).get('cpu');
+if (cpu === 'off' || cpu === 'only' || cpu === 'auto') globalThis.RUNE_CPU_FIRST = cpu;
+try {
+    const { default: init } = await import('./app.js');
+    await init();
+    document.querySelector('#status').remove();
+} catch {
+    document.querySelector('#status').textContent = 'Не удалось запустить cctg';
+}
+</script>
+</html>

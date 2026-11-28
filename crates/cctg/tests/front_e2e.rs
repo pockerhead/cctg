@@ -902,6 +902,13 @@ fn pem_pair() -> (String, String, CertPin) {
 /// The WebSocket listener over `front`, with a certificate set; the pinned
 /// way to it and the certificate.
 async fn ws_listen(front: Front) -> (HubAddr, Reloadable, JoinHandle<()>) {
+    ws_listen_with_web(front, None).await
+}
+
+async fn ws_listen_with_web(
+    front: Front,
+    web: Option<cctg::webroot::WebRoot>,
+) -> (HubAddr, Reloadable, JoinHandle<()>) {
     let cert = Reloadable::default();
     let (chain, key, pin) = pem_pair();
     cert.set(chain.as_bytes(), key.as_bytes()).unwrap();
@@ -909,7 +916,12 @@ async fn ws_listen(front: Front) -> (HubAddr, Reloadable, JoinHandle<()>) {
         .await
         .unwrap();
     let addr = tcp.local_addr().unwrap();
-    let task = tokio::spawn(frontws::serve_frontends_ws(tcp, cert.acceptor(), front));
+    let task = tokio::spawn(frontws::serve_frontends_ws(
+        tcp,
+        cert.acceptor(),
+        front,
+        web,
+    ));
     (HubAddr::pinned(&addr.to_string(), pin).unwrap(), cert, task)
 }
 
@@ -1108,6 +1120,7 @@ async fn no_certificate_no_handshake() {
         tcp,
         cert.acceptor(),
         hub.front.clone(),
+        None,
     )));
     let (chain, key, pin) = pem_pair();
     let ws_hub = HubAddr::pinned(&addr.to_string(), pin).unwrap();
@@ -1124,22 +1137,22 @@ async fn no_certificate_no_handshake() {
     assert!(matches!(client.frame().await, HubFrontMsg::Attached { .. }));
     assert!(matches!(client.frame().await, HubFrontMsg::Snapshot { .. }));
 
-    // Four quiet connections of one address wait; the fifth is closed.
+    // Eight quiet connections of one address wait; the ninth is closed.
     let mut quiet = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..8 {
         quiet.push(tokio::net::TcpStream::connect(addr).await.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let mut fifth = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut ninth = tokio::net::TcpStream::connect(addr).await.unwrap();
     let mut byte = [0u8; 1];
-    let closed = tokio::time::timeout(Duration::from_secs(2), fifth.read(&mut byte)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), ninth.read(&mut byte)).await;
     assert!(
         matches!(closed, Ok(Ok(0) | Err(_))),
-        "the fifth is closed at once"
+        "the ninth is closed at once"
     );
     for tcp in &mut quiet {
         let open = tokio::time::timeout(Duration::from_millis(200), tcp.read(&mut byte)).await;
-        assert!(open.is_err(), "the first four wait for their handshake");
+        assert!(open.is_err(), "the first eight wait for their handshake");
     }
 }
 
@@ -1200,6 +1213,161 @@ async fn redeem_trades_a_code_over_websocket() {
         }
     );
     assert_eq!(agent.next().await, None);
+}
+
+async fn request_page(mut stream: Stream, request: &str) -> (String, Vec<u8>) {
+    tokio::time::timeout(WAIT, async {
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        let at = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body = reply.split_off(at + 4);
+        reply.truncate(at);
+        (String::from_utf8(reply).unwrap(), body)
+    })
+    .await
+    .unwrap()
+}
+
+async fn http_request(
+    hub: &HubAddr,
+    method: &str,
+    target: &str,
+    headers: &str,
+) -> (String, Vec<u8>) {
+    let stream = tokio::time::timeout(WAIT, hub.connect())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
+    request_page(stream, &request).await
+}
+
+#[tokio::test]
+async fn websocket_listener_also_serves_the_web_bundle() {
+    let dir = Dir::new("pwa");
+    std::fs::create_dir_all(dir.0.join("snippets/a-1")).unwrap();
+    let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\x4f\x2c\xce\x05\x00\xfe\xd1\xa8\xa9\x04\x00\x00\x00";
+    for (path, data) in [
+        ("index.html", b"<h1>App</h1>".as_slice()),
+        ("app_bg.wasm", b"wasm"),
+        ("app_bg.wasm.gz", gzip),
+        ("snippets/a-1/x.js", b"export {};"),
+    ] {
+        std::fs::write(dir.0.join(path), data).unwrap();
+    }
+    let web = cctg::webroot::load(&dir.0).unwrap();
+    let book = book("ws-pwa");
+    let mut hub = bare_hub(&book.devices, |_| {}).await;
+    let (ws_hub, _, task) = ws_listen_with_web(hub.front.clone(), Some(web)).await;
+    hub.tasks.push(task);
+
+    // Six connections from one peer are all admitted before any sends a head.
+    let mut requests = Vec::new();
+    for _ in 0..6 {
+        requests.push(
+            tokio::time::timeout(WAIT, ws_hub.connect())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    for (head, body) in futures_util::future::join_all(
+        requests
+            .into_iter()
+            .map(|stream| request_page(stream, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")),
+    )
+    .await
+    {
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(head.contains("\r\nContent-Type: text/html; charset=utf-8"));
+        assert_eq!(body, b"<h1>App</h1>");
+    }
+
+    let (head, body) = http_request(&ws_hub, "GET", "/app_bg.wasm", "").await;
+    assert!(head.contains("\r\nContent-Type: application/wasm"));
+    assert!(head.contains("\r\nCache-Control: no-cache"));
+    assert!(head.contains("\r\nX-Content-Type-Options: nosniff"));
+    assert!(head.contains("\r\nVary: Accept-Encoding"));
+    assert_eq!(body, b"wasm");
+    let etag = head
+        .split("\r\n")
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .unwrap();
+    let (gz_head, body) = http_request(
+        &ws_hub,
+        "GET",
+        "/app_bg.wasm",
+        "Accept-Encoding: br, GZIP\r\n",
+    )
+    .await;
+    assert!(gz_head.contains("\r\nContent-Encoding: gzip"));
+    assert_eq!(body, gzip.as_slice());
+    let (head, body) = http_request(
+        &ws_hub,
+        "GET",
+        "/app_bg.wasm",
+        &format!("If-None-Match: {etag}\r\n"),
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 304 "), "{head}");
+    assert!(body.is_empty());
+    let (head, body) = http_request(&ws_hub, "HEAD", "/app_bg.wasm", "").await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(head.contains("\r\nContent-Length: 4"));
+    assert!(body.is_empty());
+    let (head, body) = http_request(&ws_hub, "GET", "/snippets/a-1/x.js?v=1", "").await;
+    assert!(head.contains("\r\nContent-Type: text/javascript; charset=utf-8"));
+    assert_eq!(body, b"export {};");
+
+    for target in [
+        "/../x",
+        "/x%2e",
+        "/other",
+        "/app_bg.wasm.gz",
+        "/snippets//a-1/x.js",
+    ] {
+        let (head, _) = http_request(&ws_hub, "GET", target, "").await;
+        assert!(head.starts_with("HTTP/1.1 404 "), "{target}: {head}");
+    }
+    let (head, _) = http_request(&ws_hub, "POST", "/", "Content-Length: 0\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 405 "), "{head}");
+
+    let mut client = WsClient::hello(&ws_hub, &book.first).await;
+    client.attach(None).await;
+    assert!(matches!(
+        client.next().await,
+        Some(HubFrontMsg::Attached { .. })
+    ));
+}
+
+#[tokio::test]
+async fn websocket_requires_a_valid_key_even_without_a_web_bundle() {
+    let book = book("ws-key");
+    let mut hub = bare_hub(&book.devices, |_| {}).await;
+    let (ws_hub, _, task) = ws_listen(hub.front.clone()).await;
+    hub.tasks.push(task);
+
+    let (head, _) = http_request(&ws_hub, "GET", "/", "").await;
+    assert!(head.starts_with("HTTP/1.1 404 "), "{head}");
+    let base = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n";
+    for key in [
+        "", // missing
+        "Sec-WebSocket-Key: abc\r\n",
+        "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAA\r\n", // 15 decoded bytes
+        "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA?=\r\n", // 24 bytes, not Base64
+    ] {
+        let (head, _) = http_request(&ws_hub, "GET", "/v1/front", &format!("{base}{key}")).await;
+        assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+    }
+
+    // The tungstenite client only connects after validating the 101 response.
+    let mut client = WsClient::hello(&ws_hub, &book.first).await;
+    client.attach(None).await;
+    assert!(matches!(
+        client.next().await,
+        Some(HubFrontMsg::Attached { .. })
+    ));
 }
 
 #[tokio::test]

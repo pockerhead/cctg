@@ -1,0 +1,18 @@
+[package]
+name = "cctg-client-net"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+cctg-client-core = { path = "../client-core" }
+cctg-pin = { path = "../pin" }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+socket2 = "0.6"
+serde_json.workspace = true
+
+[dev-dependencies]
+cctg = { path = "../cctg" }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio = { workspace = true, features = ["macros"] }

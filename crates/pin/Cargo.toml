@@ -1,0 +1,10 @@
+[package]
+name = "cctg-pin"
+version = "0.1.0"
+edition.workspace = true
+
+# Already in the lock file through cctg; no new download.
+[dependencies]
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+subtle.workspace = true

@@ -219,6 +219,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cctg-front",
+ "cctg-pin",
  "clap",
  "dotenvy",
  "futures-util",
@@ -247,6 +248,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "cctg-client-core"
+version = "0.1.0"
+dependencies = [
+ "cctg-front",
+ "serde",
+ "serde_json",
+ "transcript",
+]
+
+[[package]]
+name = "cctg-client-net"
+version = "0.1.0"
+dependencies = [
+ "cctg",
+ "cctg-client-core",
+ "cctg-pin",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "cctg-front"
 version = "0.1.0"
 dependencies = [
@@ -261,6 +287,15 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cctg-pin"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "rustls",
+ "subtle",
 ]
 
 [[package]]

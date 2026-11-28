@@ -48,7 +48,7 @@ use api::{ApiError, BotApi, ChatMember, Sticker};
 use chat::{Chat, GroupChat, PrivateChat};
 use config::{
     AGENT_LISTEN_VAR, API_URL_VAR, Config, FRONT_WS_CERT_VAR, FRONT_WS_KEY_VAR,
-    FRONT_WS_LISTEN_VAR, HOOK_LISTEN_VAR, SECRET_VAR, SHARED_VAR, STATE_VAR, WsCert,
+    FRONT_WS_LISTEN_VAR, HOOK_LISTEN_VAR, SECRET_VAR, SHARED_VAR, STATE_VAR, WEB_DIR_VAR, WsCert,
 };
 use devices::Devices;
 use ingress::Listener;
@@ -57,6 +57,8 @@ use registry::{Icons, RegistryStore};
 use scheduler::{Limits, Outbox};
 use slots::{Control, Slots};
 use updates::{Inbound, Routed, ServiceKind};
+
+use crate::webroot::{self, WebRoot};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RightsError {
@@ -272,6 +274,7 @@ async fn serve_front_ws(
     ws: &config::FrontWs,
     state_dir: &Path,
     front: front::Front,
+    web: Option<WebRoot>,
 ) -> anyhow::Result<()> {
     let tcp = ingress::bind(ws.listen)
         .await
@@ -298,7 +301,12 @@ async fn serve_front_ws(
     if let Ok(local) = tcp.local_addr() {
         info!(%local, "frontend WebSocket listening");
     }
-    tokio::spawn(frontws::serve_frontends_ws(tcp, cert.acceptor(), front));
+    tokio::spawn(frontws::serve_frontends_ws(
+        tcp,
+        cert.acceptor(),
+        front,
+        web,
+    ));
     Ok(())
 }
 
@@ -333,6 +341,19 @@ async fn stop_requested(watch_stdin: bool) {
 /// batches and lets the slot actor write the registry before returning.
 pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result<()> {
     let config = Config::load(env_file)?;
+    let web = config
+        .front_web
+        .as_deref()
+        .map(webroot::load)
+        .transpose()
+        .with_context(|| format!("cannot load the frontend web page; check {WEB_DIR_VAR}"))?;
+    if let Some(root) = &web {
+        info!(
+            files = root.len(),
+            bytes = root.bytes(),
+            "frontend web page loaded"
+        );
+    }
     let offsets = OffsetStore::open(&config.state_dir)
         .with_context(|| format!("cannot create the hub state directory; check {STATE_VAR}"))?;
     let registry_store = RegistryStore::open(&config.state_dir)
@@ -378,6 +399,15 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         agent_listen: config.agent_listen,
         hook_listen: config.hook_listen,
         pin,
+        ws: config.front_ws.as_ref().and_then(|ws| match &ws.cert {
+            WsCert::Acme(acme) => Some(format!(
+                "wss://{}:{}{}",
+                acme.name,
+                ws.listen.port(),
+                frontws::WS_PATH
+            )),
+            WsCert::Files { .. } => None,
+        }),
     };
     let agent_listener = Listener::new(agent_listener, acceptor.clone());
     let hook_listener = Listener::new(hook_listener, acceptor);
@@ -598,7 +628,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         question_asks,
     ));
     if let Some(ws) = &config.front_ws {
-        serve_front_ws(ws, &config.state_dir, front).await?;
+        serve_front_ws(ws, &config.state_dir, front, web).await?;
     }
     let actor = tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
 

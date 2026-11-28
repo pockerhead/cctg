@@ -21,8 +21,8 @@ const SUMMARY_KEYS: [&str; 8] = [
     "skill",
 ];
 const SUMMARY_CHARS: usize = 120;
-const INPUT_CHARS: usize = 500;
-const RESULT_CHARS: usize = 1500;
+pub(crate) const INPUT_CHARS: usize = 500;
+pub(crate) const RESULT_CHARS: usize = 1500;
 pub(crate) const INTERRUPT_PREFIX: &str = "[Request interrupted by user";
 /// Non-meta user records written by Claude Code itself: hidden in brief, shown in full.
 const SERVICE_PREFIXES: [&str; 7] = [
@@ -374,7 +374,7 @@ pub(crate) fn one_line(text: &str) -> String {
 }
 
 /// Keeps the first `max` chars and says how many were dropped.
-fn truncate(text: &str, max: usize) -> String {
+pub(crate) fn truncate(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         None => text.to_owned(),
         Some((cut, _)) => {
@@ -384,14 +384,14 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-fn indent(text: &str) -> String {
+pub(crate) fn indent(text: &str) -> String {
     text.lines()
         .map(|line| format!("  {line}"))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn push_line(out: &mut String, line: &str) {
+pub(crate) fn push_line(out: &mut String, line: &str) {
     if !out.is_empty() {
         out.push('\n');
     }
