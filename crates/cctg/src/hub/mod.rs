@@ -9,6 +9,8 @@ pub mod console;
 pub mod devices;
 pub mod fetch;
 pub mod fleet;
+pub mod front;
+pub mod frontws;
 pub mod groups;
 pub mod ingress;
 pub mod mention;
@@ -17,6 +19,7 @@ pub mod mirror;
 pub mod offset;
 pub mod people;
 pub mod permissions;
+pub mod pulse;
 pub mod qr;
 pub mod questions;
 pub mod registry;
@@ -37,13 +40,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{info, warn};
 
 use api::{ApiError, BotApi, ChatMember, Sticker};
 use chat::{Chat, GroupChat, PrivateChat};
 use config::{
-    AGENT_LISTEN_VAR, API_URL_VAR, Config, HOOK_LISTEN_VAR, SECRET_VAR, SHARED_VAR, STATE_VAR,
+    AGENT_LISTEN_VAR, API_URL_VAR, Config, FRONT_WS_CERT_VAR, FRONT_WS_KEY_VAR,
+    FRONT_WS_LISTEN_VAR, HOOK_LISTEN_VAR, SECRET_VAR, SHARED_VAR, STATE_VAR, WsCert,
 };
 use devices::Devices;
 use ingress::Listener;
@@ -197,28 +201,33 @@ fn checked_icons(lookup: Result<Vec<Sticker>, ApiError>) -> anyhow::Result<Icons
 const HEALTH_WAIT: Duration = Duration::from_secs(3);
 
 /// `cctg health` (the Docker healthcheck, TASK-035): both listeners of the
-/// hub on this machine take a TCP connection. Reads only
-/// `CCTG_AGENT_LISTEN` and `CCTG_HOOK_LISTEN` of the process environment
-/// (their defaults when unset), so it needs neither the token nor the env
-/// file. It closes without sending a byte, which the hub logs at debug
-/// level only, TLS or not.
+/// hub on this machine take a TCP connection, and the frontend WebSocket
+/// listener too when `CCTG_FRONT_WS_LISTEN` is set (TASK-101; its TCP
+/// accept answers also before a certificate is there, and the ACME port is
+/// not probed: a failed issue must not restart the hub). Reads only these
+/// variables of the process environment ([`health_targets`]), so it needs
+/// neither the token nor the env file. It closes without sending a byte,
+/// which the hub logs at debug level only, TLS or not.
 pub async fn healthy() -> bool {
-    let listen = |name: &str, default: SocketAddr| {
-        std::env::var(name)
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(default)
-    };
-    for addr in [
-        listen(AGENT_LISTEN_VAR, config::DEFAULT_AGENT_LISTEN),
-        listen(HOOK_LISTEN_VAR, config::DEFAULT_HOOK_LISTEN),
-    ] {
+    for addr in health_targets(|name| std::env::var(name).ok()) {
         let connect = tokio::net::TcpStream::connect(probe_target(addr));
         if !matches!(tokio::time::timeout(HEALTH_WAIT, connect).await, Ok(Ok(_))) {
             return false;
         }
     }
     true
+}
+
+/// The listeners `cctg health` probes: agent and hook (their defaults when
+/// unset), and the frontend WebSocket when its variable is set and parses.
+fn health_targets(env: impl Fn(&str) -> Option<String>) -> Vec<SocketAddr> {
+    let parsed = |name: &str| env(name).and_then(|value| value.trim().parse().ok());
+    let mut targets = vec![
+        parsed(AGENT_LISTEN_VAR).unwrap_or(config::DEFAULT_AGENT_LISTEN),
+        parsed(HOOK_LISTEN_VAR).unwrap_or(config::DEFAULT_HOOK_LISTEN),
+    ];
+    targets.extend(parsed(FRONT_WS_LISTEN_VAR));
+    targets
 }
 
 /// A listener on every address (`0.0.0.0`, `[::]`) is probed on loopback.
@@ -252,6 +261,44 @@ pub fn mint_code(env_file: Option<&Path>) -> anyhow::Result<String> {
         }
         Err(error) => Err(error).with_context(|| format!("no join code; check {STATE_VAR}")),
     }
+}
+
+/// The WebSocket listener of browser frontends (TASK-101): binds `ws.listen`
+/// (a failure stops the start, as for the agent listener), loads its
+/// certificate files or starts keeping a Let's Encrypt certificate, and
+/// serves.
+async fn serve_front_ws(
+    ws: &config::FrontWs,
+    state_dir: &Path,
+    front: front::Front,
+) -> anyhow::Result<()> {
+    let tcp = ingress::bind(ws.listen)
+        .await
+        .with_context(|| format!("cannot listen for frontends; check {FRONT_WS_LISTEN_VAR}"))?;
+    let cert = crate::tls::Reloadable::default();
+    match &ws.cert {
+        WsCert::Files { cert: file, key } => {
+            // The error names the variables, never the file contents.
+            let pin = cert.set_from_files(file, key).map_err(|_| {
+                anyhow::anyhow!(
+                    "{FRONT_WS_CERT_VAR} and {FRONT_WS_KEY_VAR} do not make a usable TLS certificate (contents are not shown)"
+                )
+            })?;
+            info!(sha256 = %pin, "frontend WebSocket certificate loaded");
+        }
+        WsCert::Acme(acme) => {
+            tokio::spawn(crate::acme::keep_certificate(
+                acme.clone(),
+                state_dir.to_owned(),
+                cert.clone(),
+            ));
+        }
+    }
+    if let Ok(local) = tcp.local_addr() {
+        info!(%local, "frontend WebSocket listening");
+    }
+    tokio::spawn(frontws::serve_frontends_ws(tcp, cert.acceptor(), front));
+    Ok(())
 }
 
 /// How long a stopping hub waits for the slot actor to write the registry.
@@ -482,9 +529,18 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     let permission_asks = slots.permission_asks();
     let question_asks = slots.question_asks();
     let transcript_asks = slots.transcript_asks();
-    // TASK-099: the bus runs for the rate counter; TASK-101 hands this
-    // sender to the frontend link.
-    let _fleet_asks = slots.fleet_asks();
+    // TASK-101: the frontend links of both listeners. `links` counts the
+    // attached ones; the slots actor reads working sessions while any is.
+    let names = front::Names::default();
+    let front = front::Front {
+        fleet: slots.fleet_asks(),
+        devices: devices.clone(),
+        allowlist: config.allowlist.clone(),
+        names: names.clone(),
+        links: slots.front_links(),
+        cap: Arc::new(Semaphore::new(front::MAX_FRONT_LINKS)),
+        heartbeat: crate::wire::Heartbeat::default(),
+    };
     slots.fetch_files(api.clone());
     // TASK-085: voice messages to text, when the helper and its model are
     // here (the hub image has them). Paths are never logged.
@@ -522,10 +578,11 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     ));
     let (agents_tx, agents_rx) = mpsc::channel(256);
     let (hooks_tx, hooks_rx) = mpsc::channel(256);
-    tokio::spawn(ingress::serve_agents(
+    tokio::spawn(ingress::serve_agents_and_frontends(
         agent_listener,
         devices.clone(),
         agents_tx,
+        front.clone(),
     ));
     tokio::spawn(ingress::serve_hooks_and_asks(
         hook_listener,
@@ -534,15 +591,25 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         permission_asks,
         question_asks,
     ));
+    if let Some(ws) = &config.front_ws {
+        serve_front_ws(ws, &config.state_dir, front).await?;
+    }
     let actor = tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
 
+    // Owners' display names for their frontend links (TASK-101).
+    let mut route = route_inbound(&commands_tx, &roster_tx, &control_tx, me.id, default_group);
+    let allowlist = config.allowlist.clone();
+    let handle = move |routed: Routed| {
+        front::note_name(&names, &allowlist, &routed);
+        route(routed)
+    };
     updates::poll_until(
         api.as_ref(),
         &groups,
         &config.allowlist,
         private,
         &offsets,
-        route_inbound(&commands_tx, &roster_tx, &control_tx, me.id, default_group),
+        handle,
         stop_requested(stop_on_stdin),
     )
     .await;
@@ -979,6 +1046,36 @@ mod tests {
         assert_eq!(probe("[::]:47291"), "[::1]:47291");
         assert_eq!(probe("100.64.0.7:5"), "100.64.0.7:5");
         assert_eq!(probe("127.0.0.1:47292"), "127.0.0.1:47292");
+    }
+
+    /// TASK-101 Q6: the frontend WebSocket is probed only when it is set.
+    #[test]
+    fn health_probes_the_frontend_websocket_only_when_set() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        let defaults = vec![config::DEFAULT_AGENT_LISTEN, config::DEFAULT_HOOK_LISTEN];
+        assert_eq!(health_targets(env(&[])), defaults);
+        assert_eq!(
+            health_targets(env(&[(FRONT_WS_LISTEN_VAR, "not an address")])),
+            defaults
+        );
+        assert_eq!(
+            health_targets(env(&[
+                (AGENT_LISTEN_VAR, "0.0.0.0:5000"),
+                (FRONT_WS_LISTEN_VAR, " 0.0.0.0:8443 "),
+            ])),
+            vec![
+                "0.0.0.0:5000".parse().unwrap(),
+                config::DEFAULT_HOOK_LISTEN,
+                "0.0.0.0:8443".parse().unwrap(),
+            ]
+        );
     }
 
     #[test]

@@ -357,7 +357,8 @@ impl Devices {
         }
     }
 
-    /// Changes on every revoke; a link rechecks [`Devices::is_active`] then.
+    /// Changes on every revoke and enrollment; a link rechecks
+    /// [`Devices::is_active`] then.
     /// Subscribe before [`Devices::check`]: a revoke in between is seen.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.0.changes.subscribe()
@@ -467,6 +468,9 @@ impl Devices {
             inner.devices.pop();
             return Err(JoinError::Io(error.kind()));
         }
+        drop(inner);
+        // TASK-101: an attached frontend gets the new record.
+        self.0.changes.send_modify(|count| *count += 1);
         let secret =
             Secret::parse(&token).expect("a device secret is visible ASCII, 79 characters");
         Ok(Enrolled {
@@ -558,6 +562,16 @@ impl Devices {
             .filter(|device| device.owner == Some(owner))
             .map(|device| device.id.clone())
             .collect()
+    }
+
+    /// The owner's name a frontend `id` was issued with. Never logged; the
+    /// fallback display name of a frontend link (TASK-101).
+    pub fn owner_name(&self, id: &str) -> Option<String> {
+        self.lock()
+            .devices
+            .iter()
+            .find(|device| device.id == id && device.role == Role::Frontend)
+            .and_then(|device| device.owner_name.clone())
     }
 
     /// The name of device `id`.

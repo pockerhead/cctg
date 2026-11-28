@@ -3,8 +3,8 @@
 //! topic, message or user ids). The hub's slots actor produces them
 //! (`hub::fleet`); the frontend link (TASK-101) carries them.
 //!
-//! Dependency-free on purpose (serde and std only), so a later frontend
-//! crate can take the module as it is.
+//! Dependency-free on purpose (serde and std only): it lives in the
+//! `cctg-front` crate (TASK-101) that a client core builds for wasm32.
 
 use serde::{Deserialize, Serialize};
 
@@ -126,10 +126,15 @@ pub enum Behavior {
 }
 
 /// Where an answer came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Via {
     Telegram,
+    /// A frontend record id (roadmap step 8 sets it; the hub sends only
+    /// `Telegram` until then).
+    Frontend {
+        frontend: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,12 +186,18 @@ pub enum InteractionState {
     /// A prompt's answer is fixed; the session has not taken it yet.
     Selected {
         behavior: Behavior,
+        /// Who answered in a team topic: the Telegram username or display
+        /// name of the person who pressed, never a Telegram id (`None`
+        /// outside a team). TASK-101 Q11(b): every viewer is an owner for
+        /// now and sees it as the topic does; viewers who are not owners
+        /// need this decided again.
         by: Option<String>,
         via: Via,
     },
     /// The session took a prompt's answer.
     Decided {
         behavior: Option<Behavior>,
+        /// As in [`Self::Selected`].
         by: Option<String>,
         via: Via,
     },

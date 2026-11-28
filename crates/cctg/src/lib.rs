@@ -1,6 +1,7 @@
 //! Library side of the `cctg` binary, so integration tests and later
 //! subcommands can use the hub modules.
 
+pub mod acme;
 pub mod agent;
 pub mod channel;
 pub mod client;
@@ -10,7 +11,7 @@ pub mod device;
 pub mod doctor;
 pub mod download;
 pub mod files;
-pub mod fleet;
+pub use cctg_front::fleet;
 pub mod hook;
 pub mod hub;
 pub mod join;

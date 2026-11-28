@@ -165,7 +165,8 @@ def main():
         f"CCTG_BOT_TOKEN={TOKEN}\nCCTG_CHAT_ID=-1000000000001\n"
         f"CCTG_ALLOWED_USER_IDS=1001\nCCTG_HUB_SECRET={SECRET}\n", encoding="utf-8")
 
-    # 1. The image.
+    # 1. The image. `--version` runs as uid 10001 (checked below): it also
+    # proves the file capability of cctg (TASK-101, +p only) breaks no exec.
     version = run("docker", "run", "--rm", image, "--version").stdout
     assert build_id in version, version
     assert build_id in run(exe, "--version").stdout, "client of the same build id"

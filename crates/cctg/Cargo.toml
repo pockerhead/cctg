@@ -11,8 +11,22 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sy
 # base64 of file chunks on the agent link (TASK-032). Already in the lock
 # file through reqwest; no new download.
 base64 = "0.23"
+# The body type of the ACME client's requests (TASK-101); already in the
+# lock file through reqwest.
+bytes = "1"
+# Frames of the frontend link (TASK-101).
+cctg-front = { path = "../front" }
 clap.workspace = true
 dotenvy.workspace = true
+# The frontend WebSocket's halves (TASK-101); already in the lock file.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# The request and response types of the ACME client below (TASK-101);
+# already in the lock file through reqwest.
+http = "1"
+http-body-util = "0.1"
+# Let's Encrypt certificate of the frontend WebSocket listener (TASK-101);
+# its HTTP goes through our reqwest.
+instant-acme = { version = "0.8.5", default-features = false, features = ["aws-lc-rs", "rcgen"] }
 # QR of the frontend join link (TASK-097). No dependencies of its own.
 qrcodegen = "1.8"
 reqwest.workspace = true
@@ -28,12 +42,17 @@ socket2 = "0.6"
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "net", "process", "signal", "sync", "time"] }
+# The WebSocket listener of browser frontends (TASK-101).
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 transcript = { path = "../transcript" }
 # Screen copy of the terminal `cctg run` holds for claude on Linux and macOS
 # (TASK-044). Pure Rust; built on every platform so its tests run everywhere.
 vt100 = "0.16"
+# Dates and names of the saved ACME certificate (TASK-101); already in the
+# lock file.
+x509-parser = { version = "0.18", default-features = false }
 
 # The pseudo-terminal of `cctg run`, raw mode, signals, the macOS process
 # walk (TASK-044); install_e2e's setsid. Already in the lock file through

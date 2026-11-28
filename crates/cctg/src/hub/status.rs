@@ -42,7 +42,7 @@ pub const KEY_WAIT: Duration = Duration::from_secs(30);
 /// Keys asked and not answered, at most.
 pub const MAX_KEY_ASKS: usize = 32;
 /// Tool calls shown as running at a time; an older one goes first.
-const MAX_RUNNING: usize = 16;
+pub(super) const MAX_RUNNING: usize = 16;
 /// Ended calls remembered, so a start that arrives after its end (the tool
 /// hooks run in the background) does not show a finished call.
 const MAX_FINISHED: usize = 64;
@@ -272,6 +272,10 @@ impl Activity {
 
     pub fn tool_end(&mut self, id: &str) {
         self.running.retain(|running| running.id != id);
+        // Ended twice (its hook and the pulse): kept once.
+        if self.finished.iter().any(|done| done == id) {
+            return;
+        }
         if self.finished.len() >= MAX_FINISHED {
             self.finished.pop_front();
         }
@@ -286,6 +290,20 @@ impl Activity {
             return false;
         }
         self.noted_to = end;
+        self.stop();
+        true
+    }
+
+    /// An interrupt note in the transcript line that starts at byte `start`
+    /// and ends at or before `end_bound`, read by the frontend pulse
+    /// (TASK-101, [`super::pulse`]). The same line taken by
+    /// [`Self::interrupted_at`] first, or again here, changes nothing:
+    /// `noted_to` then is past `start`. `true` when it ended the turn.
+    pub fn interrupted_in(&mut self, start: u64, end_bound: u64) -> bool {
+        if start < self.noted_to {
+            return false;
+        }
+        self.noted_to = end_bound.max(self.noted_to);
         self.stop();
         true
     }
@@ -547,6 +565,17 @@ pub fn compacted_line(took: Duration, before: Option<u32>, after: Option<u32>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_that_ends_twice_is_kept_once() {
+        let mut activity = Activity::default();
+        activity.tool_end("keep");
+        for _ in 0..2 * MAX_FINISHED {
+            activity.tool_end("again");
+        }
+        activity.tool_start("keep", "Bash: x");
+        assert_eq!(activity.running().count(), 0, "still known as finished");
+    }
 
     fn metrics() -> Metrics {
         Metrics {

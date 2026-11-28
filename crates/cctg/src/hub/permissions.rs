@@ -378,7 +378,9 @@ impl Prompts {
     }
 
     /// Ends an active prompt with `state` (`Decided` or `Closed`). One that
-    /// never went to Telegram is forgotten. `false`: it was not active.
+    /// never went to Telegram keeps its final state for the fleet, owes no
+    /// edit, and is the first to go when the book is full (TASK-101).
+    /// `false`: it was not active.
     pub fn finish(&mut self, key: u64, state: State) -> bool {
         let Some(prompt) = self.prompts.get_mut(&key) else {
             return false;
@@ -390,7 +392,7 @@ impl Prompts {
         if prompt.message_id.is_some() {
             prompt.edit = Edit::Due;
         } else if !prompt.sent {
-            self.remove(key);
+            prompt.edit = Edit::Done;
         }
         true
     }
@@ -851,7 +853,12 @@ mod tests {
         let unsent = added(book.open(prompt("A", "bcdef")));
         assert!(book.finish(in_flight, State::Closed));
         assert!(book.finish(unsent, State::Closed));
-        assert!(book.get(unsent).is_none(), "never shown: forgotten");
+        // TASK-101: never shown, it stays as ended for the fleet and owes no
+        // edit.
+        let kept = book.get(unsent).expect("kept as ended");
+        assert_eq!(kept.state, State::Closed);
+        assert_eq!(kept.edit, Edit::Done);
+        assert!(book.unsent().is_empty());
         assert!(book.due_edits().is_empty());
         book.delivered(in_flight, 10);
         assert_eq!(book.due_edits(), [in_flight]);
@@ -970,6 +977,35 @@ mod tests {
             };
         }
         assert_eq!(book.open(prompt("C", "abcde")), Opened::Full);
+        assert_eq!(book.len(), MAX_PROMPTS);
+    }
+
+    /// TASK-101: a prompt that ended before it reached Telegram is the first
+    /// to make room, ahead of every open one.
+    #[test]
+    fn a_full_book_forgets_a_prompt_that_ended_unsent_first() {
+        let mut book = Prompts::default();
+        let id = |n: usize| {
+            const LETTERS: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
+            (0..5)
+                .map(|place| LETTERS[(n / LETTERS.len().pow(place)) % LETTERS.len()] as char)
+                .collect::<String>()
+        };
+        let keys: Vec<u64> = (0..MAX_PROMPTS)
+            .map(|n| added(book.open(prompt("A", &id(n)))))
+            .collect();
+        for (n, key) in keys.iter().enumerate().filter(|(n, _)| *n != 5) {
+            shown(&mut book, *key, 100 + n as i64);
+        }
+        assert!(book.finish(keys[5], State::Closed));
+        let Opened::Added { expired: None, .. } = book.open(prompt("B", "abcde")) else {
+            panic!("the prompt that ended unsent makes room");
+        };
+        assert!(book.get(keys[5]).is_none());
+        assert!(
+            book.get(keys[0])
+                .is_some_and(|first| first.state == State::Open)
+        );
         assert_eq!(book.len(), MAX_PROMPTS);
     }
 

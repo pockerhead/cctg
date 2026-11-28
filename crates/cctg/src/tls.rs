@@ -19,7 +19,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -27,6 +27,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use socket2::{SockRef, TcpKeepalive};
 use subtle::ConstantTimeEq;
@@ -424,6 +426,72 @@ impl Acceptor {
     }
 }
 
+/// A server certificate that can be replaced while the listener runs
+/// (TASK-101): the frontend WebSocket's Let's Encrypt certificate. Empty, it
+/// fails every handshake.
+#[derive(Clone, Default)]
+pub struct Reloadable(Arc<RwLock<Option<Arc<CertifiedKey>>>>);
+
+impl fmt::Debug for Reloadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set = self.current().is_some();
+        f.write_str(if set {
+            "Reloadable(set)"
+        } else {
+            "Reloadable(empty)"
+        })
+    }
+}
+
+impl ResolvesServerCert for Reloadable {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.current()
+    }
+}
+
+impl Reloadable {
+    fn current(&self) -> Option<Arc<CertifiedKey>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Serves `chain_pem` with `key_pem` from the next handshake on; returns
+    /// the pin of the chain's first certificate. A pair that does not fit
+    /// leaves the current certificate.
+    pub fn set(&self, chain_pem: &[u8], key_pem: &[u8]) -> Result<CertPin, TlsFileError> {
+        let chain = CertificateDer::pem_slice_iter(chain_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| TlsFileError::Cert)?;
+        let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| TlsFileError::Key)?;
+        let pin = CertPin::of(chain.first().ok_or(TlsFileError::Cert)?.as_ref());
+        let certified =
+            CertifiedKey::from_der(chain, key, &provider()).map_err(|_| TlsFileError::Pair)?;
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(certified));
+        Ok(pin)
+    }
+
+    /// [`Self::set`] from PEM files, like [`Acceptor::from_files`].
+    pub fn set_from_files(&self, cert: &Path, key: &Path) -> Result<CertPin, TlsFileError> {
+        let chain = std::fs::read(cert).map_err(|_| TlsFileError::Cert)?;
+        let key = std::fs::read(key).map_err(|_| TlsFileError::Key)?;
+        self.set(&chain, &key)
+    }
+
+    /// TLS 1.3 with whatever certificate is set at each handshake; ALPN
+    /// `http/1.1` (a WebSocket upgrade).
+    pub fn acceptor(&self) -> Acceptor {
+        let mut config = rustls::ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("the aws-lc-rs provider supports TLS 1.3")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(self.clone()));
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Acceptor(TlsAcceptor::from(Arc::new(config)))
+    }
+}
+
 /// How a listener takes connections: plain, or TLS through `Acceptor`.
 #[derive(Debug, Clone, Default)]
 pub struct Incoming(Option<Acceptor>);
@@ -614,6 +682,69 @@ mod tests {
         ) -> Option<Arc<rustls::sign::CertifiedKey>> {
             Some(self.0.clone())
         }
+    }
+
+    fn pem_pair(name: &str) -> (String, String, CertPin) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
+        let pin = CertPin::of(cert.der().as_ref());
+        (cert.pem(), signing_key.serialize_pem(), pin)
+    }
+
+    /// TASK-101: no certificate, no handshake; a new one serves the next
+    /// connection; a pair that does not fit keeps the old one.
+    #[tokio::test]
+    async fn a_reloadable_certificate_serves_the_next_handshake() {
+        let cert = Reloadable::default();
+        assert_eq!(format!("{cert:?}"), "Reloadable(empty)");
+        let addr = echo_server(cert.acceptor()).await.to_string();
+        let (cert1, key1, pin1) = pem_pair("localhost");
+        let (cert2, key2, pin2) = pem_pair("localhost");
+        let through = |pin| {
+            let hub = HubAddr::pinned(&addr, pin).unwrap();
+            async move { hub.connect().await.is_ok() }
+        };
+        assert!(!through(pin1).await, "no certificate yet");
+
+        assert_eq!(cert.set(cert1.as_bytes(), key1.as_bytes()).unwrap(), pin1);
+        assert_eq!(format!("{cert:?}"), "Reloadable(set)");
+        assert!(through(pin1).await);
+
+        assert_eq!(cert.set(cert2.as_bytes(), key2.as_bytes()).unwrap(), pin2);
+        assert!(through(pin2).await);
+        assert!(!through(pin1).await);
+
+        // The key of another certificate: refused, the current one stays.
+        assert_eq!(
+            cert.set(cert1.as_bytes(), key2.as_bytes()).unwrap_err(),
+            TlsFileError::Pair
+        );
+        assert!(through(pin2).await);
+        assert_eq!(
+            cert.set(
+                b"-----BEGIN CERTIFICATE-----\nsecret-line\n",
+                key2.as_bytes()
+            )
+            .unwrap_err(),
+            TlsFileError::Cert
+        );
+        assert_eq!(
+            cert.set(cert2.as_bytes(), b"secret-line").unwrap_err(),
+            TlsFileError::Key
+        );
+        assert!(through(pin2).await);
+
+        let dir = crate::hub::testdir::TempDir::new("tls-reloadable");
+        let (cert_file, key_file) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        std::fs::write(&cert_file, &cert1).unwrap();
+        std::fs::write(&key_file, &key1).unwrap();
+        assert_eq!(cert.set_from_files(&cert_file, &key_file).unwrap(), pin1);
+        assert!(through(pin1).await);
+        assert_eq!(
+            cert.set_from_files(&dir.path().join("none"), &key_file)
+                .unwrap_err(),
+            TlsFileError::Cert
+        );
     }
 
     fn tcp_of(stream: &Stream) -> &TcpStream {

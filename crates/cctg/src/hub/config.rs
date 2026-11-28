@@ -53,6 +53,25 @@ pub const PROXY_VAR: &str = "HTTPS_PROXY";
 pub const VOICE_HELPER_VAR: &str = "CCTG_VOICE_HELPER";
 /// Optional, with [`VOICE_HELPER_VAR`]: the helper's model directory.
 pub const VOICE_MODEL_VAR: &str = "CCTG_VOICE_MODEL";
+/// Optional (TASK-101): `ip:port` of the WebSocket listener of browser
+/// frontends, always TLS; unset: no such listener.
+pub const FRONT_WS_LISTEN_VAR: &str = "CCTG_FRONT_WS_LISTEN";
+/// With [`FRONT_WS_LISTEN_VAR`]: the DNS name its Let's Encrypt certificate
+/// is for (`<ip-with-dashes>.sslip.io`); the hub gets and renews it itself.
+pub const FRONT_WS_NAME_VAR: &str = "CCTG_FRONT_WS_NAME";
+/// With [`FRONT_WS_LISTEN_VAR`], instead of [`FRONT_WS_NAME_VAR`]: an own
+/// trusted certificate (PEM) and its key.
+pub const FRONT_WS_CERT_VAR: &str = "CCTG_FRONT_WS_CERT";
+pub const FRONT_WS_KEY_VAR: &str = "CCTG_FRONT_WS_KEY";
+/// Optional, with [`FRONT_WS_NAME_VAR`]: where the ACME HTTP-01 challenge
+/// is answered; defaults to port 80 of every address.
+pub const ACME_HTTP_LISTEN_VAR: &str = "CCTG_ACME_HTTP_LISTEN";
+pub const DEFAULT_ACME_HTTP_LISTEN: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+/// Optional, with [`FRONT_WS_NAME_VAR`]: the ACME directory; defaults to
+/// Let's Encrypt production (staging for a first try:
+/// `https://acme-staging-v02.api.letsencrypt.org/directory`).
+pub const ACME_DIRECTORY_VAR: &str = "CCTG_ACME_DIRECTORY";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -88,6 +107,18 @@ pub enum ConfigError {
     PublicAddr(&'static str),
     #[error("{PROXY_VAR} in the env file is not a proxy URL (http://[user:password@]host:port)")]
     Proxy,
+    #[error(
+        "{FRONT_WS_NAME_VAR}, {FRONT_WS_CERT_VAR} and {FRONT_WS_KEY_VAR} need {FRONT_WS_LISTEN_VAR}"
+    )]
+    FrontWsListen,
+    #[error(
+        "{FRONT_WS_LISTEN_VAR} needs either {FRONT_WS_NAME_VAR} or both {FRONT_WS_CERT_VAR} and {FRONT_WS_KEY_VAR}"
+    )]
+    FrontWsCert,
+    #[error("{FRONT_WS_NAME_VAR} must be a DNS name such as 1-2-3-4.sslip.io")]
+    FrontWsName,
+    #[error("{ACME_DIRECTORY_VAR} must start with https://")]
+    AcmeDirectory,
 }
 
 /// A proxy URL; it can carry a user and a password: `Debug` never prints it.
@@ -251,6 +282,25 @@ pub struct Config {
     /// [`VOICE_HELPER_VAR`] and [`VOICE_MODEL_VAR`], both set: voice
     /// messages are recognized.
     pub voice: Option<VoiceFiles>,
+    /// [`FRONT_WS_LISTEN_VAR`] and its certificate (TASK-101); `None`: no
+    /// WebSocket listener.
+    pub front_ws: Option<FrontWs>,
+}
+
+/// The WebSocket listener of browser frontends (TASK-101).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontWs {
+    pub listen: SocketAddr,
+    pub cert: WsCert,
+}
+
+/// Where its certificate comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsCert {
+    /// Let's Encrypt, got and renewed by the hub ([`crate::acme`]).
+    Acme(crate::acme::AcmeConfig),
+    /// Own PEM files, loaded once at start.
+    Files { cert: PathBuf, key: PathBuf },
 }
 
 /// The voice recognition helper and its model (TASK-085).
@@ -390,6 +440,7 @@ impl Config {
             }),
             _ => None,
         };
+        let front_ws = front_ws(&optional)?;
 
         Ok(Self {
             token: BotToken(token),
@@ -405,8 +456,67 @@ impl Config {
             public,
             proxy: None,
             voice,
+            front_ws,
         })
     }
+}
+
+/// [`FRONT_WS_LISTEN_VAR`] with either [`FRONT_WS_NAME_VAR`] or both
+/// [`FRONT_WS_CERT_VAR`] and [`FRONT_WS_KEY_VAR`].
+fn front_ws(optional: &impl Fn(&str) -> Option<String>) -> Result<Option<FrontWs>, ConfigError> {
+    let name = optional(FRONT_WS_NAME_VAR);
+    let files = (optional(FRONT_WS_CERT_VAR), optional(FRONT_WS_KEY_VAR));
+    let Some(listen) = optional(FRONT_WS_LISTEN_VAR) else {
+        return match (&name, &files) {
+            (None, (None, None)) => Ok(None),
+            _ => Err(ConfigError::FrontWsListen),
+        };
+    };
+    let listen = listen
+        .parse()
+        .map_err(|_| ConfigError::ListenAddr(FRONT_WS_LISTEN_VAR))?;
+    let cert = match (name, files) {
+        (Some(name), (None, None)) => {
+            let http_listen =
+                optional(ACME_HTTP_LISTEN_VAR).map_or(Ok(DEFAULT_ACME_HTTP_LISTEN), |value| {
+                    value
+                        .parse()
+                        .map_err(|_| ConfigError::ListenAddr(ACME_HTTP_LISTEN_VAR))
+                })?;
+            let directory = optional(ACME_DIRECTORY_VAR)
+                .unwrap_or_else(|| crate::acme::LETS_ENCRYPT.to_owned());
+            if !directory.starts_with("https://") {
+                return Err(ConfigError::AcmeDirectory);
+            }
+            WsCert::Acme(crate::acme::AcmeConfig {
+                name: dns_name(&name).ok_or(ConfigError::FrontWsName)?,
+                directory,
+                http_listen,
+            })
+        }
+        (None, (Some(cert), Some(key))) => WsCert::Files {
+            cert: PathBuf::from(cert),
+            key: PathBuf::from(key),
+        },
+        _ => return Err(ConfigError::FrontWsCert),
+    };
+    Ok(Some(FrontWs { listen, cert }))
+}
+
+/// `name` in lower case when it is a DNS name a certificate can be got for:
+/// ASCII, at most 253 characters, two labels or more, each 1-63 of
+/// `[a-z0-9-]` without `-` at either end; no wildcard.
+fn dns_name(name: &str) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    let label_ok = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    (name.len() <= 253 && name.contains('.') && name.split('.').all(label_ok)).then_some(name)
 }
 
 /// A proxy variable of the process environment that reqwest (the Bot API
@@ -811,6 +921,136 @@ mod tests {
             .unwrap_err();
             assert_eq!(error, ConfigError::ListenAddr(AGENT_LISTEN_VAR), "{bad}");
         }
+    }
+
+    /// TASK-101: the frontend WebSocket listener is off unless asked for,
+    /// and then has exactly one source of its certificate.
+    #[test]
+    fn the_frontend_websocket_needs_a_listener_and_one_certificate() {
+        let base = [
+            (TOKEN_VAR, TOKEN),
+            (CHAT_VAR, "-1001"),
+            (ALLOWLIST_VAR, "1"),
+        ];
+        fn front_ws_of(
+            base: &[(&str, &str)],
+            extra: &[(&str, &str)],
+        ) -> Result<Option<FrontWs>, ConfigError> {
+            let all = [base, extra].concat();
+            Config::from_vars(vars(&all)).map(|config| config.front_ws)
+        }
+        let with = |extra: &[(&str, &str)]| front_ws_of(&base, extra);
+        assert_eq!(with(&[]), Ok(None));
+        // ACME settings alone change nothing.
+        assert_eq!(with(&[(ACME_HTTP_LISTEN_VAR, "0.0.0.0:8080")]), Ok(None));
+
+        let listen = (FRONT_WS_LISTEN_VAR, " 0.0.0.0:8443 ");
+        let acme = with(&[listen, (FRONT_WS_NAME_VAR, "203-0-113-10.SSLIP.io")]);
+        assert_eq!(
+            acme,
+            Ok(Some(FrontWs {
+                listen: "0.0.0.0:8443".parse().unwrap(),
+                cert: WsCert::Acme(crate::acme::AcmeConfig {
+                    name: "203-0-113-10.sslip.io".into(),
+                    directory: crate::acme::LETS_ENCRYPT.into(),
+                    http_listen: DEFAULT_ACME_HTTP_LISTEN,
+                }),
+            }))
+        );
+        let staging = "https://acme-staging-v02.api.letsencrypt.org/directory";
+        let Ok(Some(FrontWs {
+            cert: WsCert::Acme(acme),
+            ..
+        })) = with(&[
+            listen,
+            (FRONT_WS_NAME_VAR, "a.example"),
+            (ACME_HTTP_LISTEN_VAR, "127.0.0.1:8080"),
+            (ACME_DIRECTORY_VAR, staging),
+        ])
+        else {
+            panic!("an ACME listener");
+        };
+        assert_eq!(acme.http_listen, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(acme.directory, staging);
+
+        let files = with(&[
+            listen,
+            (FRONT_WS_CERT_VAR, "/tls/ws.pem"),
+            (FRONT_WS_KEY_VAR, "/tls/ws.key"),
+        ]);
+        assert_eq!(
+            files.unwrap().unwrap().cert,
+            WsCert::Files {
+                cert: PathBuf::from("/tls/ws.pem"),
+                key: PathBuf::from("/tls/ws.key"),
+            }
+        );
+
+        for alone in [
+            (FRONT_WS_NAME_VAR, "a.example"),
+            (FRONT_WS_CERT_VAR, "/c"),
+            (FRONT_WS_KEY_VAR, "/k"),
+        ] {
+            assert_eq!(with(&[alone]), Err(ConfigError::FrontWsListen));
+        }
+        for bad in ["localhost:8443", "8443", "0.0.0.0"] {
+            assert_eq!(
+                with(&[(FRONT_WS_LISTEN_VAR, bad), (FRONT_WS_NAME_VAR, "a.example")]),
+                Err(ConfigError::ListenAddr(FRONT_WS_LISTEN_VAR))
+            );
+        }
+        for certs in [
+            &[][..],
+            &[(FRONT_WS_CERT_VAR, "/c")],
+            &[(FRONT_WS_KEY_VAR, "/k")],
+            &[
+                (FRONT_WS_NAME_VAR, "a.example"),
+                (FRONT_WS_CERT_VAR, "/c"),
+                (FRONT_WS_KEY_VAR, "/k"),
+            ],
+        ] {
+            assert_eq!(
+                with(&[[listen].as_slice(), certs].concat()),
+                Err(ConfigError::FrontWsCert),
+                "{certs:?}"
+            );
+        }
+        let long_label = format!("{}.io", "a".repeat(64));
+        let long_name = format!("{}.io", "a.".repeat(126));
+        for bad in [
+            "localhost",
+            "*.sslip.io",
+            "-a.sslip.io",
+            "a-.sslip.io",
+            "a..io",
+            "a_b.io",
+            "ä.io",
+            "a.io.",
+            long_label.as_str(),
+            long_name.as_str(),
+        ] {
+            assert_eq!(
+                with(&[listen, (FRONT_WS_NAME_VAR, bad)]),
+                Err(ConfigError::FrontWsName),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            with(&[
+                listen,
+                (FRONT_WS_NAME_VAR, "a.example"),
+                (ACME_HTTP_LISTEN_VAR, "80"),
+            ]),
+            Err(ConfigError::ListenAddr(ACME_HTTP_LISTEN_VAR))
+        );
+        assert_eq!(
+            with(&[
+                listen,
+                (FRONT_WS_NAME_VAR, "a.example"),
+                (ACME_DIRECTORY_VAR, "http://acme.example/directory"),
+            ]),
+            Err(ConfigError::AcmeDirectory)
+        );
     }
 
     #[test]

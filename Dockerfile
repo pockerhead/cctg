@@ -92,6 +92,18 @@ RUN apt-get update \
     && useradd --no-create-home --uid 10001 --shell /usr/sbin/nologin cctg \
     && mkdir /data && chown cctg /data
 COPY --from=build /cctg /usr/local/bin/cctg
+# Port 80 for the ACME challenge of the frontend WebSocket, also on the host
+# network (TASK-101): permitted only (+p), the hub raises it itself before
+# that one bind; without the effective bit an exec never fails where the
+# runtime drops the capability (capabilities(7), "capability-dumb binaries").
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libcap2-bin \
+    && setcap cap_net_bind_service=+p /usr/local/bin/cctg \
+    && getcap /usr/local/bin/cctg | grep -q cap_net_bind_service \
+    && apt-get purge -y libcap2-bin \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=voice /cctg-voice /usr/local/bin/cctg-voice
 COPY --from=model /model /usr/local/share/cctg/voice-ru
 # The helper recognizes the fixture: the real engine and model, at build time,

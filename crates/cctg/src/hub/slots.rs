@@ -363,11 +363,12 @@
 //! `fleet_asks` and gets a snapshot, a replay or a resync plus the live
 //! events, with nothing lost or repeated between them. The actor never
 //! waits on a reader; Telegram's pacing and barriers do not apply to this
-//! stream. Known limits: the end of a call without `PostToolUse` and an
-//! interrupt come from the transcript read, which waits while Telegram is
-//! behind (or with `Stop`); a compaction counts only in a slot with a topic;
-//! a prompt that ended before it reached Telegram leaves as removed, not
-//! closed; a question of a session without a topic is not there.
+//! stream. TASK-101: while a frontend is attached, a pulse reads the items
+//! of every working session (see [`pulse`]) and ends calls and turns from
+//! the transcript without waiting for Telegram; compaction is counted
+//! without a topic, and a prompt that ended before it reached Telegram
+//! stays as ended. Known limit: a question of a session without a topic is
+//! not there.
 //!
 //! Logs carry short session ids, slot ordinals, group numbers and fixed
 //! text; never a path, a folder, a title, a chat id, message text, a file
@@ -375,6 +376,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -402,6 +404,7 @@ use super::menu::{self, MenuPress, OwnerPage, Page, RowSandbox, RowState, SlotAc
 use super::mirror::{Detached, Follow, Landed, Mirror, Write};
 use super::people::{self, Book, Refusal};
 use super::permissions::{self, Edit, Opened, Prompt, Prompts, State};
+use super::pulse::{self, Pulse, Signal};
 use super::questions::{self, Asks};
 use super::registry::{
     BlockJob, BlockKey, GroupChange, Icons, Registry, RegistryStore, SessionEntry, SessionKind,
@@ -1484,6 +1487,9 @@ enum Purpose {
         message: MessageKey,
         text: String,
     },
+    /// TASK-101: the items read of a working session while a frontend is
+    /// attached ([`Slots::pump_pulses`]).
+    Pulse { session: String },
 }
 
 /// The messages of an album offer on their way to Telegram (TASK-059).
@@ -2022,6 +2028,13 @@ pub struct Slots {
     fleet: Option<fleet::Bus>,
     /// Frontend links attaching to [`Slots::fleet`].
     fleet_asks: Option<mpsc::Receiver<fleet::FleetAsk>>,
+    /// Frontend links attached now, see [`Slots::front_links`].
+    front_links: Arc<AtomicUsize>,
+    /// The frontend pulse of each working session (TASK-101); kept while
+    /// no frontend is attached, so its cursor is not lost.
+    pulses: HashMap<String, Pulse>,
+    /// A frontend was attached at the last [`Slots::pump_pulses`].
+    pulses_on: bool,
     /// Session reads out to agents, by read id.
     reads: HashMap<u64, Pending>,
     /// Slots whose front message waits for its history's compression
@@ -2340,6 +2353,9 @@ impl Slots {
             transcript_asks: None,
             fleet: None,
             fleet_asks: None,
+            front_links: Arc::default(),
+            pulses: HashMap::new(),
+            pulses_on: false,
             reads: HashMap::new(),
             compressing: HashSet::new(),
             mention_albums: HashMap::new(),
@@ -2585,6 +2601,13 @@ impl Slots {
         asks
     }
 
+    /// TASK-101: frontend links attached now; while above zero a pulse
+    /// reads working sessions ([`pulse`]). Each link counts itself up before
+    /// it asks to attach and down when it ends.
+    pub fn front_links(&self) -> Arc<AtomicUsize> {
+        self.front_links.clone()
+    }
+
     /// Publishes what changed for frontends since the last call.
     fn publish_fleet(&mut self) {
         let Some(bus) = self.fleet.as_mut() else {
@@ -2821,6 +2844,15 @@ impl Slots {
             .values()
             .map(|hearing| hearing.until)
             .chain(self.showing.values().map(|showing| showing.until))
+            .fold(deadline, Instant::min);
+        // The next pulse read while a frontend is attached (TASK-101): it
+        // must not wait for Telegram or a hook.
+        let deadline = self
+            .pulses
+            .values()
+            .filter(|pulse| self.pulses_on && !pulse.off && pulse.reading.is_none())
+            .map(|pulse| pulse.next)
+            .filter(|at| *at > now)
             .fold(deadline, Instant::min);
         // A refused stream reads (or, once its session left the slot, sends)
         // again at its retry, and a drain holds the next separator for a
@@ -3376,9 +3408,8 @@ impl Slots {
             );
             return;
         };
-        let Some(place) = self.registry.place(slot) else {
-            return;
-        };
+        // TASK-101: counted for the fleet also in a slot without a topic.
+        let place = self.registry.place(slot);
         let auto = match trigger {
             Some("auto") => Some(true),
             Some("manual") => Some(false),
@@ -3399,9 +3430,12 @@ impl Slots {
                 before,
                 settled: None,
                 done: None,
+                told_start: place.is_some(),
             },
         );
-        self.send_messages(vec![message_op(place, status::compacting_line(auto))]);
+        if let Some(place) = place {
+            self.send_messages(vec![message_op(place, status::compacting_line(auto))]);
+        }
     }
 
     /// `SessionStart` with `source: compact`: the compaction is done, also
@@ -3477,6 +3511,11 @@ impl Slots {
         let Some((took, _)) = compaction.done else {
             return;
         };
+        // TASK-101: a compaction counted without a topic has no start line
+        // there; its end line alone would make no sense.
+        if !compaction.told_start {
+            return;
+        }
         let Some(place) = self
             .current_slot(session)
             .and_then(|slot| self.registry.place(slot))
@@ -4041,8 +4080,15 @@ impl Slots {
 
     /// Sends `ask` for the files of `session` to agent `conn`, which finds
     /// them in its own project folder. A link queue that is full or gone
-    /// fails the read at once ([`Self::read_failed`]).
-    fn ask_read(&mut self, conn: u64, session: &str, ask: SessionAsk, purpose: Purpose) {
+    /// fails the read at once ([`Self::read_failed`]): `None`; else the read
+    /// id.
+    fn ask_read(
+        &mut self,
+        conn: u64,
+        session: &str,
+        ask: SessionAsk,
+        purpose: Purpose,
+    ) -> Option<u64> {
         // Random, not counted: an agent sends answers it could not write
         // after its next registration, maybe to a restarted hub.
         let read_id = crate::wire::random_u64();
@@ -4057,7 +4103,7 @@ impl Slots {
             .is_some_and(|bound| bound.to_agent.try_send(read).is_ok());
         if !sent {
             self.read_failed(purpose, Unavailable::LinkLost);
-            return;
+            return None;
         }
         let until = Instant::now() + self.wait_for(&purpose);
         self.reads.insert(
@@ -4068,6 +4114,7 @@ impl Slots {
                 purpose,
             },
         );
+        Some(read_id)
     }
 
     /// How long a read for `purpose` waits for its (next) answer.
@@ -4171,6 +4218,9 @@ impl Slots {
                     None => self.on_scan(&session, scan),
                 }
             }
+            (Purpose::Pulse { session }, SessionAnswer::Items(page)) => {
+                self.on_pulse_page(&session, page);
+            }
             (purpose, answer) => self.read_failed(purpose, failure(&answer)),
         }
     }
@@ -4234,6 +4284,175 @@ impl Slots {
                     "group history not compressed; cut"
                 );
                 self.history_ready(slot, message, None);
+            }
+            Purpose::Pulse { session } => self.pulse_failed(&session, why),
+        }
+    }
+
+    /// TASK-101: while a frontend is attached, reads the items of every
+    /// working live top-level current session of a slot whose agent reads,
+    /// with a cursor of its own ([`pulse`]), so the fleet does not wait for
+    /// Telegram to take the stream lines. A pulse starts where the Telegram
+    /// stream reads and skips what that stream already read.
+    fn pump_pulses(&mut self) {
+        let on = self.front_links.load(Ordering::Relaxed) > 0;
+        if on && !self.pulses_on {
+            // A frontend after a pause: what was written meanwhile is old.
+            for pulse in self.pulses.values_mut() {
+                pulse.catching_up = true;
+                pulse.held = None;
+            }
+        }
+        self.pulses_on = on;
+        let gone: Vec<String> = self
+            .pulses
+            .keys()
+            .filter(|session| {
+                self.current_slot(session).is_none() || !self.registry.is_live_top_level(session)
+            })
+            .cloned()
+            .collect();
+        for session in gone {
+            self.pulses.remove(&session);
+        }
+        if !on {
+            return;
+        }
+        let now = Instant::now();
+        let working: Vec<(String, u64)> = self
+            .activity
+            .iter()
+            .filter(|(_, activity)| activity.working())
+            .map(|(session, _)| session.clone())
+            .filter(|session| {
+                self.current_slot(session).is_some() && self.registry.is_live_top_level(session)
+            })
+            .filter_map(|session| self.reader(&session).map(|conn| (session, conn)))
+            .collect();
+        for (session, pulse) in self.pulses.iter_mut() {
+            if !working.iter().any(|(busy, _)| busy == session) {
+                pulse.idle = true;
+            }
+        }
+        for (session, conn) in working {
+            let telegram = self.streams.get(&session).and_then(|live| live.read_at);
+            let start = telegram
+                .or_else(|| {
+                    self.registry
+                        .sessions
+                        .get(&session)
+                        .and_then(|entry| entry.stream.as_ref())
+                        .and_then(|stream| stream.offset)
+                })
+                .unwrap_or(0);
+            let pulse = self
+                .pulses
+                .entry(session.clone())
+                .or_insert_with(|| Pulse::new(conn, start, now));
+            if pulse.conn != conn {
+                pulse.conn = conn;
+                pulse.off = false;
+            }
+            if pulse.idle {
+                // A new turn: a note the pulse did not read of the last one
+                // must not end it.
+                pulse.idle = false;
+                pulse.catching_up = true;
+                pulse.held = None;
+            }
+            if pulse.off || pulse.reading.is_some() || now < pulse.next {
+                continue;
+            }
+            // Lines the Telegram stream read are applied already.
+            let from = telegram.map_or(pulse.from, |at| pulse.from.max(at));
+            pulse.from = from;
+            let purpose = Purpose::Pulse {
+                session: session.clone(),
+            };
+            let read_id = self.ask_read(conn, &session, SessionAsk::Items { from }, purpose);
+            if let Some(pulse) = self.pulses.get_mut(&session) {
+                pulse.reading = read_id;
+            }
+        }
+    }
+
+    /// A pulse page of `session` ([`Self::pump_pulses`]): calls that got
+    /// their results end, an interrupt note ends the turn as in the Telegram
+    /// stream.
+    fn on_pulse_page(&mut self, session: &str, page: transcript::ItemPage) {
+        let now = Instant::now();
+        let every = self.options.stream_every;
+        let current =
+            self.current_slot(session).is_some() && self.registry.is_live_top_level(session);
+        let Some(pulse) = self.pulses.get_mut(session) else {
+            return;
+        };
+        pulse.reading = None;
+        // The session may have ended or left its slot since the ask.
+        if !current {
+            return;
+        }
+        if page.reset {
+            pulse.from = 0;
+            pulse.catching_up = true;
+            pulse.held = None;
+            pulse.next = now;
+            return;
+        }
+        if page.missing {
+            pulse.next = now + every;
+            return;
+        }
+        // A catch-up page before the one that reaches the end of the file
+        // is old: it ends only calls still shown running, and its many old
+        // ids do not push fresh ones out of the finished calls.
+        let old = pulse.catching_up && page.more;
+        let signals = pulse::signals(pulse, &page);
+        pulse.from = page.to;
+        pulse.next = if page.more { now } else { now + every };
+        let mut interrupted = false;
+        if let Some(activity) = self.activity.get_mut(session) {
+            for signal in signals {
+                match signal {
+                    Signal::ToolEnded(id) => {
+                        if !old || activity.running().any(|(running, _)| running == id) {
+                            activity.tool_end(&id);
+                        }
+                    }
+                    Signal::Interrupted { start, end_bound } => {
+                        interrupted |= activity.interrupted_in(start, end_bound);
+                    }
+                }
+            }
+        }
+        if interrupted {
+            // As in the Telegram stream: Esc ended the turn like Stop does.
+            self.prompts.quiet(session);
+            self.sync_waiting(session);
+        }
+    }
+
+    /// A pulse read of `session` that brought no page: a passing miss reads
+    /// again after `stream_every`; an agent that cannot serve items gets no
+    /// more pulse reads until the session has another agent.
+    fn pulse_failed(&mut self, session: &str, why: Unavailable) {
+        let next = Instant::now() + self.options.stream_every;
+        let Some(pulse) = self.pulses.get_mut(session) else {
+            return;
+        };
+        pulse.reading = None;
+        match why {
+            Unavailable::LinkLost
+            | Unavailable::NoAnswer
+            | Unavailable::Missing
+            | Unavailable::Unreadable => pulse.next = next,
+            _ => {
+                pulse.off = true;
+                debug!(
+                    session = short(session),
+                    ?why,
+                    "pulse reads off for this session's agent"
+                );
             }
         }
     }
@@ -5544,16 +5763,18 @@ impl Slots {
                     .map(|history| (history.text.clone(), history.limit))
                     .unwrap_or_default();
                 match self.reader(&session) {
-                    Some(reader) => self.ask_read(
-                        reader,
-                        &session,
-                        SessionAsk::Compress { text, limit },
-                        Purpose::Compress {
-                            slot,
-                            message: parked.key(),
-                            text: String::new(),
-                        },
-                    ),
+                    Some(reader) => {
+                        self.ask_read(
+                            reader,
+                            &session,
+                            SessionAsk::Compress { text, limit },
+                            Purpose::Compress {
+                                slot,
+                                message: parked.key(),
+                                text: String::new(),
+                            },
+                        );
+                    }
                     None => self.history_ready(slot, parked.key(), None),
                 }
                 continue;
@@ -15635,6 +15856,7 @@ impl Slots {
         self.send_prompt_edits();
         self.send_question_edits();
         self.pump_streams();
+        self.pump_pulses();
         self.warn_outdated();
         self.pump_updates();
         self.pump_status();
@@ -16040,6 +16262,8 @@ struct Compaction {
     /// Ended: how long it took, and until when its line waits for the new
     /// percentage.
     done: Option<(Duration, Instant)>,
+    /// Its start line went to the slot's topic; only then does its end line.
+    told_start: bool,
 }
 
 /// What Telegram made of a new message of a primary topic, for its twins
@@ -18668,8 +18892,10 @@ again"
         let dir = TempDir::new("slots-compact-plain");
         let (fake, mut slots) = live_slots(&dir, message_options());
         slots.on_hook(&start(A, 10));
-        // No topic yet: nothing to show.
+        // No topic yet: counted for the fleet (TASK-101), nothing to show.
         slots.on_hook(&hook(A, compact("manual")));
+        assert!(slots.compactions.contains_key(A));
+        slots.on_hook(&hook(A, compacted(10)));
         assert!(slots.compactions.is_empty());
         slots
             .registry
@@ -41579,6 +41805,39 @@ again"
         );
     }
 
+    /// TASK-101 Q4 (T9): the snapshot frame of a real registry file, e.g.
+    /// `CCTG_MEASURE_REGISTRY=.cctg/registry.json cargo test -p cctg --lib
+    /// snapshot_size_of_a_registry_file -- --ignored --nocapture`. The file
+    /// is copied, never written; it must load with this build.
+    #[tokio::test]
+    #[ignore = "measures the file in CCTG_MEASURE_REGISTRY"]
+    async fn snapshot_size_of_a_registry_file() {
+        let source = std::env::var_os("CCTG_MEASURE_REGISTRY").expect("CCTG_MEASURE_REGISTRY");
+        let dir = TempDir::new("measure");
+        std::fs::copy(source, dir.path().join("registry.json")).unwrap();
+        let rig = rig_in(Fake::default(), options(), dir);
+        let (start, _feed) = fleet::Feed::start(rig.attach(None).await, fleet::Viewer::Owner);
+        let fleet::FeedStart::Snapshot(snapshot) = start else {
+            panic!("{start:?}");
+        };
+        let (slots, sessions, interactions) = (
+            snapshot.slots.len(),
+            snapshot.sessions.len(),
+            snapshot.interactions.len(),
+        );
+        let bytes = cctg_front::proto::encode(&cctg_front::proto::HubFrontMsg::Snapshot {
+            snapshot,
+            devices: Vec::new(),
+        })
+        .len();
+        println!(
+            "registry snapshot: {bytes} bytes, {slots} slots, {sessions} sessions, \
+             {interactions} interactions (MAX_DOWN {})",
+            cctg_front::proto::MAX_DOWN
+        );
+        rig.control.send(Control::Stop).unwrap();
+    }
+
     #[tokio::test]
     async fn attach_after_restart_asks_for_resync() {
         let rig = rig(Fake::default(), options());
@@ -41652,5 +41911,372 @@ again"
         );
         slots.on_hook(&hook(A, compacted(10)));
         assert_eq!(compacting(&mut slots), None);
+    }
+
+    // TASK-101: the frontend pulse, a compaction without a topic and a
+    // prompt that ended before Telegram got it.
+
+    /// The fleet snapshot of the actor now.
+    fn fleet_now(slots: &mut Slots) -> crate::fleet::Snapshot {
+        slots.publish_fleet();
+        let bus = slots.fleet.as_ref().expect("bus");
+        bus.current()
+            .snapshot_for(fleet::Viewer::Owner, bus.cursor())
+    }
+
+    /// The items reads waiting in `from_hub`: their read ids.
+    fn items_reads(from_hub: &mut mpsc::Receiver<HubMsg>) -> Vec<u64> {
+        let mut ids = Vec::new();
+        while let Ok(msg) = from_hub.try_recv() {
+            if let HubMsg::SessionRead {
+                read_id,
+                ask: SessionAsk::Items { .. },
+                ..
+            } = msg
+            {
+                ids.push(read_id);
+            }
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn a_pulse_wakes_the_actor_and_an_agent_without_items_turns_it_off() {
+        let dir = TempDir::new("slots-pulse");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let links = slots.front_links();
+        slots.on_hook(&start(A, 10));
+        let mut from_hub = connect_reader(&mut slots, 1, A);
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        slots.pump_pulses();
+        assert!(
+            items_reads(&mut from_hub).is_empty(),
+            "no frontend, no read"
+        );
+
+        links.store(1, Ordering::Relaxed);
+        slots.pump_pulses();
+        let [read_id] = items_reads(&mut from_hub)[..] else {
+            panic!("one items read");
+        };
+        assert_eq!(slots.pulses[A].reading, Some(read_id));
+        let page = transcript::ItemPage {
+            from: 0,
+            to: 0,
+            ..transcript::ItemPage::default()
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(page));
+        let next = slots.pulses[A].next;
+        assert!(slots.pulses[A].reading.is_none());
+        assert!(next > Instant::now());
+        assert!(slots.next_deadline() <= next, "the actor wakes for it");
+
+        // An agent built before items answers `unsupported`: no more reads.
+        slots.pulses.get_mut(A).unwrap().next = Instant::now();
+        slots.pump_pulses();
+        let [read_id] = items_reads(&mut from_hub)[..] else {
+            panic!("one items read");
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Unsupported);
+        assert!(slots.pulses[A].off);
+        slots.pump_pulses();
+        assert!(items_reads(&mut from_hub).is_empty(), "off");
+
+        // The session's next agent reads again.
+        let mut next_agent = connect_reader(&mut slots, 2, A);
+        slots.pump_pulses();
+        assert!(!slots.pulses[A].off);
+        assert_eq!(slots.pulses[A].conn, 2);
+        assert_eq!(items_reads(&mut next_agent).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn compaction_is_counted_for_a_slot_without_a_topic() {
+        let dir = TempDir::new("slots-compact-no-topic");
+        let (fake, mut slots) = live_slots(&dir, message_options());
+        let _fleet = slots.fleet_asks();
+        slots.on_hook(&start(A, 10));
+        assert!(slots.registry.place(SlotId(0)).is_none(), "no topic");
+        slots.on_hook(&hook(A, compact("auto")));
+        let snapshot = fleet_now(&mut slots);
+        let view = snapshot.sessions.iter().find(|view| view.id == A).unwrap();
+        assert_eq!(
+            view.compacting,
+            Some(crate::fleet::Compacting { auto: Some(true) })
+        );
+        // The topic comes while it runs: Telegram never got its start line,
+        // so it gets no end line either.
+        slots
+            .registry
+            .topic_created(SlotId(0), Chat::GROUP, 100, "a", None);
+        slots.on_hook(&hook(A, compacted(10)));
+        assert!(slots.compactions.is_empty());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(fake.ops().is_empty(), "nothing for Telegram");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_closed_before_telegram_shows_closed() {
+        let dir = TempDir::new("slots-prompt-unsent");
+        let (fake, mut slots) = live_slots(&dir, message_options());
+        let _fleet = slots.fleet_asks();
+        slots.on_hook(&start(A, 10));
+        let _from_hub = connect_reader(&mut slots, 1, A);
+        slots.on_agent(permission(1, "abcde", "p"));
+        let state = |snapshot: &crate::fleet::Snapshot| {
+            snapshot
+                .interactions
+                .iter()
+                .map(|view| view.state.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            state(&fleet_now(&mut slots)),
+            [crate::fleet::InteractionState::Open]
+        );
+        slots.on_hook(&end(A, 10));
+        assert_eq!(
+            state(&fleet_now(&mut slots)),
+            [crate::fleet::InteractionState::Closed],
+            "closed, not removed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !fake.ops().iter().any(|op| matches!(
+                op,
+                Op::Send {
+                    reply_markup: Some(_),
+                    ..
+                }
+            )),
+            "the prompt never went to Telegram"
+        );
+    }
+
+    fn pulse_item(offset: u64, body: transcript::ItemBody) -> transcript::Item {
+        transcript::Item {
+            offset,
+            index: 0,
+            at: None,
+            body,
+        }
+    }
+
+    fn pulse_note(offset: u64) -> transcript::Item {
+        pulse_item(
+            offset,
+            transcript::ItemBody::Notice {
+                kind: transcript::NoticeKind::Interrupted,
+                text: "[Request interrupted by user]".into(),
+            },
+        )
+    }
+
+    fn pulse_text(offset: u64) -> transcript::Item {
+        pulse_item(
+            offset,
+            transcript::ItemBody::AgentText {
+                text: "hi".into(),
+                answer: None,
+            },
+        )
+    }
+
+    fn pulse_update(offset: u64, id: &str) -> transcript::Item {
+        pulse_item(
+            offset,
+            transcript::ItemBody::ToolUpdate {
+                id: id.into(),
+                failed: false,
+                output: String::new(),
+                child: None,
+                cut: false,
+            },
+        )
+    }
+
+    fn pulse_user(offset: u64) -> transcript::Item {
+        pulse_item(
+            offset,
+            transcript::ItemBody::UserMessage {
+                text: "next".into(),
+                origin: transcript::Origin::Terminal,
+            },
+        )
+    }
+
+    /// One pulse read of `A` through agent 1, answered with a page.
+    fn pulse_read(
+        slots: &mut Slots,
+        from_hub: &mut mpsc::Receiver<HubMsg>,
+        (from, to): (u64, u64),
+        items: Vec<transcript::Item>,
+        more: bool,
+    ) {
+        slots.pulses.get_mut(A).unwrap().next = Instant::now();
+        slots.pump_pulses();
+        let [read_id] = items_reads(from_hub)[..] else {
+            panic!("one items read");
+        };
+        let page = transcript::ItemPage {
+            from,
+            to,
+            items,
+            more,
+            reset: false,
+            missing: false,
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(page));
+    }
+
+    /// `A` works, a frontend is attached and the pulse caught up to byte
+    /// 100.
+    fn caught_up_pulse(slots: &mut Slots, links: &Arc<AtomicUsize>) -> mpsc::Receiver<HubMsg> {
+        slots.on_hook(&start(A, 10));
+        let mut from_hub = connect_reader(slots, 1, A);
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        links.store(1, Ordering::Relaxed);
+        slots.pump_pulses();
+        let [read_id] = items_reads(&mut from_hub)[..] else {
+            panic!("one items read");
+        };
+        let page = transcript::ItemPage {
+            from: 0,
+            to: 100,
+            ..transcript::ItemPage::default()
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(page));
+        assert!(!slots.pulses[A].catching_up);
+        from_hub
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_read_by_the_pulse_quiets_the_open_prompt() {
+        let dir = TempDir::new("slots-pulse-prompt");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let links = slots.front_links();
+        let mut from_hub = caught_up_pulse(&mut slots, &links);
+        slots.on_agent(permission(1, "abcde", "p"));
+        assert!(slots.waiting(A));
+        pulse_read(
+            &mut slots,
+            &mut from_hub,
+            (100, 200),
+            vec![pulse_note(120)],
+            false,
+        );
+        assert!(!slots.activity[A].in_turn(), "the turn ended");
+        assert!(!slots.waiting(A), "the prompt no longer waits");
+        assert!(!slots.registry.sessions[A].waiting, "the icon too");
+    }
+
+    #[tokio::test]
+    async fn a_frontend_after_a_pause_catches_up_again() {
+        let dir = TempDir::new("slots-pulse-again");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let links = slots.front_links();
+        let mut from_hub = caught_up_pulse(&mut slots, &links);
+        slots.pulses.get_mut(A).unwrap().held = Some((100, 150));
+        links.store(0, Ordering::Relaxed);
+        slots.pump_pulses();
+        assert!(!slots.pulses_on);
+        links.store(1, Ordering::Relaxed);
+        slots.pulses.get_mut(A).unwrap().next = Instant::now();
+        slots.pump_pulses();
+        assert!(slots.pulses[A].catching_up);
+        assert_eq!(slots.pulses[A].held, None);
+        assert_eq!(items_reads(&mut from_hub).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_old_note_more_than_a_page_back_does_not_end_the_next_turn() {
+        let dir = TempDir::new("slots-pulse-idle");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let links = slots.front_links();
+        let mut from_hub = caught_up_pulse(&mut slots, &links);
+        slots.on_hook(&stop(A, None));
+        slots.pump_pulses();
+        assert!(slots.pulses[A].idle);
+        assert!(items_reads(&mut from_hub).is_empty(), "no read while idle");
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        // The rest of the last turn, a page long: its note has no user
+        // message after it in the same page.
+        pulse_read(
+            &mut slots,
+            &mut from_hub,
+            (100, 600_000),
+            vec![pulse_note(1_000), pulse_text(2_000)],
+            true,
+        );
+        assert!(slots.activity[A].in_turn(), "the new turn goes on");
+        pulse_read(
+            &mut slots,
+            &mut from_hub,
+            (600_000, 600_200),
+            vec![pulse_user(600_010)],
+            false,
+        );
+        assert!(slots.activity[A].in_turn());
+        // Caught up: a new note ends the turn.
+        pulse_read(
+            &mut slots,
+            &mut from_hub,
+            (600_200, 600_300),
+            vec![pulse_note(600_210)],
+            false,
+        );
+        assert!(!slots.activity[A].in_turn());
+    }
+
+    #[tokio::test]
+    async fn a_catch_up_keeps_the_fresh_finished_calls() {
+        let dir = TempDir::new("slots-pulse-finished");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let links = slots.front_links();
+        slots.on_hook(&start(A, 10));
+        let mut from_hub = connect_reader(&mut slots, 1, A);
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        {
+            let activity = slots.activity.get_mut(A).unwrap();
+            activity.tool_start("live", "Bash: x");
+            activity.tool_start("fresh", "Bash: y");
+            activity.tool_end("fresh");
+        }
+        links.store(1, Ordering::Relaxed);
+        slots.pump_pulses();
+        let [read_id] = items_reads(&mut from_hub)[..] else {
+            panic!("one items read");
+        };
+        // A catch-up from far back: many old calls, and the running one.
+        let mut items: Vec<transcript::Item> = (0..100)
+            .map(|n| pulse_update(n * 100, &format!("old{n}")))
+            .collect();
+        items.push(pulse_update(20_000, "live"));
+        let page = transcript::ItemPage {
+            from: 0,
+            to: 600_000,
+            items,
+            more: true,
+            ..transcript::ItemPage::default()
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(page));
+        pulse_read(
+            &mut slots,
+            &mut from_hub,
+            (600_000, 600_100),
+            vec![pulse_update(600_010, "recent")],
+            false,
+        );
+        let activity = slots.activity.get_mut(A).unwrap();
+        assert_eq!(activity.running().count(), 0, "the running call ended");
+        // Late starts of calls that ended are not shown running.
+        activity.tool_start("fresh", "Bash: y");
+        activity.tool_start("recent", "Bash: z");
+        assert_eq!(activity.running().count(), 0);
     }
 }

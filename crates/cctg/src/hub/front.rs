@@ -1,0 +1,835 @@
+//! The frontend link (TASK-101): a desktop or browser client of a hub owner
+//! that sees the fleet (`hub::fleet`, TASK-099) live.
+//!
+//! A frontend secret (TASK-097) opens it after the agent `hello` on the
+//! agent listener (`ingress`); the frames are those of
+//! [`cctg_front::proto`]. The link must `attach_frontend` within the same
+//! handshake deadline as an agent's `register`; the hub checks then that
+//! the record's person is an owner (`CCTG_ALLOWED_USER_IDS`). Owners change
+//! only with a hub restart, which ends every link (TASK-097 Q3). Every
+//! viewer is [`Viewer::Owner`] for now.
+//!
+//! After `attached` comes a `snapshot` (with every enrolled record, as the
+//! owner's devices tab shows them), the replay of the missed events, or a
+//! `resync` and a `snapshot`; then the live events, `devices` on every
+//! enrollment and revoke, and the heartbeat ([`Heartbeat`], 30/90 s like
+//! agents). Revoking the frontend's record ends its link at once. None of
+//! it goes through the Telegram `Scheduler` and none of it waits for
+//! Telegram.
+//!
+//! Nothing here logs names, secrets, codes or frame texts: log lines carry
+//! the connection number, the peer, fixed text and a snapshot's size.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cctg_front::proto::{
+    self, Bye, CAP_DEVICES, CAP_FLEET, CAP_PULSE, DeviceView, ErrorCode, FrameError, FrontMsg,
+    HubFrontMsg, MAX_DOWN, MAX_UP,
+};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader, ReadHalf};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tracing::{debug, info, warn};
+
+use super::chat::PrivateChat;
+use super::config::Allowlist;
+use super::devices::{Devices, Who};
+use super::fleet::{Attached, Feed, FeedItem, FeedStart, FleetAsk, Viewer};
+use super::ingress::WRITE_TIMEOUT;
+use super::people::NO_NAME;
+use super::updates::Routed;
+use crate::fleet::{Cursor, Snapshot};
+use crate::tls::Stream;
+use crate::wire::{self, Beat, Heartbeat, Liveness, WireError};
+
+/// Frontend links at a time, over TCP and WebSocket together (TASK-101 Q7).
+pub const MAX_FRONT_LINKS: usize = 64;
+
+/// A snapshot over [`MAX_DOWN`] was logged at warn.
+static TOO_LARGE_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// What a frontend link needs of the hub.
+#[derive(Clone)]
+pub struct Front {
+    /// Attaches to the fleet events (`Slots::fleet_asks`).
+    pub fleet: mpsc::Sender<FleetAsk>,
+    pub devices: Devices,
+    pub allowlist: Allowlist,
+    pub names: Names,
+    /// Frontend links attached now.
+    pub links: Arc<AtomicUsize>,
+    /// [`MAX_FRONT_LINKS`] places.
+    pub cap: Arc<Semaphore>,
+    pub heartbeat: Heartbeat,
+}
+
+/// The owners' Telegram display names, as their last message or button
+/// press showed them: the display name of their frontend links. `Debug`
+/// prints only the count.
+#[derive(Clone, Default)]
+pub struct Names(Arc<Mutex<HashMap<PrivateChat, String>>>);
+
+impl std::fmt::Debug for Names {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+        write!(f, "Names({count})")
+    }
+}
+
+impl Names {
+    /// `who` is called `name` now; `None` or blank keeps what was known.
+    pub fn note(&self, who: PrivateChat, name: Option<&str>) {
+        let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+            return;
+        };
+        let mut names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if names.get(&who).map(String::as_str) != Some(name) {
+            names.insert(who, name.to_owned());
+        }
+    }
+
+    pub fn get(&self, who: PrivateChat) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&who)
+            .cloned()
+    }
+}
+
+/// Notes the display name of an owner's message or button press. Never logs.
+pub fn note_name(names: &Names, allowlist: &Allowlist, routed: &Routed) {
+    let (sender, name) = match routed {
+        Routed::Input(input) => (input.sender, input.display_name.as_deref()),
+        Routed::Callback(input) => (input.sender, input.display_name.as_deref()),
+        _ => return,
+    };
+    if allowlist.is_owner(sender.expose()) {
+        names.note(sender, name);
+    }
+}
+
+/// What the reader of a link hands on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Up {
+    Frame(Vec<u8>),
+    /// A WebSocket binary message.
+    Binary,
+    /// A frame over [`MAX_UP`]; the reader stopped.
+    TooLong,
+    /// The link ended; the reader stopped.
+    Closed,
+}
+
+/// The writing half of a link.
+pub enum Out {
+    /// Newline-ended frames: the TLS link of the agent listener.
+    Tcp(Box<dyn AsyncWrite + Send + Unpin>),
+    /// One text message per frame: the WebSocket listener (`frontws`).
+    Ws(SplitSink<WebSocketStream<Stream>, Message>),
+}
+
+impl Out {
+    pub(super) async fn send(&mut self, mut frame: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Tcp(write) => {
+                frame.push(b'\n');
+                write.write_all(&frame).await?;
+                write.flush().await
+            }
+            Self::Ws(sink) => {
+                // `proto::encode` writes JSON: always UTF-8.
+                let text = String::from_utf8(frame).map_err(io::Error::other)?;
+                sink.send(Message::text(text))
+                    .await
+                    .map_err(io::Error::other)
+            }
+        }
+    }
+
+    pub(super) async fn close(&mut self) {
+        match self {
+            Self::Tcp(write) => {
+                let _ = tokio::time::timeout(WRITE_TIMEOUT, write.shutdown()).await;
+            }
+            Self::Ws(sink) => {
+                let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await;
+            }
+        }
+    }
+}
+
+/// Reads newline-ended frames of the agent listener's link, each at most
+/// [`MAX_UP`] bytes with its newline.
+pub(super) async fn read_front_lines(
+    mut reader: BufReader<ReadHalf<Stream>>,
+    tx: mpsc::Sender<Up>,
+) {
+    let mut line = Vec::new();
+    loop {
+        let up = match wire::read_line_max(&mut reader, &mut line, MAX_UP).await {
+            Ok(()) => Up::Frame(std::mem::take(&mut line)),
+            Err(WireError::TooLong) => Up::TooLong,
+            Err(_) => Up::Closed,
+        };
+        let last = !matches!(up, Up::Frame(_));
+        if tx.send(up).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+/// Reads the messages of a WebSocket link: a text message is a frame, a
+/// binary one is answered `error{malformed}`; one over [`MAX_UP`] (the
+/// listener's limit) ends the link.
+pub(super) async fn read_ws(
+    mut stream: SplitStream<WebSocketStream<Stream>>,
+    tx: mpsc::Sender<Up>,
+) {
+    loop {
+        let up = match stream.next().await {
+            Some(Ok(Message::Text(text))) => Up::Frame(text.as_bytes().to_vec()),
+            Some(Ok(Message::Binary(_))) => Up::Binary,
+            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+            Some(Err(WsError::Capacity(_))) => Up::TooLong,
+            Some(Ok(Message::Close(_)) | Err(_)) | None => Up::Closed,
+        };
+        let last = matches!(up, Up::TooLong | Up::Closed);
+        if tx.send(up).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+/// Counts an attached link while it lives.
+struct LinkGuard(Arc<AtomicUsize>);
+
+impl LinkGuard {
+    fn new(links: &Arc<AtomicUsize>) -> Self {
+        links.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(links))
+    }
+}
+
+impl Drop for LinkGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The write side of a link and when it last read and wrote.
+struct Link {
+    conn: u64,
+    out: Out,
+    liveness: Liveness,
+}
+
+impl Link {
+    /// `false`: the write failed or took longer than [`WRITE_TIMEOUT`]; the
+    /// link is over.
+    async fn send_bytes(&mut self, frame: Vec<u8>) -> bool {
+        let sent = matches!(
+            tokio::time::timeout(WRITE_TIMEOUT, self.out.send(frame)).await,
+            Ok(Ok(()))
+        );
+        if sent {
+            self.liveness.said();
+        }
+        sent
+    }
+
+    async fn send(&mut self, msg: &HubFrontMsg) -> bool {
+        self.send_bytes(proto::encode(msg)).await
+    }
+
+    async fn error(&mut self, code: ErrorCode, about: Option<String>) -> bool {
+        self.send(&HubFrontMsg::Error { code, about }).await
+    }
+
+    async fn bye(&mut self, reason: Bye) {
+        self.send(&HubFrontMsg::Bye { reason }).await;
+    }
+
+    /// `false`: the link is over (a write failed, or the snapshot is over
+    /// [`MAX_DOWN`] and `bye{too_large}` went out).
+    async fn snapshot(&mut self, snapshot: Snapshot, devices: &Devices) -> bool {
+        let frame = proto::encode(&HubFrontMsg::Snapshot {
+            snapshot,
+            devices: device_views(devices),
+        });
+        let bytes = frame.len();
+        if bytes > MAX_DOWN {
+            // Once per hub run (TASK-101 Q10): a client that comes back in a
+            // loop must not fill the log; later ones are debug.
+            if TOO_LARGE_TOLD.swap(true, Ordering::Relaxed) {
+                debug!(
+                    conn = self.conn,
+                    bytes, "fleet snapshot over the frame limit"
+                );
+            } else {
+                warn!(
+                    conn = self.conn,
+                    bytes, "fleet snapshot over the frame limit"
+                );
+            }
+            self.bye(Bye::TooLarge).await;
+            return false;
+        }
+        if !self.send_bytes(frame).await {
+            return false;
+        }
+        info!(conn = self.conn, bytes, "fleet snapshot sent");
+        true
+    }
+
+    /// Where a feed starts, as frames.
+    async fn start(&mut self, start: FeedStart, devices: &Devices) -> bool {
+        match start {
+            FeedStart::Snapshot(snapshot) => self.snapshot(snapshot, devices).await,
+            FeedStart::Replay(events) => {
+                for (seq, event) in events {
+                    if !self.send(&HubFrontMsg::Event { seq, event }).await {
+                        return false;
+                    }
+                }
+                true
+            }
+            FeedStart::Resync(reason, snapshot) => {
+                self.send(&HubFrontMsg::Resync { reason }).await
+                    && self.snapshot(snapshot, devices).await
+            }
+        }
+    }
+}
+
+/// Asks the slots actor for a feed after `since`; `None`: the hub stops.
+async fn attach(front: &Front, since: Option<Cursor>) -> Option<Attached> {
+    let (reply, rx) = oneshot::channel();
+    tokio::time::timeout(WRITE_TIMEOUT, front.fleet.send(FleetAsk { since, reply }))
+        .await
+        .ok()?
+        .ok()?;
+    rx.await.ok()
+}
+
+/// One frontend link after its `hello`, until it ends. `deadline` is the
+/// handshake's: `attach_frontend` must come before it. The caller holds the
+/// link's place among [`MAX_FRONT_LINKS`].
+pub async fn run_link(
+    conn: u64,
+    peer: SocketAddr,
+    who: Who,
+    deadline: tokio::time::Instant,
+    mut up: mpsc::Receiver<Up>,
+    out: Out,
+    front: Front,
+) {
+    let Who::Frontend { id, owner } = &who else {
+        return;
+    };
+    // Before the check below: a revoke right after it is still seen.
+    let mut changes = front.devices.subscribe();
+    // Before the fleet ask: the actor that wakes on it sees the link.
+    let _links = LinkGuard::new(&front.links);
+    let mut link = Link {
+        conn,
+        out,
+        liveness: Liveness::new(Some(front.heartbeat)),
+    };
+    let since = match tokio::time::timeout_at(deadline, up.recv()).await {
+        Ok(Some(Up::Frame(frame))) => match proto::decode_up(&frame) {
+            Ok(FrontMsg::AttachFrontend { since, .. }) => since,
+            Err(FrameError::Version) => {
+                link.bye(Bye::Version).await;
+                return link.out.close().await;
+            }
+            _ => {
+                link.error(ErrorCode::NotAttached, None).await;
+                return link.out.close().await;
+            }
+        },
+        Ok(Some(Up::Binary)) => {
+            link.error(ErrorCode::NotAttached, None).await;
+            return link.out.close().await;
+        }
+        Ok(Some(Up::TooLong)) => {
+            link.bye(Bye::TooLong).await;
+            return link.out.close().await;
+        }
+        Ok(Some(Up::Closed) | None) | Err(_) => return,
+    };
+    link.liveness.heard();
+    if !front.devices.is_active(&who) {
+        link.bye(Bye::Revoked).await;
+        return link.out.close().await;
+    }
+    if !front.allowlist.is_owner(owner.expose()) {
+        info!(conn, "frontend of a person who is no owner; closed");
+        link.bye(Bye::NotOwner).await;
+        return link.out.close().await;
+    }
+    let Some(attached) = attach(&front, since).await else {
+        link.bye(Bye::Stopping).await;
+        return link.out.close().await;
+    };
+    let (start, feed) = Feed::start(attached, Viewer::Owner);
+    let attached = HubFrontMsg::Attached {
+        caps: vec![CAP_FLEET.into(), CAP_DEVICES.into(), CAP_PULSE.into()],
+        frontend_id: id.clone(),
+        display_name: display_name(&front, id, *owner),
+    };
+    if !link.send(&attached).await || !link.start(start, &front.devices).await {
+        return link.out.close().await;
+    }
+    info!(conn, %peer, "frontend attached");
+    relay(&who, feed, &mut up, &mut link, &front, &mut changes).await;
+    link.out.close().await;
+    info!(conn, "frontend left");
+}
+
+/// Completes on the next change of the device records; never once the
+/// records are gone.
+async fn changed(changes: &mut watch::Receiver<u64>) {
+    if changes.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The attached link: client frames, live events, the heartbeat and the
+/// device records, until one of them ends it.
+async fn relay(
+    who: &Who,
+    mut feed: Feed,
+    up: &mut mpsc::Receiver<Up>,
+    link: &mut Link,
+    front: &Front,
+    changes: &mut watch::Receiver<u64>,
+) {
+    let conn = link.conn;
+    loop {
+        let next_beat = link.liveness.next();
+        tokio::select! {
+            frame = up.recv() => {
+                link.liveness.heard();
+                let sent = match frame {
+                    Some(Up::Frame(frame)) => match proto::decode_up(&frame) {
+                        Ok(FrontMsg::Ping) => link.send(&HubFrontMsg::Pong).await,
+                        Ok(FrontMsg::Pong) => true,
+                        Ok(FrontMsg::AttachFrontend { .. }) => {
+                            link.error(ErrorCode::AlreadyAttached, None).await
+                        }
+                        Ok(FrontMsg::Redeem { .. }) => link.error(ErrorCode::Unsupported, None).await,
+                        Err(FrameError::UnknownType(kind)) => {
+                            link.error(ErrorCode::UnknownType, Some(kind)).await
+                        }
+                        Err(FrameError::Malformed) => link.error(ErrorCode::Malformed, None).await,
+                        Err(FrameError::Version) => return link.bye(Bye::Version).await,
+                    },
+                    Some(Up::Binary) => link.error(ErrorCode::Malformed, None).await,
+                    Some(Up::TooLong) => return link.bye(Bye::TooLong).await,
+                    Some(Up::Closed) | None => return,
+                };
+                if !sent {
+                    return;
+                }
+            }
+            item = feed.recv() => match item {
+                FeedItem::Event { seq, event } => {
+                    if !link.send(&HubFrontMsg::Event { seq, event }).await {
+                        return;
+                    }
+                }
+                FeedItem::Resync(reason) => {
+                    if !link.send(&HubFrontMsg::Resync { reason }).await {
+                        return;
+                    }
+                    let Some(attached) = attach(front, None).await else {
+                        return link.bye(Bye::Stopping).await;
+                    };
+                    let (start, next) = Feed::start(attached, Viewer::Owner);
+                    feed = next;
+                    if !link.start(start, &front.devices).await {
+                        return;
+                    }
+                }
+                FeedItem::Closed => return link.bye(Bye::Stopping).await,
+            },
+            beat = wire::beat(next_beat) => match beat {
+                Beat::Ping => {
+                    if !link.send(&HubFrontMsg::Ping).await {
+                        return;
+                    }
+                }
+                // A frame read meanwhile goes first.
+                Beat::Dead if !up.is_empty() => {}
+                Beat::Dead => {
+                    info!(conn, "frontend silent past the heartbeat timeout");
+                    return link.bye(Bye::Silent).await;
+                }
+            },
+            () = changed(changes) => {
+                if !front.devices.is_active(who) {
+                    info!(conn, "frontend of a revoked record; link closed");
+                    return link.bye(Bye::Revoked).await;
+                }
+                let devices = device_views(&front.devices);
+                if !link.send(&HubFrontMsg::Devices { devices }).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Every enrolled record, as the owner's devices tab shows them (TASK-101
+/// Q8); no owner ids.
+fn device_views(devices: &Devices) -> Vec<DeviceView> {
+    let unix = |at: SystemTime| at.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
+    devices
+        .list()
+        .0
+        .into_iter()
+        .map(|listed| DeviceView {
+            role: match listed.role {
+                wire::Role::Agent => proto::Role::Agent,
+                wire::Role::Frontend => proto::Role::Frontend,
+            },
+            joined: unix(listed.joined).unwrap_or(0),
+            seen: listed.seen.and_then(unix),
+            id: listed.id,
+            name: listed.name,
+        })
+        .collect()
+}
+
+/// The owner's Telegram display name, else the name the frontend's code was
+/// issued with, else [`NO_NAME`]. Never the Telegram id.
+fn display_name(front: &Front, id: &str, owner: PrivateChat) -> String {
+    front
+        .names
+        .get(owner)
+        .or_else(|| front.devices.owner_name(id))
+        .unwrap_or_else(|| NO_NAME.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader, DuplexStream, Lines};
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::fleet::{Event, Resync, SlotPhase, SlotView};
+    use crate::hub::fleet::{Bus, Envelope};
+    use crate::hub::testdir::TempDir;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    async fn next(lines: &mut Lines<TokioBufReader<DuplexStream>>) -> HubFrontMsg {
+        let line = tokio::time::timeout(WAIT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        proto::decode_hub(line.as_bytes()).unwrap()
+    }
+
+    fn anna() -> PrivateChat {
+        PrivateChat::of_user(7_319_402_518)
+    }
+
+    /// A [`Front`] over `devices` whose fleet asks are answered from `bus`.
+    fn front(devices: &Devices, bus: Bus) -> Front {
+        let (fleet, mut asks) = mpsc::channel::<FleetAsk>(4);
+        tokio::spawn(async move {
+            while let Some(ask) = asks.recv().await {
+                let _ = ask.reply.send(bus.attach(ask.since));
+            }
+        });
+        Front {
+            fleet,
+            devices: devices.clone(),
+            allowlist: [anna().expose()].into_iter().collect(),
+            names: Names::default(),
+            links: Arc::default(),
+            cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
+            heartbeat: Heartbeat::default(),
+        }
+    }
+
+    fn slot(n: u32) -> SlotView {
+        SlotView {
+            slot: n,
+            host: "box".into(),
+            folder: "/w".into(),
+            ordinal: 1,
+            current_session: None,
+            state: SlotPhase::Dead,
+        }
+    }
+
+    /// A slow frontend misses events: it gets `resync{lagged}` and a new
+    /// snapshot, not a hole in `seq`.
+    #[tokio::test]
+    async fn a_slow_frontend_gets_resync_lagged() {
+        let dir = TempDir::new("front-lagged");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let front = front(&devices, Bus::new(16, Instant::now()));
+        let (tx, rx) = broadcast::channel(2);
+        for seq in 1..=5 {
+            tx.send(Arc::new(Envelope {
+                seq,
+                slot: Some(1),
+                event: Event::SlotUpsert(slot(1)),
+            }))
+            .unwrap();
+        }
+        let feed = Feed::from_parts(Viewer::Owner, rx, 0);
+        let (client, hub) = tokio::io::duplex(1 << 16);
+        let mut link = Link {
+            conn: 1,
+            out: Out::Tcp(Box::new(hub)),
+            liveness: Liveness::new(Some(Heartbeat::default())),
+        };
+        let (_up_tx, mut up) = mpsc::channel(4);
+        let who = Who::Frontend {
+            id: "0a1b2c3d".into(),
+            owner: anna(),
+        };
+        let mut changes = devices.subscribe();
+        let relay = tokio::spawn(async move {
+            relay(&who, feed, &mut up, &mut link, &front, &mut changes).await;
+        });
+        let mut lines = TokioBufReader::new(client).lines();
+        assert_eq!(
+            next(&mut lines).await,
+            HubFrontMsg::Resync {
+                reason: Resync::Lagged
+            }
+        );
+        assert!(matches!(
+            next(&mut lines).await,
+            HubFrontMsg::Snapshot { .. }
+        ));
+        relay.abort();
+        drop(tx);
+    }
+
+    /// The link counts itself before its fleet ask: the actor that wakes on
+    /// the ask must already see a frontend (its pulse starts on that wake).
+    #[tokio::test]
+    async fn the_link_counts_before_it_asks_for_the_feed() {
+        let dir = TempDir::new("front-count");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        let joined = devices
+            .join_as(&code, "desk", wire::Role::Frontend)
+            .unwrap();
+        let links = Arc::<AtomicUsize>::default();
+        let (fleet, mut asks) = mpsc::channel::<FleetAsk>(4);
+        let (seen_tx, seen) = oneshot::channel();
+        let (bus, counted) = (Bus::new(4, Instant::now()), links.clone());
+        tokio::spawn(async move {
+            let ask = asks.recv().await.unwrap();
+            let _ = seen_tx.send(counted.load(Ordering::Relaxed));
+            let _ = ask.reply.send(bus.attach(ask.since));
+            while asks.recv().await.is_some() {}
+        });
+        let front = Front {
+            fleet,
+            devices: devices.clone(),
+            allowlist: [anna().expose()].into_iter().collect(),
+            names: Names::default(),
+            links: links.clone(),
+            cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
+            heartbeat: Heartbeat::default(),
+        };
+        let (up_tx, up) = mpsc::channel(4);
+        let attach = FrontMsg::AttachFrontend {
+            since: None,
+            caps: Vec::new(),
+            client: Default::default(),
+        };
+        up_tx.send(Up::Frame(proto::encode(&attach))).await.unwrap();
+        let (client, hub) = tokio::io::duplex(1 << 16);
+        let who = Who::Frontend {
+            id: joined.id,
+            owner: anna(),
+        };
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        let deadline = Instant::now() + WAIT;
+        let link = tokio::spawn(run_link(
+            1,
+            peer,
+            who,
+            deadline,
+            up,
+            Out::Tcp(Box::new(hub)),
+            front,
+        ));
+        let counted = tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+        assert_eq!(counted, 1, "links when the actor got the ask");
+        let mut lines = TokioBufReader::new(client).lines();
+        assert!(matches!(
+            next(&mut lines).await,
+            HubFrontMsg::Attached { .. }
+        ));
+        assert!(matches!(
+            next(&mut lines).await,
+            HubFrontMsg::Snapshot { .. }
+        ));
+        drop(up_tx);
+        tokio::time::timeout(WAIT, link).await.unwrap().unwrap();
+        assert_eq!(
+            links.load(Ordering::Relaxed),
+            0,
+            "the link uncounted itself"
+        );
+    }
+
+    /// The largest fleet the code's limits allow: every session a slot's
+    /// current one with [`MAX_RUNNING`] calls and a subagent, and a full
+    /// prompt book of fields at [`MAX_PERMISSION_FIELD`]. Lines and folders
+    /// have no cap of their own; 256 and 64 characters stand for them.
+    fn worst_snapshot() -> Snapshot {
+        use crate::channel::MAX_PERMISSION_FIELD;
+        use crate::fleet::{Body, Child, ChildKind, InteractionKey, InteractionState};
+        use crate::fleet::{InteractionView, SessionKind, SessionView, ToolRun};
+        use crate::hub::permissions::MAX_PROMPTS;
+        use crate::hub::registry::{MAX_SESSIONS, MAX_TITLE};
+        use crate::hub::status::MAX_RUNNING;
+
+        let field = "x".repeat(MAX_PERMISSION_FIELD);
+        let sessions = (0..MAX_SESSIONS as u32).map(|n| SessionView {
+            id: format!("{n:08x}-0000-4000-8000-000000000000"),
+            slot: n,
+            host: "h".repeat(32),
+            kind: SessionKind::TopLevel,
+            title: Some("t".repeat(MAX_TITLE)),
+            ended: false,
+            channel: true,
+            waiting: true,
+            turn: true,
+            interrupt_sent: false,
+            running: (0..MAX_RUNNING)
+                .map(|call| ToolRun {
+                    id: format!("toolu_{call:020}"),
+                    line: "l".repeat(256),
+                })
+                .collect(),
+            compacting: None,
+            metrics: None,
+            children: vec![Child {
+                id: format!("a{n:016x}"),
+                kind: ChildKind::Subagent,
+                label: "c".repeat(64),
+                running: true,
+            }],
+        });
+        let sessions: Vec<_> = sessions.collect();
+        let slots = sessions
+            .iter()
+            .map(|session| SlotView {
+                slot: session.slot,
+                host: session.host.clone(),
+                folder: "f".repeat(64),
+                ordinal: 1,
+                current_session: Some(session.id.clone()),
+                state: SlotPhase::Waiting,
+            })
+            .collect();
+        let interactions = (0..MAX_PROMPTS)
+            .map(|n| InteractionView {
+                key: InteractionKey(format!("p{n}.1")),
+                session: sessions[n % sessions.len()].id.clone(),
+                slot: sessions[n % sessions.len()].slot,
+                body: Body::Permission {
+                    tool: field.clone(),
+                    description: field.clone(),
+                    input_preview: field.clone(),
+                    hook: false,
+                },
+                state: InteractionState::Open,
+            })
+            .collect();
+        Snapshot {
+            cursor: Cursor { epoch: 1, seq: 1 },
+            slots,
+            sessions,
+            interactions,
+        }
+    }
+
+    /// TASK-101 Q4/Q10 (T9): prints the size of the worst snapshot; one over
+    /// [`MAX_DOWN`] is refused whole with `bye{too_large}`, never cut or hung.
+    #[tokio::test]
+    async fn the_worst_snapshot_is_measured_and_never_sent_over_the_limit() {
+        let snapshot = worst_snapshot();
+        let bytes = proto::encode(&HubFrontMsg::Snapshot {
+            snapshot: snapshot.clone(),
+            devices: Vec::new(),
+        })
+        .len();
+        println!("worst-case fleet snapshot: {bytes} bytes (MAX_DOWN {MAX_DOWN})");
+        assert!(
+            bytes > 3 * crate::channel::MAX_PERMISSION_FIELD * crate::hub::permissions::MAX_PROMPTS
+        );
+        let dir = TempDir::new("front-worst");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let (client, hub) = tokio::io::duplex(1 << 16);
+        let mut link = Link {
+            conn: 1,
+            out: Out::Tcp(Box::new(hub)),
+            liveness: Liveness::new(Some(Heartbeat::default())),
+        };
+        let sent = tokio::spawn(async move { link.snapshot(snapshot, &devices).await });
+        let mut lines = TokioBufReader::new(client).lines();
+        let first = next(&mut lines).await;
+        if bytes > MAX_DOWN {
+            assert_eq!(
+                first,
+                HubFrontMsg::Bye {
+                    reason: Bye::TooLarge
+                }
+            );
+            assert!(!tokio::time::timeout(WAIT, sent).await.unwrap().unwrap());
+        } else {
+            assert!(matches!(first, HubFrontMsg::Snapshot { .. }));
+            assert!(tokio::time::timeout(WAIT, sent).await.unwrap().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn display_name_falls_back_to_the_code_then_no_name() {
+        let dir = TempDir::new("front-names");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let front = front(&devices, Bus::new(4, Instant::now()));
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        let joined = devices
+            .join_as(&code, "desk", wire::Role::Frontend)
+            .unwrap();
+        assert_eq!(display_name(&front, &joined.id, anna()), "Анна");
+        assert_eq!(display_name(&front, "ffffffff", anna()), NO_NAME);
+        front.names.note(anna(), Some("Anna K"));
+        front.names.note(anna(), Some("  "));
+        front.names.note(anna(), None);
+        assert_eq!(display_name(&front, &joined.id, anna()), "Anna K");
+        assert_eq!(format!("{:?}", front.names), "Names(1)");
+        let views = device_views(&devices);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].role, proto::Role::Frontend);
+        assert!(views[0].joined > 0);
+    }
+}

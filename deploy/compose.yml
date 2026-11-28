@@ -35,6 +35,10 @@ services:
     ports:
       - "47291:47291"
       - "47292:47292"
+      # Frontend WebSocket with a Let's Encrypt certificate (TASK-101,
+      # docs/remote-hub.md): the ACME challenge on 80, the clients on 8443.
+      # - "80:80"
+      # - "8443:8443"
     # The host as host.docker.internal, for a proxy on the host.
     extra_hosts:
       - "host.docker.internal:host-gateway"

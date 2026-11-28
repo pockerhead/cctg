@@ -19,6 +19,10 @@
 //! the hub wrote nothing to it for [`Heartbeat::interval`], and is unbound
 //! like a closed connection when nothing came from it for
 //! [`Heartbeat::timeout`].
+//!
+//! A frontend secret (TASK-097) on the agent listener opens the frontend
+//! link (TASK-101, `hub::front`) when the hub runs one; its agent place is
+//! given back first. Without it the secret is refused as before.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -26,13 +30,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf};
+use cctg_front::proto::{self, Bye, HubFrontMsg};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::devices::{Devices, JoinError, Who};
+use super::front::{self, Front, Out};
 use crate::tls::{Acceptor, Incoming, ReadTask, Stream};
 use crate::wire::{
     self, AgentMsg, Beat, Behavior, EventId, HOOK_PATH, Heartbeat, HookEvent, HookPost, HubMsg,
@@ -43,11 +51,11 @@ use crate::wire::{
 
 /// Time an agent has from its TCP connect to finish the TLS handshake (when
 /// there is one), `hello` and `register`: one deadline for all of it.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time a hook has from its TCP connect to deliver its whole request, TLS
 /// handshake included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_AGENTS: usize = 256;
 /// Agent connections that have not authenticated yet; one more is closed at
 /// once (the listeners may face the internet, TASK-035).
@@ -56,10 +64,10 @@ const MAX_PENDING_AGENTS: usize = 16;
 const MAX_PENDING_AGENTS_PER_PEER: usize = 4;
 /// Longest `hello` line: read before the secret is checked. A secret longer
 /// than about 4000 characters cannot authenticate.
-const MAX_HELLO_LINE: usize = 4 * 1024;
+pub(super) const MAX_HELLO_LINE: usize = 4 * 1024;
 /// A wrong secret or join code is answered only after this pause (both
 /// listeners).
-const AUTH_FAIL_DELAY: Duration = Duration::from_millis(250);
+pub(super) const AUTH_FAIL_DELAY: Duration = Duration::from_millis(250);
 const MAX_HOOK_REQUESTS: usize = 64;
 /// Hook requests of one peer address still before their secret (the
 /// request is read whole by then: a few hundred milliseconds at most).
@@ -103,13 +111,14 @@ macro_rules! pre_auth {
         }
     };
 }
+pub(super) use pre_auth;
 
 /// When each peer address last got a pre-authentication warning.
 #[derive(Clone, Default)]
-struct WarnGate(Arc<Mutex<HashMap<IpAddr, Instant>>>);
+pub(super) struct WarnGate(Arc<Mutex<HashMap<IpAddr, Instant>>>);
 
 impl WarnGate {
-    fn warns(&self, ip: IpAddr) -> bool {
+    pub(super) fn warns(&self, ip: IpAddr) -> bool {
         let Ok(mut last) = self.0.lock() else {
             return false;
         };
@@ -131,13 +140,13 @@ impl WarnGate {
 
 /// Places for connections before their secret, counted per peer address.
 #[derive(Clone)]
-struct PerPeer {
+pub(super) struct PerPeer {
     limit: usize,
     taken: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl PerPeer {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             limit,
             taken: Arc::default(),
@@ -145,7 +154,7 @@ impl PerPeer {
     }
 
     /// A place for `ip`; `None` when it holds `limit` already.
-    fn take(&self, ip: IpAddr) -> Option<PeerPlace> {
+    pub(super) fn take(&self, ip: IpAddr) -> Option<PeerPlace> {
         let ip = ip.to_canonical();
         let mut taken = self.taken.lock().ok()?;
         let count = taken.entry(ip).or_insert(0);
@@ -161,7 +170,7 @@ impl PerPeer {
 }
 
 /// Given back when dropped.
-struct PeerPlace {
+pub(super) struct PeerPlace {
     ip: IpAddr,
     taken: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
@@ -291,12 +300,42 @@ pub async fn serve_agents_with(
     events: mpsc::Sender<AgentEvent>,
     heartbeat: Heartbeat,
 ) {
+    serve_agents_inner(listener, auth, events, heartbeat, None, MAX_AGENTS).await;
+}
+
+/// [`serve_agents`] that also takes frontend links (TASK-101) on the same
+/// listener.
+pub async fn serve_agents_and_frontends(
+    listener: impl Into<Listener>,
+    auth: impl Into<Devices>,
+    events: mpsc::Sender<AgentEvent>,
+    front: Front,
+) {
+    serve_agents_inner(
+        listener,
+        auth,
+        events,
+        Heartbeat::default(),
+        Some(front),
+        MAX_AGENTS,
+    )
+    .await;
+}
+
+async fn serve_agents_inner(
+    listener: impl Into<Listener>,
+    auth: impl Into<Devices>,
+    events: mpsc::Sender<AgentEvent>,
+    heartbeat: Heartbeat,
+    front: Option<Front>,
+    max_agents: usize,
+) {
     let Listener {
         tcp: listener,
         incoming,
     } = listener.into();
     let devices = auth.into();
-    let slots = Arc::new(Semaphore::new(MAX_AGENTS));
+    let slots = Arc::new(Semaphore::new(max_agents));
     let pending = Arc::new(Semaphore::new(MAX_PENDING_AGENTS));
     let per_peer = PerPeer::new(MAX_PENDING_AGENTS_PER_PEER);
     let gate = WarnGate::default();
@@ -328,10 +367,16 @@ pub async fn serve_agents_with(
                     continue;
                 };
                 let conn = next_conn.fetch_add(1, Ordering::Relaxed);
-                let (devices, events, incoming, gate) =
-                    (devices.clone(), events.clone(), incoming.clone(), gate.clone());
+                let (devices, events, incoming, gate, front) = (
+                    devices.clone(),
+                    events.clone(),
+                    incoming.clone(),
+                    gate.clone(),
+                    front.clone(),
+                );
                 let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
                 sessions.spawn(async move {
+                    let mut link = None;
                     if let Some(stream) = open(&incoming, stream, peer, deadline).await {
                         let handshake = Handshake {
                             deadline,
@@ -339,10 +384,23 @@ pub async fn serve_agents_with(
                             peer_place,
                             gate,
                         };
-                        agent_session(stream, peer, conn, &devices, &events, handshake, heartbeat)
-                            .await;
+                        link = agent_session(
+                            stream,
+                            peer,
+                            conn,
+                            &devices,
+                            &events,
+                            handshake,
+                            heartbeat,
+                            front.as_ref(),
+                        )
+                        .await;
                     }
+                    // A frontend holds no agent place.
                     drop(permit);
+                    if let (Some(link), Some(front)) = (link, front) {
+                        front_link(conn, peer, link, front).await;
+                    }
                 });
             }
             Some(_) = sessions.join_next() => {}
@@ -380,6 +438,58 @@ async fn linger(read: &mut (impl AsyncRead + Unpin)) {
     let _ = tokio::time::timeout(LINGER, drain).await;
 }
 
+/// A connection whose `hello` carried a frontend secret, handed from the
+/// agent handshake to the frontend link.
+struct FrontLink {
+    /// Holds what was read past `hello` already.
+    reader: BufReader<ReadHalf<Stream>>,
+    write: WriteHalf<Stream>,
+    who: Who,
+    deadline: tokio::time::Instant,
+}
+
+/// What a `hello` opens.
+enum Handoff {
+    Agent(Who, Register),
+    Frontend(Who),
+}
+
+/// The frontend link of `link`, in one of [`front::MAX_FRONT_LINKS`]
+/// places; `bye{busy}` without one.
+async fn front_link(conn: u64, peer: SocketAddr, link: FrontLink, front: Front) {
+    let FrontLink {
+        reader,
+        mut write,
+        who,
+        deadline,
+    } = link;
+    let Ok(place) = front.cap.clone().try_acquire_owned() else {
+        info!(conn, %peer, "too many frontend links; refused");
+        let mut frame = proto::encode(&HubFrontMsg::Bye { reason: Bye::Busy });
+        frame.push(b'\n');
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
+            write.write_all(&frame).await?;
+            write.shutdown().await
+        })
+        .await;
+        return;
+    };
+    let (tx, rx) = mpsc::channel(16);
+    let reader = ReadTask::spawn(front::read_front_lines(reader, tx));
+    front::run_link(
+        conn,
+        peer,
+        who,
+        deadline,
+        rx,
+        Out::Tcp(Box::new(write)),
+        front,
+    )
+    .await;
+    reader.stop().await;
+    drop(place);
+}
+
 /// The pre-authentication part of an agent connection: its deadline and its
 /// places among the [`MAX_PENDING_AGENTS`] and those of its peer address,
 /// given back when it ends.
@@ -390,6 +500,7 @@ struct Handshake {
     gate: WarnGate,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn agent_session(
     stream: Stream,
     peer: SocketAddr,
@@ -398,7 +509,8 @@ async fn agent_session(
     events: &mpsc::Sender<AgentEvent>,
     pre_auth: Handshake,
     heartbeat: Heartbeat,
-) {
+    front: Option<&Front>,
+) -> Option<FrontLink> {
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
@@ -421,16 +533,21 @@ async fn agent_session(
         let Some(who) = who else {
             return Err(Rejection::Auth);
         };
-        // A frontend secret is no agent; its own link is TASK-101.
+        // A frontend secret is no agent: its own link (TASK-101) when the
+        // hub runs one.
         if matches!(who, Who::Frontend { .. }) {
-            return Err(Rejection::Auth);
+            return if front.is_some() {
+                Ok(Some(Handoff::Frontend(who)))
+            } else {
+                Err(Rejection::Auth)
+            };
         }
         line.clear();
         wire::read_line(&mut reader, &mut line)
             .await
             .map_err(|_| Rejection::Protocol)?;
         let result = match wire::decode::<AgentMsg>(&line) {
-            Ok(AgentMsg::Register(register)) => Ok(Some((who, register))),
+            Ok(AgentMsg::Register(register)) => Ok(Some(Handoff::Agent(who, register))),
             Err(WireError::Version) => Err(Rejection::Version),
             _ => Err(Rejection::Protocol),
         };
@@ -439,10 +556,20 @@ async fn agent_session(
     })
     .await;
     let (who, mut register) = match handshake {
-        Ok(Ok(Some(registered))) => registered,
+        Ok(Ok(Some(Handoff::Agent(who, register)))) => (who, register),
+        Ok(Ok(Some(Handoff::Frontend(who)))) => {
+            drop(pre_auth.unauthenticated);
+            drop(pre_auth.peer_place);
+            return Some(FrontLink {
+                reader,
+                write,
+                who,
+                deadline: pre_auth.deadline,
+            });
+        }
         Ok(Ok(None)) => {
             debug!(conn, %peer, "connection closed before its first byte");
-            return;
+            return None;
         }
         Ok(Err(reason)) => {
             pre_auth!(pre_auth.gate, peer, conn, %peer, ?reason, "agent rejected");
@@ -452,11 +579,11 @@ async fn agent_session(
             }
             reject(&mut write, reason).await;
             linger(&mut reader).await;
-            return;
+            return None;
         }
         Err(_) => {
             pre_auth!(pre_auth.gate, peer, conn, %peer, "agent handshake timed out");
-            return;
+            return None;
         }
     };
     drop(pre_auth.unauthenticated);
@@ -484,7 +611,7 @@ async fn agent_session(
         albums: true,
     };
     if events.send(registered).await.is_err() || write_hub_msg(&mut write, &answer).await.is_err() {
-        return;
+        return None;
     }
     liveness.said();
     info!(conn, session, "agent registered");
@@ -565,6 +692,7 @@ async fn agent_session(
     reader_task.stop().await;
     let _ = events.send(AgentEvent::Disconnected { conn }).await;
     info!(conn, session, "agent disconnected");
+    None
 }
 
 async fn read_agent_frames(
@@ -3150,5 +3278,99 @@ mod tests {
         assert!(!second_watch.is_finished(), "the other frontend stays");
         assert!(agents.try_recv().is_err(), "the agent link stays");
         second_watch.abort();
+    }
+
+    // ------------------------------------------------ frontends (TASK-101)
+
+    /// A frontend handed off from the agent handshake gives its agent place
+    /// back: with room for one agent, a frontend link is attached and an
+    /// agent still registers.
+    #[tokio::test]
+    async fn a_frontend_does_not_hold_an_agent_place() {
+        use cctg_front::proto::{ClientInfo, FrontMsg};
+
+        let dir = TempDir::new("ingress-frontend-place");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        let frontend = devices
+            .join_as(&code, "desk", wire::Role::Frontend)
+            .unwrap();
+        let code = mint_code(dir.path(), std::time::SystemTime::now()).unwrap();
+        let agent = devices.join(&code, "box").unwrap();
+        let (fleet, mut asks) = mpsc::channel::<crate::hub::fleet::FleetAsk>(4);
+        tokio::spawn(async move {
+            let bus = crate::hub::fleet::Bus::new(4, tokio::time::Instant::now());
+            while let Some(ask) = asks.recv().await {
+                let _ = ask.reply.send(bus.attach(ask.since));
+            }
+        });
+        let front = Front {
+            fleet,
+            devices: devices.clone(),
+            allowlist: [anna().expose()].into_iter().collect(),
+            names: front::Names::default(),
+            links: Arc::default(),
+            cap: Arc::new(Semaphore::new(front::MAX_FRONT_LINKS)),
+            heartbeat: Heartbeat::default(),
+        };
+        let listener = bind(loopback()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut agents) = mpsc::channel(16);
+        tokio::spawn(serve_agents_inner(
+            listener,
+            devices.clone(),
+            tx,
+            Heartbeat::default(),
+            Some(front.clone()),
+            1,
+        ));
+
+        let mut link = Peer::connect(addr).await;
+        link.send(&AgentMsg::Hello {
+            secret: frontend.secret.clone(),
+        })
+        .await;
+        let mut attach = proto::encode(&FrontMsg::AttachFrontend {
+            since: None,
+            caps: vec![],
+            client: ClientInfo::default(),
+        });
+        attach.push(b'\n');
+        link.raw(&attach).await;
+        assert!(matches!(
+            front_frame(&mut link).await,
+            HubFrontMsg::Attached { .. }
+        ));
+        assert!(matches!(
+            front_frame(&mut link).await,
+            HubFrontMsg::Snapshot { .. }
+        ));
+        assert_eq!(front.links.load(Ordering::Relaxed), 1);
+
+        let mut peer = Peer::connect(addr).await;
+        peer.send(&AgentMsg::Hello {
+            secret: agent.secret.clone(),
+        })
+        .await;
+        peer.send(&AgentMsg::Register(register())).await;
+        assert!(matches!(peer.recv().await, Ok(HubMsg::Registered { .. })));
+        assert!(matches!(
+            within(agents.recv()).await,
+            Some(AgentEvent::Registered { .. })
+        ));
+
+        let mut ping = proto::encode(&cctg_front::proto::FrontMsg::Ping);
+        ping.push(b'\n');
+        link.raw(&ping).await;
+        assert_eq!(front_frame(&mut link).await, HubFrontMsg::Pong);
+    }
+
+    async fn front_frame(peer: &mut Peer) -> HubFrontMsg {
+        within(wire::read_line(&mut peer.reader, &mut peer.line))
+            .await
+            .unwrap();
+        let frame = proto::decode_hub(&peer.line).unwrap();
+        peer.line.clear();
+        frame
     }
 }
