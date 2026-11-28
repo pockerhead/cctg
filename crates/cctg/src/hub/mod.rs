@@ -13,6 +13,7 @@ pub mod front;
 pub mod frontws;
 pub mod groups;
 pub mod ingress;
+pub mod items;
 pub mod mention;
 pub mod menu;
 pub mod mirror;
@@ -540,6 +541,11 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         links: slots.front_links(),
         cap: Arc::new(Semaphore::new(front::MAX_FRONT_LINKS)),
         heartbeat: crate::wire::Heartbeat::default(),
+        // TASK-102: transcript reads and watches.
+        items: slots.item_asks(),
+        watches: slots.watches(),
+        live: slots.live_pages(),
+        counters: slots.item_counters(),
     };
     slots.fetch_files(api.clone());
     // TASK-085: voice messages to text, when the helper and its model are

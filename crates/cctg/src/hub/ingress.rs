@@ -3312,6 +3312,10 @@ mod tests {
             links: Arc::default(),
             cap: Arc::new(Semaphore::new(front::MAX_FRONT_LINKS)),
             heartbeat: Heartbeat::default(),
+            items: mpsc::channel(1).0,
+            watches: Default::default(),
+            live: tokio::sync::broadcast::channel(1).0,
+            counters: Default::default(),
         };
         let listener = bind(loopback()).await.unwrap();
         let addr = listener.local_addr().unwrap();

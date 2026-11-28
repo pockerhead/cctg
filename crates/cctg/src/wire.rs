@@ -427,6 +427,14 @@ pub enum SessionAsk {
     /// answered with one `items`. An agent before TASK-100 answers
     /// `unsupported`.
     Items { from: u64 },
+    /// A page of items (TASK-102): backwards, or of subagent `agent_id`.
+    /// Answered with one `items`; an agent before TASK-102 answers
+    /// `unsupported`.
+    ItemsAt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        at: transcript::PageAt,
+    },
     /// An ask of a newer hub.
     #[serde(other)]
     Other,
@@ -2589,6 +2597,43 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // TASK-102: an ask at a place, of the main log or a subagent's;
+        // an agent before it reads it as another ask.
+        for agent_id in [None, Some("a0000000000000002".to_owned())] {
+            let at = HubMsg::SessionRead {
+                read_id: 6,
+                session_id: "s".into(),
+                ask: SessionAsk::ItemsAt {
+                    agent_id: agent_id.clone(),
+                    at: transcript::PageAt::Before { to: Some(9) },
+                },
+            };
+            let line = encode(&at);
+            let text = String::from_utf8_lossy(&line).into_owned();
+            assert!(
+                text.contains(r#""kind":"items_at""#)
+                    && text.contains(r#""at":{"dir":"before","to":9}"#),
+                "{text}"
+            );
+            assert_eq!(text.contains("agent_id"), agent_id.is_some());
+            assert_eq!(decode::<HubMsg>(&line), Ok(at));
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldAsk {
+            Items {
+                from: u64,
+            },
+            #[serde(other)]
+            Other,
+        }
+        assert_eq!(
+            serde_json::from_str::<OldAsk>(
+                r#"{"kind":"items_at","agent_id":"a1","at":{"dir":"from","from":0}}"#
+            )
+            .unwrap(),
+            OldAsk::Other
+        );
         // The last piece of a text leaves `more` out.
         let last =
             br#"{"v":1,"type":"session_answer","read_id":2,"answer":{"kind":"text","text":"x"}}"#;

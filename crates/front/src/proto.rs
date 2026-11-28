@@ -22,6 +22,35 @@
 //! `attach_frontend.caps`. A client that cannot read a hub frame
 //! ([`FrameError::Malformed`]) reconnects with `since: None`.
 //!
+//! Transcript (TASK-102, capability [`CAP_ITEMS`]): a client sends
+//! `read_items`, `watch` and `unwatch` only when `attached.caps` holds
+//! `items`; the hub sends `items`, `items_failed`, `live` and `watch_ended`
+//! only in answer to them.
+//! - `read_items{req, session, agent?, at}` gives one page forward
+//!   (`at: {"dir":"from","from":N}`) or back (`{"dir":"before","to":N|null}`)
+//!   of a session's main transcript or of its subagent `agent`: one `items`
+//!   or one `items_failed` with the same `req`. Items inside a page are always
+//!   in rising `(offset, index)` order, `before` pages too. A line whose items
+//!   do not fit a page alone always gives the same prefix, both ways.
+//! - `watch{session, from}` (top-level sessions only) streams `live` pages
+//!   until `unwatch` or `watch_ended{why}`. Within one watch the pages are
+//!   contiguous (`page.from` is the previous `to`; after a `reset` page they
+//!   start again at 0) and every item comes exactly once. After a reconnect
+//!   `watch{from: last to}` gives the rest with no repeats; from an older
+//!   cursor repeats come, which the client drops by `(offset, index)`.
+//! - A watch of an ended session reads what there is through an agent of its
+//!   folder and stays silent until the session goes on (`claude --resume`).
+//!   A watch no agent can read (an ended session with no running session in
+//!   its folder, a live session without a channel or with its agent
+//!   reconnecting) gets `watch_ended{unavailable}`, at its start or at a
+//!   later catch-up; the client watches again after the next fleet event of
+//!   that session. The end of a session is not told by the watch but by the
+//!   fleet event; the rest after the last page is `read_items{from: last to}`.
+//! - After `watch_ended{why}` the hub does not watch again by itself: on
+//!   `no_answer`, `busy`, `failed` the client may `watch` again at once or
+//!   after a pause; on `unavailable`, `unsupported` after the next fleet event
+//!   of that session; on `unknown`, `not_live`, `too_many` never.
+//!
 //! Roadmap step 8 (no code yet): input from a frontend goes to the agent as
 //! the agent wire's `inbound` with meta `origin=frontend`,
 //! `frontend=<id>`, `from_name=<name>` and no `message_id`; the Telegram
@@ -49,10 +78,19 @@ pub const MAX_DOWN: usize = 16 << 20;
 pub const CAP_FLEET: &str = "fleet";
 pub const CAP_DEVICES: &str = "devices";
 pub const CAP_PULSE: &str = "pulse";
+pub const CAP_ITEMS: &str = "items";
 
 /// The longest type name an [`FrameError::UnknownType`] keeps, in bytes.
 const TYPE_ECHO: usize = 64;
-const UP_KINDS: [&str; 4] = ["attach_frontend", "ping", "pong", "redeem"];
+const UP_KINDS: [&str; 7] = [
+    "attach_frontend",
+    "ping",
+    "pong",
+    "redeem",
+    "read_items",
+    "watch",
+    "unwatch",
+];
 
 /// A client frame. `Debug` never prints a join code.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +114,26 @@ pub enum FrontMsg {
         code: String,
         name: String,
     },
+    /// One page of a session's items, or of its subagent `agent`; answered
+    /// by `items` or `items_failed` with the same `req`.
+    ReadItems {
+        req: u64,
+        session: String,
+        #[serde(default)]
+        agent: Option<String>,
+        at: crate::item::PageAt,
+    },
+    /// Live items of a top-level session from byte `from`: `live` pages,
+    /// contiguous from `from`, until `unwatch` or `watch_ended`. Again for
+    /// the same session restarts it at the new `from`.
+    Watch {
+        session: String,
+        #[serde(default)]
+        from: u64,
+    },
+    Unwatch {
+        session: String,
+    },
 }
 
 impl fmt::Debug for FrontMsg {
@@ -97,6 +155,26 @@ impl fmt::Debug for FrontMsg {
                 .debug_struct("Redeem")
                 .field("name", name)
                 .finish_non_exhaustive(),
+            Self::ReadItems {
+                req,
+                session,
+                agent,
+                at,
+            } => f
+                .debug_struct("ReadItems")
+                .field("req", req)
+                .field("session", session)
+                .field("agent", agent)
+                .field("at", at)
+                .finish(),
+            Self::Watch { session, from } => f
+                .debug_struct("Watch")
+                .field("session", session)
+                .field("from", from)
+                .finish(),
+            Self::Unwatch { session } => {
+                f.debug_struct("Unwatch").field("session", session).finish()
+            }
         }
     }
 }
@@ -151,6 +229,26 @@ pub enum HubFrontMsg {
     Bye {
         reason: Bye,
     },
+    Items {
+        req: u64,
+        page: crate::item::ItemPage,
+    },
+    ItemsFailed {
+        req: u64,
+        why: ReadError,
+    },
+    /// The next page of a watch: `page.from` is where the previous one ended
+    /// (or the watch's `from`); `page.reset`: the log was replaced, drop the
+    /// session's items, pages start again at 0.
+    Live {
+        session: String,
+        page: crate::item::ItemPage,
+    },
+    /// The watch is over; see the module doc for when to `watch` again.
+    WatchEnded {
+        session: String,
+        why: ReadError,
+    },
     /// Decoding only: a type this build does not know. The hub never sends it.
     #[serde(other)]
     Unknown,
@@ -198,6 +296,26 @@ impl fmt::Debug for HubFrontMsg {
                 .field("name", name)
                 .finish_non_exhaustive(),
             Self::Bye { reason } => f.debug_struct("Bye").field("reason", reason).finish(),
+            Self::Items { req, page } => f
+                .debug_struct("Items")
+                .field("req", req)
+                .field("page", &PageDebug(page))
+                .finish(),
+            Self::ItemsFailed { req, why } => f
+                .debug_struct("ItemsFailed")
+                .field("req", req)
+                .field("why", why)
+                .finish(),
+            Self::Live { session, page } => f
+                .debug_struct("Live")
+                .field("session", session)
+                .field("page", &PageDebug(page))
+                .finish(),
+            Self::WatchEnded { session, why } => f
+                .debug_struct("WatchEnded")
+                .field("session", session)
+                .field("why", why)
+                .finish(),
             Self::Unknown => f.write_str("Unknown"),
         }
     }
@@ -212,6 +330,48 @@ pub enum ErrorCode {
     AlreadyAttached,
     NotAttached,
     Refused,
+    #[serde(other)]
+    Other,
+}
+
+/// A page without its items' texts.
+struct PageDebug<'a>(&'a crate::item::ItemPage);
+
+impl fmt::Debug for PageDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let page = self.0;
+        f.debug_struct("ItemPage")
+            .field("from", &page.from)
+            .field("to", &page.to)
+            .field("items", &page.items.len())
+            .field("more", &page.more)
+            .field("reset", &page.reset)
+            .field("missing", &page.missing)
+            .finish()
+    }
+}
+
+/// Why a `read_items` or a `watch` failed (TASK-102).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadError {
+    /// No such session for this frontend (unknown or not visible: one
+    /// answer).
+    Unknown,
+    /// Nobody can read it now: ended with no running session of its folder,
+    /// no agent, agent link lost.
+    Unavailable,
+    /// Its agent is older than this read.
+    Unsupported,
+    /// Too many reads of this link at once, or the hub's read queue is full.
+    Busy,
+    /// The agent did not answer in time.
+    NoAnswer,
+    /// Too many watches on this link.
+    TooMany,
+    /// Not watchable: a nested run or a subagent; read it with `read_items`.
+    NotLive,
+    Failed,
     #[serde(other)]
     Other,
 }

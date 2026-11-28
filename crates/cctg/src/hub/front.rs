@@ -17,8 +17,21 @@
 //! it goes through the Telegram `Scheduler` and none of it waits for
 //! Telegram.
 //!
+//! Transcript (TASK-102, capability `items`, contract in
+//! [`cctg_front::proto`]): `read_items` asks the slots actor for one page
+//! (equal reads of several windows are one agent read there); `watch` keeps a
+//! cursor of the link's own (never Telegram's) per session, applies the
+//! pulse's live pages of watched sessions to it ([`items::apply`]) and reads
+//! the holes from that cursor. A reset of the log or a replaced watch starts
+//! a new epoch, so a catch-up asked before it changes nothing. Limits: at most
+//! [`MAX_LINK_READS`] reads in flight per link (`items_failed{busy}`), at most
+//! [`MAX_WATCHES`] watches (`watch_ended{too_many}`); a link that lags the live
+//! pages catches every watch up. The hub never watches again by itself after
+//! `watch_ended` (Resolved Q5).
+//!
 //! Nothing here logs names, secrets, codes or frame texts: log lines carry
-//! the connection number, the peer, fixed text and a snapshot's size.
+//! the connection number, the peer, fixed text and a snapshot's size; never
+//! items, request numbers or whole session ids.
 
 use std::collections::HashMap;
 use std::io;
@@ -28,13 +41,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cctg_front::proto::{
-    self, Bye, CAP_DEVICES, CAP_FLEET, CAP_PULSE, DeviceView, ErrorCode, FrameError, FrontMsg,
-    HubFrontMsg, MAX_DOWN, MAX_UP,
+    self, Bye, CAP_DEVICES, CAP_FLEET, CAP_ITEMS, CAP_PULSE, DeviceView, ErrorCode, FrameError,
+    FrontMsg, HubFrontMsg, MAX_DOWN, MAX_UP, ReadError,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader, ReadHalf};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::broadcast::error::RecvError as LiveError;
+use tokio::sync::oneshot::error::RecvError;
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, info, warn};
@@ -44,6 +60,10 @@ use super::config::Allowlist;
 use super::devices::{Devices, Who};
 use super::fleet::{Attached, Feed, FeedItem, FeedStart, FleetAsk, Viewer};
 use super::ingress::WRITE_TIMEOUT;
+use super::items::{
+    self, Applied, ItemCounters, ItemsAsk, ItemsReply, LivePage, MAX_LINK_READS, MAX_WATCHES,
+    Watch, Watches,
+};
 use super::people::NO_NAME;
 use super::updates::Routed;
 use crate::fleet::{Cursor, Snapshot};
@@ -69,6 +89,13 @@ pub struct Front {
     /// [`MAX_FRONT_LINKS`] places.
     pub cap: Arc<Semaphore>,
     pub heartbeat: Heartbeat,
+    /// TASK-102: item pages (`Slots::item_asks`).
+    pub items: mpsc::Sender<ItemsAsk>,
+    /// The sessions the links watch (`Slots::watches`).
+    pub watches: Watches,
+    /// The pulse pages of watched sessions (`Slots::live_pages`).
+    pub live: broadcast::Sender<Arc<LivePage>>,
+    pub counters: ItemCounters,
 }
 
 /// The owners' Telegram display names, as their last message or button
@@ -337,6 +364,8 @@ pub async fn run_link(
     };
     // Before the check below: a revoke right after it is still seen.
     let mut changes = front.devices.subscribe();
+    // Before the fleet ask: no live page after the attach is missed.
+    let live = front.live.subscribe();
     // Before the fleet ask: the actor that wakes on it sees the link.
     let _links = LinkGuard::new(&front.links);
     let mut link = Link {
@@ -382,7 +411,12 @@ pub async fn run_link(
     };
     let (start, feed) = Feed::start(attached, Viewer::Owner);
     let attached = HubFrontMsg::Attached {
-        caps: vec![CAP_FLEET.into(), CAP_DEVICES.into(), CAP_PULSE.into()],
+        caps: vec![
+            CAP_FLEET.into(),
+            CAP_DEVICES.into(),
+            CAP_PULSE.into(),
+            CAP_ITEMS.into(),
+        ],
         frontend_id: id.clone(),
         display_name: display_name(&front, id, *owner),
     };
@@ -390,7 +424,7 @@ pub async fn run_link(
         return link.out.close().await;
     }
     info!(conn, %peer, "frontend attached");
-    relay(&who, feed, &mut up, &mut link, &front, &mut changes).await;
+    relay(&who, feed, live, &mut up, &mut link, &front, &mut changes).await;
     link.out.close().await;
     info!(conn, "frontend left");
 }
@@ -403,19 +437,24 @@ async fn changed(changes: &mut watch::Receiver<u64>) {
     }
 }
 
-/// The attached link: client frames, live events, the heartbeat and the
-/// device records, until one of them ends it.
+/// The attached link: client frames, live events, the heartbeat, the
+/// device records and the transcript reads and watches, until one of them
+/// ends it.
 async fn relay(
     who: &Who,
     mut feed: Feed,
+    mut live: broadcast::Receiver<Arc<LivePage>>,
     up: &mut mpsc::Receiver<Up>,
     link: &mut Link,
     front: &Front,
     changes: &mut watch::Receiver<u64>,
 ) {
     let conn = link.conn;
+    let mut items = Transcripts::default();
+    let mut live_open = true;
     loop {
         let next_beat = link.liveness.next();
+        let mut out = Vec::new();
         tokio::select! {
             frame = up.recv() => {
                 link.liveness.heard();
@@ -427,6 +466,26 @@ async fn relay(
                             link.error(ErrorCode::AlreadyAttached, None).await
                         }
                         Ok(FrontMsg::Redeem { .. }) => link.error(ErrorCode::Unsupported, None).await,
+                        Ok(FrontMsg::ReadItems { req, session, agent, at }) => {
+                            if well_named(&session, agent.as_deref()) {
+                                items.read(front, req, session, agent, at, &mut out).await;
+                                true
+                            } else {
+                                link.error(ErrorCode::Malformed, None).await
+                            }
+                        }
+                        Ok(FrontMsg::Watch { session, from }) => {
+                            if well_named(&session, None) {
+                                items.watch(front, session, from, &mut out).await;
+                                true
+                            } else {
+                                link.error(ErrorCode::Malformed, None).await
+                            }
+                        }
+                        Ok(FrontMsg::Unwatch { session }) => {
+                            items.watches.remove(&session);
+                            true
+                        }
                         Err(FrameError::UnknownType(kind)) => {
                             link.error(ErrorCode::UnknownType, Some(kind)).await
                         }
@@ -462,6 +521,17 @@ async fn relay(
                 }
                 FeedItem::Closed => return link.bye(Bye::Stopping).await,
             },
+            page = live.recv(), if live_open => match page {
+                Ok(page) => items.on_live(front, &page, &mut out).await,
+                Err(LiveError::Lagged(_)) => items.on_lagged(front, &mut out).await,
+                Err(LiveError::Closed) => live_open = false,
+            },
+            Some(done) = items.pending.join_next(), if !items.pending.is_empty() => {
+                // A task never panics; one aborted is of a link that ends.
+                if let Ok((origin, reply)) = done {
+                    items.on_answer(front, origin, reply, &mut out).await;
+                }
+            }
             beat = wire::beat(next_beat) => match beat {
                 Beat::Ping => {
                     if !link.send(&HubFrontMsg::Ping).await {
@@ -486,6 +556,270 @@ async fn relay(
                 }
             }
         }
+        for msg in &out {
+            if !link.send(msg).await {
+                return;
+            }
+        }
+    }
+}
+
+/// A session id and a subagent id the agent would accept.
+fn well_named(session: &str, agent: Option<&str>) -> bool {
+    items::plain_session_id(session) && agent.is_none_or(super::subagents::is_agent_id)
+}
+
+/// Whose answer a read in flight is.
+enum Origin {
+    /// A `read_items` of the client.
+    Req(u64),
+    /// A catch-up of the watch of a session, of an epoch.
+    Watch(String, u64),
+}
+
+/// The transcript side of one link: its watches and its reads in flight.
+/// Frames to send go to `out`.
+#[derive(Default)]
+struct Transcripts {
+    watches: HashMap<String, Watch>,
+    /// The last epoch given out on this link.
+    epochs: u64,
+    pending: JoinSet<(Origin, Result<ItemsReply, RecvError>)>,
+}
+
+impl Transcripts {
+    fn next_epoch(&mut self) -> u64 {
+        self.epochs += 1;
+        self.epochs
+    }
+
+    /// Hands a read to the slots actor; `false`: the hub does not take it.
+    async fn ask(
+        &mut self,
+        front: &Front,
+        (session, agent, at): (&str, Option<String>, transcript::PageAt),
+        watch: bool,
+        origin: Origin,
+    ) -> bool {
+        let (reply, rx) = oneshot::channel();
+        let ask = ItemsAsk {
+            session: session.to_owned(),
+            agent,
+            at,
+            viewer: Viewer::Owner,
+            watch,
+            reply,
+        };
+        let sent = matches!(
+            tokio::time::timeout(WRITE_TIMEOUT, front.items.send(ask)).await,
+            Ok(Ok(()))
+        );
+        if sent {
+            self.pending.spawn(async move { (origin, rx.await) });
+        }
+        sent
+    }
+
+    async fn read(
+        &mut self,
+        front: &Front,
+        req: u64,
+        session: String,
+        agent: Option<String>,
+        at: transcript::PageAt,
+        out: &mut Vec<HubFrontMsg>,
+    ) {
+        if self.pending.len() >= MAX_LINK_READS {
+            ItemCounters::hit(&front.counters.link_busy);
+            out.push(HubFrontMsg::ItemsFailed {
+                req,
+                why: ReadError::Busy,
+            });
+            return;
+        }
+        if !self
+            .ask(front, (&session, agent, at), false, Origin::Req(req))
+            .await
+        {
+            out.push(HubFrontMsg::ItemsFailed {
+                req,
+                why: ReadError::Unavailable,
+            });
+        }
+    }
+
+    /// A new watch of `session` from byte `from`, or the old one again from
+    /// there.
+    async fn watch(
+        &mut self,
+        front: &Front,
+        session: String,
+        from: u64,
+        out: &mut Vec<HubFrontMsg>,
+    ) {
+        if !self.watches.contains_key(&session) && self.watches.len() >= MAX_WATCHES {
+            ItemCounters::hit(&front.counters.watch_refused);
+            out.push(HubFrontMsg::WatchEnded {
+                session,
+                why: ReadError::TooMany,
+            });
+            return;
+        }
+        // Counted before the first catch-up: the actor that wakes on it
+        // reads the session as watched. The guard of a replaced watch goes
+        // after this one is counted.
+        let epoch = self.next_epoch();
+        let watch = Watch::new(from, epoch, front.watches.watch(&session));
+        self.watches.insert(session.clone(), watch);
+        self.catch_up(front, &session, out).await;
+    }
+
+    /// Reads `session`'s watch on from its cursor when it has a gap, no
+    /// read in flight and the link has room; else later.
+    async fn catch_up(&mut self, front: &Front, session: &str, out: &mut Vec<HubFrontMsg>) {
+        let room = self.pending.len() < MAX_LINK_READS;
+        let Some(watch) = self.watches.get_mut(session) else {
+            return;
+        };
+        if watch.reading || !watch.gap || !room {
+            return;
+        }
+        watch.gap = false;
+        watch.reading = true;
+        let at = transcript::PageAt::From { from: watch.cursor };
+        let origin = Origin::Watch(session.to_owned(), watch.epoch);
+        if !self.ask(front, (session, None, at), true, origin).await {
+            self.watches.remove(session);
+            out.push(HubFrontMsg::WatchEnded {
+                session: session.to_owned(),
+                why: ReadError::Unavailable,
+            });
+        }
+    }
+
+    /// Every watch with a gap that can read now does.
+    async fn catch_up_all(&mut self, front: &Front, out: &mut Vec<HubFrontMsg>) {
+        let waiting: Vec<String> = self
+            .watches
+            .iter()
+            .filter(|(_, watch)| watch.gap && !watch.reading)
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in waiting {
+            self.catch_up(front, &session, out).await;
+        }
+    }
+
+    async fn deliver(
+        &mut self,
+        front: &Front,
+        session: &str,
+        applied: Applied,
+        out: &mut Vec<HubFrontMsg>,
+    ) {
+        match applied {
+            Applied::Skip => {}
+            Applied::Forward(page) => out.push(HubFrontMsg::Live {
+                session: session.to_owned(),
+                page,
+            }),
+            Applied::Reset(page) => {
+                // A catch-up asked before the reset brings the old log.
+                let epoch = self.next_epoch();
+                if let Some(watch) = self.watches.get_mut(session) {
+                    watch.epoch = epoch;
+                    watch.reading = false;
+                }
+                out.push(HubFrontMsg::Live {
+                    session: session.to_owned(),
+                    page,
+                });
+                self.catch_up(front, session, out).await;
+            }
+            Applied::Gap => self.catch_up(front, session, out).await,
+        }
+    }
+
+    /// A pulse page of a watched session. A watch whose first catch-up is
+    /// not back yet takes none: that read tells whether the link may see
+    /// the session; it reads again after it instead.
+    async fn on_live(&mut self, front: &Front, page: &LivePage, out: &mut Vec<HubFrontMsg>) {
+        let Some(watch) = self.watches.get_mut(&page.session) else {
+            return;
+        };
+        if !watch.confirmed {
+            watch.gap = true;
+            return;
+        }
+        let applied = items::apply(watch, &page.page);
+        self.deliver(front, &page.session, applied, out).await;
+    }
+
+    /// Live pages were missed: every watch reads from its cursor.
+    async fn on_lagged(&mut self, front: &Front, out: &mut Vec<HubFrontMsg>) {
+        if self.watches.is_empty() {
+            return;
+        }
+        ItemCounters::hit(&front.counters.lagged);
+        for watch in self.watches.values_mut() {
+            watch.gap = true;
+        }
+        self.catch_up_all(front, out).await;
+    }
+
+    async fn on_answer(
+        &mut self,
+        front: &Front,
+        origin: Origin,
+        reply: Result<ItemsReply, RecvError>,
+        out: &mut Vec<HubFrontMsg>,
+    ) {
+        match origin {
+            Origin::Req(req) => out.push(match reply {
+                Ok(ItemsReply::Page(page)) => HubFrontMsg::Items {
+                    req,
+                    page: (*page).clone(),
+                },
+                Ok(ItemsReply::Failed(why)) => HubFrontMsg::ItemsFailed { req, why },
+                Err(_) => HubFrontMsg::ItemsFailed {
+                    req,
+                    why: ReadError::Unavailable,
+                },
+            }),
+            Origin::Watch(session, epoch) => {
+                // An answer of a replaced watch or from before a reset.
+                if let Some(watch) = self
+                    .watches
+                    .get_mut(&session)
+                    .filter(|watch| watch.epoch == epoch)
+                {
+                    watch.reading = false;
+                    match reply {
+                        Ok(ItemsReply::Page(page)) => {
+                            watch.confirmed = true;
+                            let applied = items::apply(watch, &page);
+                            if page.more {
+                                watch.gap = true;
+                            }
+                            self.deliver(front, &session, applied, out).await;
+                            self.catch_up(front, &session, out).await;
+                        }
+                        Ok(ItemsReply::Failed(why)) => {
+                            self.watches.remove(&session);
+                            out.push(HubFrontMsg::WatchEnded { session, why });
+                        }
+                        Err(_) => {
+                            self.watches.remove(&session);
+                            out.push(HubFrontMsg::WatchEnded {
+                                session,
+                                why: ReadError::Unavailable,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.catch_up_all(front, out).await;
     }
 }
 
@@ -566,6 +900,10 @@ mod tests {
             links: Arc::default(),
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
             heartbeat: Heartbeat::default(),
+            items: mpsc::channel(1).0,
+            watches: Watches::default(),
+            live: broadcast::channel(1).0,
+            counters: ItemCounters::default(),
         }
     }
 
@@ -610,7 +948,8 @@ mod tests {
         };
         let mut changes = devices.subscribe();
         let relay = tokio::spawn(async move {
-            relay(&who, feed, &mut up, &mut link, &front, &mut changes).await;
+            let live = front.live.subscribe();
+            relay(&who, feed, live, &mut up, &mut link, &front, &mut changes).await;
         });
         let mut lines = TokioBufReader::new(client).lines();
         assert_eq!(
@@ -655,6 +994,10 @@ mod tests {
             links: links.clone(),
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
             heartbeat: Heartbeat::default(),
+            items: mpsc::channel(1).0,
+            watches: Watches::default(),
+            live: broadcast::channel(1).0,
+            counters: ItemCounters::default(),
         };
         let (up_tx, up) = mpsc::channel(4);
         let attach = FrontMsg::AttachFrontend {
@@ -831,5 +1174,377 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].role, proto::Role::Frontend);
         assert!(views[0].joined > 0);
+    }
+
+    // TASK-102: transcript reads and watches of one link.
+
+    use crate::hub::items::LIVE_PAGES;
+    use transcript::{Item, ItemBody, ItemPage, PageAt};
+
+    const S: &str = "0a16e2e0-0000-4000-8000-000000000101";
+
+    /// A relay whose item asks come out on `asks` and whose live pages go in
+    /// on `live`; frames in on `up`, out on `lines`.
+    struct ItemsRig {
+        asks: mpsc::Receiver<ItemsAsk>,
+        live: broadcast::Sender<Arc<LivePage>>,
+        up: mpsc::Sender<Up>,
+        lines: Lines<TokioBufReader<DuplexStream>>,
+        counters: ItemCounters,
+        watches: Watches,
+        _events: broadcast::Sender<Arc<Envelope>>,
+        _dir: TempDir,
+    }
+
+    fn items_rig(name: &str, live_pages: usize) -> ItemsRig {
+        let dir = TempDir::new(name);
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let mut front = front(&devices, Bus::new(4, Instant::now()));
+        let (items, asks) = mpsc::channel(64);
+        let (live, _) = broadcast::channel(live_pages);
+        front.items = items;
+        front.live = live.clone();
+        let (counters, watches) = (front.counters.clone(), front.watches.clone());
+        let (events, rx) = broadcast::channel(4);
+        let feed = Feed::from_parts(Viewer::Owner, rx, 0);
+        let (client, hub) = tokio::io::duplex(1 << 20);
+        let mut link = Link {
+            conn: 1,
+            out: Out::Tcp(Box::new(hub)),
+            liveness: Liveness::new(Some(Heartbeat::default())),
+        };
+        let (up, mut up_rx) = mpsc::channel(16);
+        let who = Who::Frontend {
+            id: "0a1b2c3d".into(),
+            owner: anna(),
+        };
+        let mut changes = devices.subscribe();
+        let pages = live.subscribe();
+        tokio::spawn(async move {
+            relay(
+                &who,
+                feed,
+                pages,
+                &mut up_rx,
+                &mut link,
+                &front,
+                &mut changes,
+            )
+            .await;
+        });
+        ItemsRig {
+            asks,
+            live,
+            up,
+            lines: TokioBufReader::new(client).lines(),
+            counters,
+            watches,
+            _events: events,
+            _dir: dir,
+        }
+    }
+
+    impl ItemsRig {
+        async fn send(&self, msg: FrontMsg) {
+            self.up.send(Up::Frame(proto::encode(&msg))).await.unwrap();
+        }
+
+        async fn watch(&self, session: &str, from: u64) {
+            self.send(FrontMsg::Watch {
+                session: session.into(),
+                from,
+            })
+            .await;
+        }
+
+        async fn ask(&mut self) -> ItemsAsk {
+            tokio::time::timeout(WAIT, self.asks.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn frame(&mut self) -> HubFrontMsg {
+            next(&mut self.lines).await
+        }
+
+        /// No frame came before the answer to a `ping`.
+        async fn quiet(&mut self) {
+            self.send(FrontMsg::Ping).await;
+            assert_eq!(self.frame().await, HubFrontMsg::Pong);
+        }
+
+        fn publish(&self, page: ItemPage) {
+            let _ = self.live.send(Arc::new(LivePage {
+                session: S.into(),
+                page,
+            }));
+        }
+    }
+
+    fn text(offset: u64) -> Item {
+        Item {
+            offset,
+            index: 0,
+            at: None,
+            body: ItemBody::AgentText {
+                text: format!("at {offset}"),
+                answer: None,
+            },
+        }
+    }
+
+    fn page(from: u64, to: u64, offsets: &[u64]) -> ItemPage {
+        ItemPage {
+            from,
+            to,
+            items: offsets.iter().copied().map(text).collect(),
+            ..ItemPage::default()
+        }
+    }
+
+    fn answer(ask: ItemsAsk, page: ItemPage) {
+        let _ = ask.reply.send(ItemsReply::Page(Arc::new(page)));
+    }
+
+    fn catch_up_from(ask: &ItemsAsk) -> u64 {
+        assert!(ask.watch && ask.agent.is_none());
+        match ask.at {
+            PageAt::From { from } => from,
+            other => panic!("a read forward, not {other:?}"),
+        }
+    }
+
+    fn live_of(frame: HubFrontMsg) -> ItemPage {
+        match frame {
+            HubFrontMsg::Live { session, page } if session == S => page,
+            other => panic!("a live page, not {other:?}"),
+        }
+    }
+
+    fn offsets(page: &ItemPage) -> Vec<u64> {
+        page.items.iter().map(|item| item.offset).collect()
+    }
+
+    /// A watch from 0 whose first catch-up brought 0..100.
+    async fn watching(rig: &mut ItemsRig) {
+        rig.watch(S, 0).await;
+        let ask = rig.ask().await;
+        assert_eq!(catch_up_from(&ask), 0);
+        answer(ask, page(0, 100, &[0, 50]));
+        let first = live_of(rig.frame().await);
+        assert_eq!(
+            (first.from, first.to, offsets(&first)),
+            (0, 100, vec![0, 50])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lagging_link_catches_up() {
+        let mut rig = items_rig("front-items-lag", 2);
+        watching(&mut rig).await;
+        // Five pages before the relay runs: three are lost to it.
+        for n in 1..=5 {
+            rig.publish(page(n * 100, n * 100 + 100, &[n * 100]));
+        }
+        let ask = rig.ask().await;
+        assert_eq!(catch_up_from(&ask), 100, "from the window's own cursor");
+        answer(ask, page(100, 600, &[100, 200, 300, 400, 500]));
+        let caught = live_of(rig.frame().await);
+        assert_eq!((caught.from, caught.to), (100, 600));
+        assert_eq!(offsets(&caught), [100, 200, 300, 400, 500]);
+        rig.quiet().await;
+        assert_eq!(rig.counters.view()[4], 1, "lagged once");
+        // Live again, contiguous.
+        rig.publish(page(600, 700, &[600]));
+        let next = live_of(rig.frame().await);
+        assert_eq!((next.from, next.to), (600, 700));
+        assert_eq!(LIVE_PAGES, 16);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_watch_ignores_the_old_catch_up() {
+        let mut rig = items_rig("front-items-replaced", 16);
+        rig.watch(S, 0).await;
+        let old = rig.ask().await;
+        rig.watch(S, 300).await;
+        let new = rig.ask().await;
+        assert_eq!(catch_up_from(&new), 300);
+        answer(old, page(0, 500, &[0, 100, 200, 300, 400]));
+        rig.quiet().await;
+        answer(new, page(300, 400, &[300]));
+        let first = live_of(rig.frame().await);
+        assert_eq!(
+            (first.from, first.to, offsets(&first)),
+            (300, 400, vec![300])
+        );
+        assert!(
+            rig.watches.is_watched(S),
+            "the old guard went, the new one stays"
+        );
+    }
+
+    /// C2: a catch-up asked before a reset brings the old log; it is dropped.
+    #[tokio::test]
+    async fn a_reset_ignores_the_catch_up_before_it() {
+        let mut rig = items_rig("front-items-reset", 16);
+        watching(&mut rig).await;
+        rig.publish(page(200, 300, &[200]));
+        let before = rig.ask().await;
+        assert_eq!(catch_up_from(&before), 100);
+        rig.publish(ItemPage {
+            reset: true,
+            ..ItemPage::default()
+        });
+        let reset = live_of(rig.frame().await);
+        assert!(reset.reset && reset.items.is_empty());
+        let again = rig.ask().await;
+        assert_eq!(catch_up_from(&again), 0, "the next catch-up is from 0");
+        answer(before, page(100, 300, &[100, 200]));
+        rig.quiet().await;
+        answer(again, page(0, 50, &[0]));
+        let fresh = live_of(rig.frame().await);
+        assert_eq!((fresh.from, fresh.to, offsets(&fresh)), (0, 50, vec![0]));
+    }
+
+    /// C6: live pages wait for the first catch-up, which may refuse.
+    #[tokio::test]
+    async fn live_pages_wait_for_the_first_catch_up() {
+        let mut rig = items_rig("front-items-confirm", 16);
+        rig.watch(S, 0).await;
+        let ask = rig.ask().await;
+        rig.publish(page(0, 100, &[0]));
+        rig.quiet().await;
+        let _ = ask.reply.send(ItemsReply::Failed(ReadError::Unknown));
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::WatchEnded {
+                session: S.into(),
+                why: ReadError::Unknown
+            }
+        );
+        rig.quiet().await;
+        assert!(!rig.watches.is_watched(S));
+
+        // A page that came meanwhile is read after the first catch-up.
+        rig.watch(S, 0).await;
+        let ask = rig.ask().await;
+        rig.publish(page(100, 200, &[100]));
+        rig.quiet().await;
+        answer(ask, page(0, 100, &[0]));
+        assert_eq!(live_of(rig.frame().await).to, 100);
+        let again = rig.ask().await;
+        assert_eq!(catch_up_from(&again), 100);
+    }
+
+    #[tokio::test]
+    async fn the_17th_watch_is_too_many_and_the_5th_read_is_busy() {
+        let mut rig = items_rig("front-items-limits", 16);
+        let session = |n: u64| format!("{n:08x}-0000-4000-8000-000000000000");
+        for n in 0..MAX_WATCHES as u64 {
+            rig.watch(&session(n), 0).await;
+        }
+        rig.watch(&session(99), 0).await;
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::WatchEnded {
+                session: session(99),
+                why: ReadError::TooMany
+            }
+        );
+        // The same session again is no new watch.
+        rig.watch(&session(0), 10).await;
+        rig.quiet().await;
+        assert_eq!(rig.counters.view()[1], 1);
+
+        // Four catch-ups are out: a read now is busy.
+        let mut asks = Vec::new();
+        for _ in 0..MAX_LINK_READS {
+            asks.push(rig.ask().await);
+        }
+        rig.send(FrontMsg::ReadItems {
+            req: 7,
+            session: S.into(),
+            agent: None,
+            at: PageAt::Before { to: None },
+        })
+        .await;
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::ItemsFailed {
+                req: 7,
+                why: ReadError::Busy
+            }
+        );
+        assert_eq!(rig.counters.view()[0], 1);
+        // Ids the agent would refuse never leave the link.
+        for (session, agent) in [("../x", None), (S, Some("../y"))] {
+            rig.send(FrontMsg::ReadItems {
+                req: 8,
+                session: session.into(),
+                agent: agent.map(str::to_owned),
+                at: PageAt::From { from: 0 },
+            })
+            .await;
+            assert_eq!(
+                rig.frame().await,
+                HubFrontMsg::Error {
+                    code: ErrorCode::Malformed,
+                    about: None
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_goes_out_with_its_req() {
+        let mut rig = items_rig("front-items-read", 16);
+        rig.send(FrontMsg::ReadItems {
+            req: 9,
+            session: S.into(),
+            agent: Some("a0000000000000002".into()),
+            at: PageAt::From { from: 0 },
+        })
+        .await;
+        let read = rig.ask().await;
+        assert!(!read.watch);
+        assert_eq!(read.agent.as_deref(), Some("a0000000000000002"));
+        answer(read, page(0, 10, &[0]));
+        let HubFrontMsg::Items { req: 9, page } = rig.frame().await else {
+            panic!("items");
+        };
+        assert_eq!(offsets(&page), [0]);
+        rig.send(FrontMsg::ReadItems {
+            req: 10,
+            session: S.into(),
+            agent: None,
+            at: PageAt::Before { to: None },
+        })
+        .await;
+        let read = rig.ask().await;
+        let _ = read.reply.send(ItemsReply::Failed(ReadError::NoAnswer));
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::ItemsFailed {
+                req: 10,
+                why: ReadError::NoAnswer
+            }
+        );
+        // The actor dropped the ask: unavailable.
+        rig.send(FrontMsg::ReadItems {
+            req: 11,
+            session: S.into(),
+            agent: None,
+            at: PageAt::From { from: 0 },
+        })
+        .await;
+        drop(rig.ask().await);
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::ItemsFailed {
+                req: 11,
+                why: ReadError::Unavailable
+            }
+        );
     }
 }

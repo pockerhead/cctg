@@ -368,7 +368,10 @@
 //! the transcript without waiting for Telegram; compaction is counted
 //! without a topic, and a prompt that ended before it reached Telegram
 //! stays as ended. Known limit: a question of a session without a topic is
-//! not there.
+//! not there. TASK-102: frontend item reads (merged by key, at most
+//! [`items::MAX_AGENT_ITEM_READS`] per agent conn, queued in the hub) and the
+//! live pages of watched sessions; a watched session is read also when idle
+//! and its pulse never jumps to Telegram's offset.
 //!
 //! Logs carry short session ids, slot ordinals, group numbers and fixed
 //! text; never a path, a folder, a title, a chat id, message text, a file
@@ -379,7 +382,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use cctg_front::proto::ReadError;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
@@ -399,6 +403,10 @@ use super::fetch::{self, Fetch, Fetched};
 use super::fleet;
 use super::groups::{self, GroupLookup, KnownGroups, Membership, Missing, PickAction, PickRow};
 use super::ingress::{AgentEvent, MAX_PERMISSION_WAITS, PermissionAsk, QuestionAsk};
+use super::items::{
+    self, ItemCounters, ItemsAsk, ItemsReply, LivePage, MAX_AGENT_ITEM_READS,
+    MAX_QUEUED_ITEM_READS, ReadKey, Watches,
+};
 use super::mention;
 use super::menu::{self, MenuPress, OwnerPage, Page, RowSandbox, RowState, SlotAction};
 use super::mirror::{Detached, Follow, Landed, Mirror, Write};
@@ -1490,6 +1498,11 @@ enum Purpose {
     /// TASK-101: the items read of a working session while a frontend is
     /// attached ([`Slots::pump_pulses`]).
     Pulse { session: String },
+    /// TASK-102: an items page for frontend windows.
+    Items {
+        key: ReadKey,
+        waiters: Vec<oneshot::Sender<ItemsReply>>,
+    },
 }
 
 /// The messages of an album offer on their way to Telegram (TASK-059).
@@ -1837,6 +1850,10 @@ fn not_modified(delivery: &Delivery) -> bool {
     telegram_error(delivery, &["topic_not_modified"])
 }
 
+/// How often the frontend item read counters are reported (as the fleet
+/// event rate, TASK-099).
+const ITEMS_REPORT_EVERY: Duration = Duration::from_secs(3600);
+
 /// Why a session read that did not bring its text failed.
 fn failure(answer: &SessionAnswer) -> Unavailable {
     match answer {
@@ -2035,6 +2052,22 @@ pub struct Slots {
     pulses: HashMap<String, Pulse>,
     /// A frontend was attached at the last [`Slots::pump_pulses`].
     pulses_on: bool,
+    /// TASK-102: frontend item reads, see [`Slots::item_asks`].
+    item_asks: Option<mpsc::Receiver<ItemsAsk>>,
+    /// Sessions some frontend link watches.
+    watches: Watches,
+    /// Pulse pages of watched sessions, for the links.
+    live: broadcast::Sender<Arc<LivePage>>,
+    /// Item reads in flight by key: the read id (0 while it is being sent).
+    item_reads: HashMap<ReadKey, u64>,
+    /// Item reads in flight per agent conn.
+    item_load: HashMap<u64, usize>,
+    /// Item reads waiting for room at their agent.
+    item_queue: VecDeque<(ReadKey, Vec<oneshot::Sender<ItemsReply>>)>,
+    item_counters: ItemCounters,
+    /// The next report of the counters, and what the last one said.
+    items_report_at: Instant,
+    items_reported: [u64; 6],
     /// Session reads out to agents, by read id.
     reads: HashMap<u64, Pending>,
     /// Slots whose front message waits for its history's compression
@@ -2356,6 +2389,15 @@ impl Slots {
             front_links: Arc::default(),
             pulses: HashMap::new(),
             pulses_on: false,
+            item_asks: None,
+            watches: Watches::default(),
+            live: broadcast::channel(items::LIVE_PAGES).0,
+            item_reads: HashMap::new(),
+            item_load: HashMap::new(),
+            item_queue: VecDeque::new(),
+            item_counters: ItemCounters::default(),
+            items_report_at: Instant::now() + ITEMS_REPORT_EVERY,
+            items_reported: [0; 6],
             reads: HashMap::new(),
             compressing: HashSet::new(),
             mention_albums: HashMap::new(),
@@ -2601,6 +2643,30 @@ impl Slots {
         asks
     }
 
+    /// TASK-102: the channel frontend links ask for item pages through
+    /// ([`ItemsAsk`]); call before [`Self::run`]. Every ask is answered once.
+    pub fn item_asks(&mut self) -> mpsc::Sender<ItemsAsk> {
+        let (asks, asks_rx) = mpsc::channel(64);
+        self.item_asks = Some(asks_rx);
+        asks
+    }
+
+    /// TASK-102: the sessions frontend links watch; a watched session is
+    /// read by its pulse also when idle.
+    pub fn watches(&self) -> Watches {
+        self.watches.clone()
+    }
+
+    /// TASK-102: the pulse pages of watched sessions.
+    pub fn live_pages(&self) -> broadcast::Sender<Arc<LivePage>> {
+        self.live.clone()
+    }
+
+    /// TASK-102: how often the item read limits were hit.
+    pub fn item_counters(&self) -> ItemCounters {
+        self.item_counters.clone()
+    }
+
     /// TASK-101: frontend links attached now; while above zero a pulse
     /// reads working sessions ([`pulse`]). Each link counts itself up before
     /// it asks to attach and down when it ends.
@@ -2663,6 +2729,7 @@ impl Slots {
         let mut question_asks = self.question_asks.take();
         let mut transcript_asks = self.transcript_asks.take();
         let mut fleet_asks = self.fleet_asks.take();
+        let mut item_asks = self.item_asks.take();
         self.pump();
         self.publish_fleet();
         loop {
@@ -2691,6 +2758,12 @@ impl Slots {
                     None => std::future::pending().await,
                 }
             };
+            let item_ask = async {
+                match item_asks.as_mut() {
+                    Some(asks) => asks.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 Some(event) = agents.recv() => self.on_agent(event),
                 Some(post) = hooks.recv() => self.on_hook(&post),
@@ -2698,6 +2771,7 @@ impl Slots {
                 Some(ask) = question_ask => self.on_question_ask(ask),
                 Some(ask) = transcript_ask => self.on_transcript_ask(ask),
                 Some(ask) = fleet_ask => self.on_fleet_ask(ask),
+                Some(ask) = item_ask => self.on_items_ask(ask),
                 Some(control) = control.recv() => {
                     if control == Control::Stop {
                         break;
@@ -4221,6 +4295,19 @@ impl Slots {
             (Purpose::Pulse { session }, SessionAnswer::Items(page)) => {
                 self.on_pulse_page(&session, page);
             }
+            (Purpose::Items { key, waiters }, SessionAnswer::Items(page)) => {
+                let page = Arc::new(page);
+                for waiter in waiters {
+                    let _ = waiter.send(ItemsReply::Page(page.clone()));
+                }
+                self.item_done(&key);
+            }
+            (Purpose::Items { key, waiters }, SessionAnswer::Unsupported) => {
+                for waiter in waiters {
+                    let _ = waiter.send(ItemsReply::Failed(ReadError::Unsupported));
+                }
+                self.item_done(&key);
+            }
             (purpose, answer) => self.read_failed(purpose, failure(&answer)),
         }
     }
@@ -4286,6 +4373,21 @@ impl Slots {
                 self.history_ready(slot, message, None);
             }
             Purpose::Pulse { session } => self.pulse_failed(&session, why),
+            Purpose::Items { key, waiters } => {
+                let why = match why {
+                    Unavailable::NoAnswer => ReadError::NoAnswer,
+                    Unavailable::OldAgent => ReadError::Unsupported,
+                    Unavailable::LinkLost
+                    | Unavailable::Refused
+                    | Unavailable::Ended
+                    | Unavailable::NoAgent => ReadError::Unavailable,
+                    _ => ReadError::Failed,
+                };
+                for waiter in waiters {
+                    let _ = waiter.send(ItemsReply::Failed(why));
+                }
+                self.item_done(&key);
+            }
         }
     }
 
@@ -4319,18 +4421,25 @@ impl Slots {
             return;
         }
         let now = Instant::now();
+        // TASK-102: a watched session is read also when idle.
         let working: Vec<(String, u64)> = self
             .activity
             .iter()
             .filter(|(_, activity)| activity.working())
             .map(|(session, _)| session.clone())
+            .chain(self.watches.sessions())
+            .collect::<HashSet<String>>()
+            .into_iter()
             .filter(|session| {
                 self.current_slot(session).is_some() && self.registry.is_live_top_level(session)
             })
             .filter_map(|session| self.reader(&session).map(|conn| (session, conn)))
             .collect();
         for (session, pulse) in self.pulses.iter_mut() {
-            if !working.iter().any(|(busy, _)| busy == session) {
+            // A watched pulse that reads on has read the idle time: its next
+            // turn needs no catch-up (TASK-101 QA B2). An off pulse reads
+            // nothing: its next agent catches up first.
+            if pulse.off || !working.iter().any(|(busy, _)| busy == session) {
                 pulse.idle = true;
             }
         }
@@ -4363,8 +4472,12 @@ impl Slots {
             if pulse.off || pulse.reading.is_some() || now < pulse.next {
                 continue;
             }
-            // Lines the Telegram stream read are applied already.
-            let from = telegram.map_or(pulse.from, |at| pulse.from.max(at));
+            // Lines the Telegram stream read are applied already. Not for a
+            // watched session: its windows would get a gap at every jump.
+            let from = match telegram {
+                Some(at) if !self.watches.is_watched(&session) => pulse.from.max(at),
+                _ => pulse.from,
+            };
             pulse.from = from;
             let purpose = Purpose::Pulse {
                 session: session.clone(),
@@ -4380,6 +4493,15 @@ impl Slots {
     /// their results end, an interrupt note ends the turn as in the Telegram
     /// stream.
     fn on_pulse_page(&mut self, session: &str, page: transcript::ItemPage) {
+        // TASK-102: first, so a page read before the session ended still
+        // reaches the windows. Nobody listening is fine.
+        if self.watches.is_watched(session) && !page.missing && (page.to > page.from || page.reset)
+        {
+            let _ = self.live.send(Arc::new(LivePage {
+                session: session.to_owned(),
+                page: page.clone(),
+            }));
+        }
         let now = Instant::now();
         let every = self.options.stream_every;
         let current =
@@ -4430,6 +4552,173 @@ impl Slots {
             self.prompts.quiet(session);
             self.sync_waiting(session);
         }
+    }
+
+    /// TASK-102: one items page for a frontend window. Equal reads in flight
+    /// or waiting are one read; an agent conn gets at most
+    /// [`MAX_AGENT_ITEM_READS`], the rest waits in the hub
+    /// ([`Self::pump_item_reads`]).
+    fn on_items_ask(&mut self, ask: ItemsAsk) {
+        let fail = |ask: ItemsAsk, why: ReadError| {
+            let _ = ask.reply.send(ItemsReply::Failed(why));
+        };
+        let Some(entry) = self.registry.sessions.get(&ask.session) else {
+            return fail(ask, ReadError::Unknown);
+        };
+        let visible = entry
+            .slot
+            .is_some_and(|slot| fleet::sees(ask.viewer, u32::try_from(slot.0).ok()));
+        if !visible {
+            return fail(ask, ReadError::Unknown);
+        }
+        if ask.at == transcript::PageAt::Other {
+            return fail(ask, ReadError::Unsupported);
+        }
+        if ask.watch && (!matches!(entry.kind, SessionKind::TopLevel) || ask.agent.is_some()) {
+            return fail(ask, ReadError::NotLive);
+        }
+        let conn = self
+            .current_slot(&ask.session)
+            .and_then(|_| self.reader(&ask.session))
+            .or_else(|| self.folder_reader(entry));
+        let Some(conn) = conn else {
+            return fail(ask, ReadError::Unavailable);
+        };
+        let key = ReadKey {
+            conn,
+            session: ask.session,
+            agent: ask.agent,
+            at: ask.at,
+        };
+        let reply = ask.reply;
+        let in_flight = self
+            .item_reads
+            .get(&key)
+            .and_then(|read_id| self.reads.get_mut(read_id));
+        if let Some(Pending {
+            purpose: Purpose::Items { waiters, .. },
+            ..
+        }) = in_flight
+        {
+            waiters.push(reply);
+            ItemCounters::hit(&self.item_counters.merged);
+            return;
+        }
+        if let Some((_, waiters)) = self
+            .item_queue
+            .iter_mut()
+            .find(|(queued, _)| *queued == key)
+        {
+            waiters.push(reply);
+            ItemCounters::hit(&self.item_counters.merged);
+            return;
+        }
+        if self.item_load.get(&conn).copied().unwrap_or(0) < MAX_AGENT_ITEM_READS {
+            return self.start_item_read(key, vec![reply]);
+        }
+        if self.item_queue.len() >= MAX_QUEUED_ITEM_READS {
+            ItemCounters::hit(&self.item_counters.queue_full);
+            let _ = reply.send(ItemsReply::Failed(ReadError::Busy));
+            return;
+        }
+        ItemCounters::hit(&self.item_counters.agent_queued);
+        self.item_queue.push_back((key, vec![reply]));
+    }
+
+    /// Sends item read `key` to its agent. Counted before the send: a send
+    /// that fails at once answers the waiters and uncounts it
+    /// ([`Self::item_done`]). Never starts queued reads.
+    fn start_item_read(&mut self, key: ReadKey, waiters: Vec<oneshot::Sender<ItemsReply>>) {
+        *self.item_load.entry(key.conn).or_default() += 1;
+        self.item_reads.insert(key.clone(), 0);
+        let ask = match (&key.agent, key.at) {
+            (None, transcript::PageAt::From { from }) => SessionAsk::Items { from },
+            (agent, at) => SessionAsk::ItemsAt {
+                agent_id: agent.clone(),
+                at,
+            },
+        };
+        let (conn, session) = (key.conn, key.session.clone());
+        let purpose = Purpose::Items {
+            key: key.clone(),
+            waiters,
+        };
+        if let Some(read_id) = self.ask_read(conn, &session, ask, purpose)
+            && let Some(sent) = self.item_reads.get_mut(&key)
+        {
+            *sent = read_id;
+        }
+    }
+
+    /// Item read `key` is over. Only a read still counted is uncounted, so a
+    /// second call changes nothing.
+    fn item_done(&mut self, key: &ReadKey) {
+        if self.item_reads.remove(key).is_none() {
+            return;
+        }
+        if let Some(load) = self.item_load.get_mut(&key.conn) {
+            *load = load.saturating_sub(1);
+            if *load == 0 {
+                self.item_load.remove(&key.conn);
+            }
+        }
+    }
+
+    /// Waiting item reads of agents that are gone fail; the others start
+    /// while their agent has room.
+    fn pump_item_reads(&mut self) {
+        if self.item_queue.is_empty() {
+            return;
+        }
+        let queue = std::mem::take(&mut self.item_queue);
+        for (key, waiters) in queue {
+            let open = self
+                .conns
+                .get(&key.conn)
+                .is_some_and(|bound| !bound.leaving);
+            if open {
+                self.item_queue.push_back((key, waiters));
+            } else {
+                for waiter in waiters {
+                    let _ = waiter.send(ItemsReply::Failed(ReadError::Unavailable));
+                }
+            }
+        }
+        // Each turn takes one read out of the queue.
+        while let Some(at) = self.item_queue.iter().position(|(key, _)| {
+            self.item_load.get(&key.conn).copied().unwrap_or(0) < MAX_AGENT_ITEM_READS
+        }) {
+            let Some((key, waiters)) = self.item_queue.remove(at) else {
+                break;
+            };
+            self.start_item_read(key, waiters);
+        }
+    }
+
+    /// Once an hour, when they changed: how often the item read limits were
+    /// hit (Resolved Q3). Only numbers.
+    fn report_items(&mut self, now: Instant) {
+        if now < self.items_report_at {
+            return;
+        }
+        self.items_report_at = now + ITEMS_REPORT_EVERY;
+        let counts = self.item_counters.view();
+        if counts == self.items_reported {
+            return;
+        }
+        self.items_reported = counts;
+        let [
+            link_busy,
+            watch_refused,
+            agent_queued,
+            queue_full,
+            lagged,
+            merged,
+        ] = counts;
+        info!(
+            link_busy,
+            watch_refused, agent_queued, queue_full, lagged, merged, "frontend item reads"
+        );
     }
 
     /// A pulse read of `session` that brought no page: a passing miss reads
@@ -15341,6 +15630,7 @@ impl Slots {
             self.menu_later.clear();
             self.next_retry = now + self.options.retry_every;
         }
+        self.report_items(now);
         self.check_candidates();
         self.retry_bodies();
         self.check_compactions(now);
@@ -15857,6 +16147,7 @@ impl Slots {
         self.send_question_edits();
         self.pump_streams();
         self.pump_pulses();
+        self.pump_item_reads();
         self.warn_outdated();
         self.pump_updates();
         self.pump_status();
@@ -42278,5 +42569,525 @@ again"
         activity.tool_start("fresh", "Bash: y");
         activity.tool_start("recent", "Bash: z");
         assert_eq!(activity.running().count(), 0);
+    }
+
+    // TASK-102: frontend item reads and watched sessions.
+
+    fn items_ask(
+        session: &str,
+        agent: Option<&str>,
+        at: transcript::PageAt,
+        watch: bool,
+    ) -> (ItemsAsk, oneshot::Receiver<ItemsReply>) {
+        let (reply, rx) = oneshot::channel();
+        let ask = ItemsAsk {
+            session: session.into(),
+            agent: agent.map(str::to_owned),
+            at,
+            viewer: fleet::Viewer::Owner,
+            watch,
+            reply,
+        };
+        (ask, rx)
+    }
+
+    fn from(from: u64) -> transcript::PageAt {
+        transcript::PageAt::From { from }
+    }
+
+    fn items_page(from: u64, to: u64) -> transcript::ItemPage {
+        transcript::ItemPage {
+            from,
+            to,
+            ..transcript::ItemPage::default()
+        }
+    }
+
+    /// Every items read waiting in `from_hub`, both kinds.
+    fn item_reads_sent(from_hub: &mut mpsc::Receiver<HubMsg>) -> Vec<(u64, SessionAsk)> {
+        let mut sent = Vec::new();
+        while let Ok(msg) = from_hub.try_recv() {
+            if let HubMsg::SessionRead { read_id, ask, .. } = msg
+                && matches!(ask, SessionAsk::Items { .. } | SessionAsk::ItemsAt { .. })
+            {
+                sent.push((read_id, ask));
+            }
+        }
+        sent
+    }
+
+    fn failed(rx: &mut oneshot::Receiver<ItemsReply>) -> Option<ReadError> {
+        match rx.try_recv() {
+            Ok(ItemsReply::Failed(why)) => Some(why),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_item_reads_merge() {
+        let dir = TempDir::new("slots-items-merge");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        slots.on_hook(&start(A, 10));
+        let mut from_hub = connect_reader(&mut slots, 1, A);
+        let (first, mut first_rx) = items_ask(A, None, from(0), false);
+        let (second, mut second_rx) = items_ask(A, None, from(0), false);
+        slots.on_items_ask(first);
+        slots.on_items_ask(second);
+        let sent = item_reads_sent(&mut from_hub);
+        let [(read_id, SessionAsk::Items { from: 0 })] = sent[..] else {
+            panic!("one read: {sent:?}");
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(items_page(0, 10)));
+        let (Ok(ItemsReply::Page(one)), Ok(ItemsReply::Page(two))) =
+            (first_rx.try_recv(), second_rx.try_recv())
+        else {
+            panic!("both pages");
+        };
+        assert!(Arc::ptr_eq(&one, &two), "one page for both");
+        assert_eq!(slots.item_counters.view()[5], 1, "merged");
+        assert!(slots.item_reads.is_empty() && slots.item_load.is_empty());
+
+        // Another place is another read.
+        let (first, _first_rx) = items_ask(A, None, from(0), false);
+        let (back, _back_rx) = items_ask(A, None, transcript::PageAt::Before { to: None }, false);
+        slots.on_items_ask(first);
+        slots.on_items_ask(back);
+        assert_eq!(item_reads_sent(&mut from_hub).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn item_reads_per_agent_are_bounded() {
+        let dir = TempDir::new("slots-items-bounded");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        slots.on_hook(&start(A, 10));
+        let mut from_hub = connect_reader(&mut slots, 1, A);
+        let mut replies = Vec::new();
+        for at in [0, 10, 20] {
+            let (ask, rx) = items_ask(A, None, from(at), false);
+            slots.on_items_ask(ask);
+            replies.push(rx);
+        }
+        let sent = item_reads_sent(&mut from_hub);
+        assert_eq!(sent.len(), MAX_AGENT_ITEM_READS);
+        assert_eq!(slots.item_queue.len(), 1);
+        assert_eq!(slots.item_counters.view()[2], 1, "queued");
+        // An answer makes room; the pump starts the waiting read.
+        slots.on_session_answer(1, sent[0].0, SessionAnswer::Items(items_page(0, 10)));
+        assert!(
+            item_reads_sent(&mut from_hub).is_empty(),
+            "not from the answer"
+        );
+        slots.pump_item_reads();
+        let next = item_reads_sent(&mut from_hub);
+        assert!(
+            matches!(next[..], [(_, SessionAsk::Items { from: 20 })]),
+            "{next:?}"
+        );
+        assert!(slots.item_queue.is_empty());
+
+        // The hub's queue is full: busy.
+        for n in 0..MAX_QUEUED_ITEM_READS as u64 {
+            let (ask, rx) = items_ask(A, None, from(1_000 + n), false);
+            slots.on_items_ask(ask);
+            replies.push(rx);
+        }
+        assert_eq!(slots.item_queue.len(), MAX_QUEUED_ITEM_READS);
+        let (ask, mut busy) = items_ask(A, None, from(99_999), false);
+        slots.on_items_ask(ask);
+        assert_eq!(failed(&mut busy), Some(ReadError::Busy));
+        assert_eq!(slots.item_counters.view()[3], 1, "queue full");
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_keeps_the_load_count() {
+        let dir = TempDir::new("slots-items-failed-send");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        slots.on_hook(&start(A, 10));
+        // The agent's link queue is gone: every send fails at once.
+        drop(connect_reader(&mut slots, 1, A));
+        for n in 0..MAX_QUEUED_ITEM_READS as u64 {
+            let (ask, mut rx) = items_ask(A, None, from(n * 10), false);
+            slots.on_items_ask(ask);
+            assert_eq!(failed(&mut rx), Some(ReadError::Unavailable), "read {n}");
+        }
+        assert!(slots.item_load.is_empty() && slots.item_reads.is_empty());
+        assert!(slots.item_queue.is_empty());
+
+        // A link that closes with 2 reads out and 3 waiting.
+        let _from_hub = connect_reader(&mut slots, 2, A);
+        let mut replies = Vec::new();
+        for n in 0..5 {
+            let (ask, rx) = items_ask(A, None, from(n * 10), false);
+            slots.on_items_ask(ask);
+            replies.push(rx);
+        }
+        assert_eq!(slots.item_queue.len(), 3);
+        slots.on_agent(AgentEvent::Disconnected { conn: 2 });
+        slots.pump();
+        for rx in &mut replies {
+            assert_eq!(failed(rx), Some(ReadError::Unavailable));
+        }
+        assert!(slots.item_load.is_empty() && slots.item_queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_item_read_merges_with_a_waiting_one() {
+        let dir = TempDir::new("slots-items-merge-queued");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        slots.on_hook(&start(A, 10));
+        let mut from_hub = connect_reader(&mut slots, 1, A);
+        let mut busy = Vec::new();
+        for at in [0, 10] {
+            let (ask, rx) = items_ask(A, None, from(at), false);
+            slots.on_items_ask(ask);
+            busy.push(rx);
+        }
+        let sent = item_reads_sent(&mut from_hub);
+        assert_eq!(sent.len(), MAX_AGENT_ITEM_READS);
+        // Two equal asks while the agent is full: one waiting read.
+        let (first, mut first_rx) = items_ask(A, None, from(20), false);
+        let (second, mut second_rx) = items_ask(A, None, from(20), false);
+        slots.on_items_ask(first);
+        slots.on_items_ask(second);
+        assert_eq!(slots.item_queue.len(), 1);
+        assert_eq!(slots.item_queue[0].1.len(), 2, "both wait on it");
+        assert_eq!(slots.item_counters.view()[5], 1, "merged");
+        slots.on_session_answer(1, sent[0].0, SessionAnswer::Items(items_page(0, 10)));
+        slots.pump_item_reads();
+        let next = item_reads_sent(&mut from_hub);
+        let [(read_id, SessionAsk::Items { from: 20 })] = next[..] else {
+            panic!("one read: {next:?}");
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(items_page(20, 30)));
+        let (Ok(ItemsReply::Page(one)), Ok(ItemsReply::Page(two))) =
+            (first_rx.try_recv(), second_rx.try_recv())
+        else {
+            panic!("both pages");
+        };
+        assert!(Arc::ptr_eq(&one, &two), "one page for both");
+    }
+
+    #[tokio::test]
+    async fn waiting_item_reads_of_a_leaving_agent_are_unavailable() {
+        let dir = TempDir::new("slots-items-leaving");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        slots.on_hook(&start(A, 10));
+        let mut from_hub = connect_reader(&mut slots, 1, A);
+        let mut replies = Vec::new();
+        for at in [0, 10, 20, 30] {
+            let (ask, rx) = items_ask(A, None, from(at), false);
+            slots.on_items_ask(ask);
+            replies.push(rx);
+        }
+        assert_eq!(item_reads_sent(&mut from_hub).len(), MAX_AGENT_ITEM_READS);
+        assert_eq!(slots.item_queue.len(), 2);
+        // The agent leaves (a TASK-040 swap) but its link is still open.
+        slots.conns.get_mut(&1).unwrap().leaving = true;
+        slots.pump_item_reads();
+        assert!(slots.item_queue.is_empty());
+        for rx in &mut replies[2..] {
+            assert_eq!(failed(rx), Some(ReadError::Unavailable));
+        }
+        assert!(item_reads_sent(&mut from_hub).is_empty(), "none started");
+    }
+
+    #[tokio::test]
+    async fn item_counters_are_reported_once_an_hour_when_they_changed() {
+        let dir = TempDir::new("slots-items-report");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let due = slots.items_report_at;
+        ItemCounters::hit(&slots.item_counters.merged);
+        // Not due yet: nothing reported.
+        slots.report_items(due - Duration::from_secs(1));
+        assert_eq!(slots.items_reported, [0; 6]);
+        assert_eq!(slots.items_report_at, due);
+        // Due: reported, next one an hour later.
+        slots.report_items(due);
+        assert_eq!(slots.items_reported, slots.item_counters.view());
+        assert_eq!(slots.items_reported[5], 1);
+        assert_eq!(slots.items_report_at, due + ITEMS_REPORT_EVERY);
+        // Due again, nothing changed: the same numbers, the next hour set.
+        let later = due + ITEMS_REPORT_EVERY;
+        slots.report_items(later);
+        assert_eq!(slots.items_reported[5], 1);
+        assert_eq!(slots.items_report_at, later + ITEMS_REPORT_EVERY);
+        // A change shows at the next due time only.
+        ItemCounters::hit(&slots.item_counters.lagged);
+        slots.report_items(later + Duration::from_secs(1));
+        assert_eq!(slots.items_reported[4], 0);
+        slots.report_items(later + ITEMS_REPORT_EVERY);
+        assert_eq!(slots.items_reported[4], 1);
+    }
+
+    /// I4 (TASK-102 review): a working session whose pulse is off is idle to
+    /// the pulse, so the agent that comes next catches up first and a note of
+    /// the time nobody read does not end the turn.
+    #[tokio::test]
+    async fn a_pulse_that_was_off_catches_up_on_its_next_agent() {
+        let dir = TempDir::new("slots-pulse-off");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let links = slots.front_links();
+        let mut from_hub = caught_up_pulse(&mut slots, &links);
+        slots.pulses.get_mut(A).unwrap().next = Instant::now();
+        slots.pump_pulses();
+        let [read_id] = items_reads(&mut from_hub)[..] else {
+            panic!("one items read");
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Unsupported);
+        assert!(slots.pulses[A].off, "this agent cannot read items");
+        // Off reads as idle: each pump starts the pulse's turn anew.
+        slots.pump_pulses();
+        assert!(slots.pulses[A].catching_up && slots.activity[A].in_turn());
+        assert!(items_reads(&mut from_hub).is_empty());
+        // The next agent of the session reads; the note it finds is old.
+        let mut from_next = connect_reader(&mut slots, 2, A);
+        slots.pump_pulses();
+        assert!(!slots.pulses[A].off && slots.pulses[A].catching_up);
+        let [read_id] = items_reads(&mut from_next)[..] else {
+            panic!("one items read");
+        };
+        let page = transcript::ItemPage {
+            from: 100,
+            to: 200,
+            items: vec![pulse_note(150)],
+            ..transcript::ItemPage::default()
+        };
+        slots.on_session_answer(2, read_id, SessionAnswer::Items(page));
+        assert!(slots.activity[A].in_turn(), "the old note did not end it");
+        assert!(!slots.pulses[A].catching_up);
+    }
+
+    #[tokio::test]
+    async fn item_reads_go_to_the_agent_that_can_read_them() {
+        const N: &str = "eeeeeeee-0000-4000-8000-000000000005";
+        let dir = TempDir::new("slots-items-route");
+        let file_a = parent_file(&dir, A, ENDED_JSONL);
+        let mut slots = stalled_slots(&dir, options());
+        slots.on_hook(&start_in(A, 10, &file_a));
+        let mut from_a = connect_reader(&mut slots, 1, A);
+        // Forward on the main transcript is the 100 read, the rest `items_at`.
+        let (ask, _rx) = items_ask(A, None, from(5), false);
+        slots.on_items_ask(ask);
+        let (ask, _rx) = items_ask(A, None, transcript::PageAt::Before { to: None }, false);
+        slots.on_items_ask(ask);
+        let sent = item_reads_sent(&mut from_a);
+        assert!(matches!(sent[0].1, SessionAsk::Items { from: 5 }));
+        assert_eq!(
+            sent[1].1,
+            SessionAsk::ItemsAt {
+                agent_id: None,
+                at: transcript::PageAt::Before { to: None }
+            }
+        );
+        // An agent that cannot: `unsupported`, not `failed`.
+        slots.on_session_answer(1, sent[0].0, SessionAnswer::Unsupported);
+        slots.on_session_answer(1, sent[1].0, SessionAnswer::Unsupported);
+        let (ask, mut rx) = items_ask(A, Some("a0000000000000002"), from(0), false);
+        slots.on_items_ask(ask);
+        let sent = item_reads_sent(&mut from_a);
+        assert_eq!(
+            sent[0].1,
+            SessionAsk::ItemsAt {
+                agent_id: Some("a0000000000000002".into()),
+                at: from(0)
+            }
+        );
+        slots.on_session_answer(1, sent[0].0, SessionAnswer::Unsupported);
+        assert_eq!(failed(&mut rx), Some(ReadError::Unsupported));
+
+        // Unknown, or not visible to the viewer: one answer.
+        let (ask, mut rx) = items_ask("ffffffff-0000-4000-8000-00000000000f", None, from(0), false);
+        slots.on_items_ask(ask);
+        assert_eq!(failed(&mut rx), Some(ReadError::Unknown));
+        let (mut ask, mut rx) = items_ask(A, None, from(0), false);
+        ask.viewer = fleet::Viewer::Member;
+        slots.on_items_ask(ask);
+        assert_eq!(failed(&mut rx), Some(ReadError::Unknown));
+        let (ask, mut rx) = items_ask(A, None, transcript::PageAt::Other, false);
+        slots.on_items_ask(ask);
+        assert_eq!(failed(&mut rx), Some(ReadError::Unsupported));
+
+        // A ended: B in its slot reads it; a nested run of B too.
+        slots.on_hook(&end(A, 10));
+        slots.on_hook(&start_in(B, 20, &parent_file(&dir, B, "")));
+        let mut from_b = connect_reader_as(&mut slots, 2, reads_register(B, Some(20)));
+        let (ask, _rx) = items_ask(A, None, from(0), false);
+        slots.on_items_ask(ask);
+        assert_eq!(asked_about(&mut from_b).as_deref(), Some(A));
+        slots.on_hook(&hook(
+            N,
+            HookEvent::SessionStart {
+                source: Some("startup".into()),
+                claude_pid: Some(30),
+                parent_claude_pid: Some(20),
+            },
+        ));
+        assert!(matches!(
+            slots.registry.sessions[N].kind,
+            SessionKind::Nested { .. }
+        ));
+        let (ask, _rx) = items_ask(N, None, from(0), false);
+        slots.on_items_ask(ask);
+        assert_eq!(asked_about(&mut from_b).as_deref(), Some(N));
+        // Neither is watchable.
+        let (ask, mut rx) = items_ask(N, None, from(0), true);
+        slots.on_items_ask(ask);
+        assert_eq!(failed(&mut rx), Some(ReadError::NotLive));
+        let (ask, mut rx) = items_ask(B, Some("a0000000000000002"), from(0), true);
+        slots.on_items_ask(ask);
+        assert_eq!(failed(&mut rx), Some(ReadError::NotLive));
+        assert!(from_b.try_recv().is_err(), "no read for them");
+        // Nobody of the folder runs: unavailable.
+        slots.on_hook(&end(B, 20));
+        let (ask, mut rx) = items_ask(A, None, from(0), false);
+        slots.on_items_ask(ask);
+        assert_eq!(failed(&mut rx), Some(ReadError::Unavailable));
+        assert!(from_a.try_recv().is_err());
+    }
+
+    /// `A` idle with an agent that reads and a frontend attached.
+    fn idle_watchable(slots: &mut Slots) -> mpsc::Receiver<HubMsg> {
+        slots.on_hook(&start(A, 10));
+        let from_hub = connect_reader(slots, 1, A);
+        slots.front_links.store(1, Ordering::Relaxed);
+        from_hub
+    }
+
+    #[tokio::test]
+    async fn a_watched_idle_session_is_read_and_its_pages_go_live() {
+        let dir = TempDir::new("slots-items-watched-idle");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let mut from_hub = idle_watchable(&mut slots);
+        let mut live = slots.live.subscribe();
+        slots.pump_pulses();
+        assert!(items_reads(&mut from_hub).is_empty(), "idle, not watched");
+
+        let guard = slots.watches.watch(A);
+        slots.pump_pulses();
+        let [read_id] = items_reads(&mut from_hub)[..] else {
+            panic!("one read");
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(items_page(0, 100)));
+        let page = live.try_recv().expect("a live page");
+        assert_eq!((page.session.as_str(), page.page.to), (A, 100));
+        // Nothing new, or no file: nothing published.
+        for page in [items_page(100, 100), {
+            let mut missing = items_page(100, 100);
+            missing.missing = true;
+            missing
+        }] {
+            slots.pulses.get_mut(A).unwrap().next = Instant::now();
+            slots.pump_pulses();
+            let [read_id] = items_reads(&mut from_hub)[..] else {
+                panic!("one read");
+            };
+            slots.on_session_answer(1, read_id, SessionAnswer::Items(page));
+        }
+        assert!(live.try_recv().is_err());
+        assert!(!slots.pulses[A].idle, "read through the idle time");
+
+        // Not watched: idle again, no reads, and a working session's pages
+        // stay in the hub.
+        drop(guard);
+        slots.pulses.get_mut(A).unwrap().next = Instant::now();
+        slots.pump_pulses();
+        assert!(items_reads(&mut from_hub).is_empty());
+        assert!(slots.pulses[A].idle);
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        slots.pulses.get_mut(A).unwrap().next = Instant::now();
+        slots.pump_pulses();
+        let [read_id] = items_reads(&mut from_hub)[..] else {
+            panic!("one read");
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(items_page(100, 200)));
+        assert!(live.try_recv().is_err());
+    }
+
+    /// C4: the page of a read asked before `SessionEnd` still goes live.
+    #[tokio::test]
+    async fn a_page_read_before_the_end_reaches_the_watchers() {
+        let dir = TempDir::new("slots-items-end");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let mut from_hub = idle_watchable(&mut slots);
+        let mut live = slots.live.subscribe();
+        let _guard = slots.watches.watch(A);
+        slots.pump_pulses();
+        let [read_id] = items_reads(&mut from_hub)[..] else {
+            panic!("one read");
+        };
+        slots.on_hook(&end(A, 10));
+        slots.pump();
+        assert!(!slots.pulses.contains_key(A), "the pulse is gone");
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(items_page(0, 300)));
+        assert_eq!(live.try_recv().expect("the last page").page.to, 300);
+    }
+
+    #[tokio::test]
+    async fn a_watched_pulse_does_not_jump_to_telegram() {
+        let dir = TempDir::new("slots-items-no-jump");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let links = slots.front_links();
+        let mut from_hub = caught_up_pulse(&mut slots, &links);
+        slots
+            .streams
+            .insert(A.into(), stream::Live::new(Some(5_000), Vec::new()));
+        let guard = slots.watches.watch(A);
+        let asked = |slots: &mut Slots, from_hub: &mut mpsc::Receiver<HubMsg>| {
+            slots.pulses.get_mut(A).unwrap().next = Instant::now();
+            slots.pump_pulses();
+            let sent = item_reads_sent(from_hub);
+            let [(read_id, SessionAsk::Items { from })] = sent[..] else {
+                panic!("one read: {sent:?}");
+            };
+            (read_id, from)
+        };
+        let (read_id, at) = asked(&mut slots, &mut from_hub);
+        assert_eq!(at, 100, "its own cursor");
+        let note = transcript::ItemPage {
+            from: 100,
+            to: 200,
+            items: vec![pulse_note(120)],
+            ..transcript::ItemPage::default()
+        };
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(note.clone()));
+        assert!(!slots.activity[A].in_turn(), "the note ended the turn");
+        // The same note read again changes nothing.
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        slots.pulses.get_mut(A).unwrap().from = 100;
+        let (read_id, _) = asked(&mut slots, &mut from_hub);
+        slots.on_session_answer(1, read_id, SessionAnswer::Items(note));
+        assert!(slots.activity[A].in_turn());
+        // Not watched: the pulse skips what Telegram read.
+        drop(guard);
+        let (_, at) = asked(&mut slots, &mut from_hub);
+        assert_eq!(at, 5_000);
+    }
+
+    /// TASK-101 QA B2: a watched session's pulse read the idle time, so an
+    /// Esc right at the start of the next turn ends it.
+    #[tokio::test]
+    async fn a_watched_session_takes_an_early_interrupt() {
+        let dir = TempDir::new("slots-items-early-esc");
+        let (_fake, mut slots) = live_slots(&dir, options());
+        let _fleet = slots.fleet_asks();
+        let links = slots.front_links();
+        let mut from_hub = caught_up_pulse(&mut slots, &links);
+        let _guard = slots.watches.watch(A);
+        slots.on_hook(&stop(A, None));
+        pulse_read(&mut slots, &mut from_hub, (100, 100), Vec::new(), false);
+        assert!(!slots.pulses[A].idle);
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        pulse_read(
+            &mut slots,
+            &mut from_hub,
+            (100, 200),
+            vec![pulse_user(100), pulse_note(150)],
+            false,
+        );
+        assert!(!slots.activity[A].in_turn(), "the first read took the Esc");
     }
 }

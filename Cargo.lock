@@ -250,6 +250,15 @@ dependencies = [
 name = "cctg-front"
 version = "0.1.0"
 dependencies = [
+ "cctg-items",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cctg-items"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
 ]
@@ -1879,6 +1888,7 @@ dependencies = [
 name = "transcript"
 version = "0.1.0"
 dependencies = [
+ "cctg-items",
  "serde",
  "serde_json",
  "unicode-segmentation",

@@ -769,3 +769,18 @@ fn items_equal_line_items_at_computed_offsets() {
         }
     }
 }
+
+#[test]
+fn an_interrupt_is_an_interrupted_notice() {
+    let interrupt = STREAM
+        .lines()
+        .find(|line| line.contains("[Request interrupted by user]"))
+        .unwrap();
+    assert_eq!(
+        only(interrupt),
+        ItemBody::Notice {
+            kind: NoticeKind::Interrupted,
+            text: "[Request interrupted by user]".to_owned(),
+        }
+    );
+}

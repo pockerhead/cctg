@@ -3,7 +3,7 @@
 //! `session_read` and gets `session_answer`s: a rendered `/brief` or `/full`,
 //! the first ai-title, the `Agent` calls of the transcript, the finished
 //! text of a subagent block, or a page of the transcript's neutral items
-//! (TASK-100).
+//! (TASK-100), also backwards and of a subagent file (TASK-102).
 //!
 //! Only files of the agent's own project folder are opened
 //! ([`tail::OwnProject`]: the `projects/<project>` folder of its claude
@@ -80,6 +80,18 @@ pub fn answer(
             session_id,
             from,
         ))],
+        SessionAsk::ItemsAt {
+            at: transcript::PageAt::Other,
+            ..
+        } => vec![SessionAnswer::Unsupported],
+        SessionAsk::ItemsAt { agent_id, at } => {
+            vec![SessionAnswer::Items(crate::tail::read_items_at(
+                Some(project),
+                session_id,
+                agent_id.as_deref(),
+                at,
+            ))]
+        }
         SessionAsk::Subagent {
             agent_id,
             agent_type,
@@ -836,5 +848,50 @@ mod tests {
             answer(None, OTHER, SessionAsk::Items { from: 0 }),
             [SessionAnswer::Refused]
         );
+    }
+
+    #[test]
+    fn items_back_and_of_a_subagent_are_served_and_others_are_missing() {
+        let dir = TempDir::new("reads-items-at");
+        transcript(&dir, SESSION, PARENT);
+        subagent_files(&dir, SESSION);
+        let items_at = |session: &str, agent_id: Option<&str>, at| {
+            let read = SessionAsk::ItemsAt {
+                agent_id: agent_id.map(str::to_owned),
+                at,
+            };
+            match &ask(&dir, session, read)[..] {
+                [SessionAnswer::Items(page)] => page.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let end = transcript::PageAt::Before { to: None };
+        let back = items_at(SESSION, None, end);
+        assert!(!back.missing && !back.more && back.from == 0);
+        assert_eq!(back.items, transcript::claude::items(PARENT));
+        let agent = items_at(SESSION, Some(AGENT), transcript::PageAt::From { from: 0 });
+        assert!(!agent.missing && !agent.items.is_empty());
+        assert_eq!(agent.items, transcript::claude::items(SUBAGENT));
+        // A session of another project folder.
+        let foreign = root(&dir).join("C--other");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join(format!("{OTHER}.jsonl")), PARENT).unwrap();
+        assert!(items_at(OTHER, None, end).missing);
+        assert!(items_at(OTHER, Some(AGENT), end).missing);
+        // A direction of a newer hub, and no own folder.
+        let sideways = SessionAsk::ItemsAt {
+            agent_id: None,
+            at: transcript::PageAt::Other,
+        };
+        assert_eq!(
+            ask(&dir, SESSION, sideways.clone()),
+            [SessionAnswer::Unsupported]
+        );
+        assert_eq!(answer(None, SESSION, sideways), [SessionAnswer::Refused]);
+        let at = SessionAsk::ItemsAt {
+            agent_id: None,
+            at: end,
+        };
+        assert_eq!(answer(None, SESSION, at), [SessionAnswer::Refused]);
     }
 }

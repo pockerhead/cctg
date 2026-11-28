@@ -1,8 +1,10 @@
 //! The frames of the frontend link (TASK-101).
 
 use cctg_front::fleet::{self, Cursor, Event, Resync, SlotPhase, SlotView, Snapshot};
+use cctg_front::item::{Item, ItemBody, ItemPage, PageAt};
 use cctg_front::proto::{
-    self, Bye, ClientInfo, DeviceView, ErrorCode, FrameError, FrontMsg, HubFrontMsg, Role,
+    self, Bye, ClientInfo, DeviceView, ErrorCode, FrameError, FrontMsg, HubFrontMsg, ReadError,
+    Role,
 };
 
 fn cursor() -> Cursor {
@@ -257,4 +259,184 @@ fn via_names_a_frontend() {
     let json = serde_json::to_string(&via).unwrap();
     assert_eq!(json, r#"{"frontend":{"frontend":"0a1b2c3d"}}"#);
     assert_eq!(serde_json::from_str::<fleet::Via>(&json).unwrap(), via);
+}
+
+// TASK-102: the transcript frames.
+
+fn page() -> ItemPage {
+    ItemPage {
+        from: 10,
+        to: 99,
+        items: vec![Item {
+            offset: 10,
+            index: 0,
+            at: Some("2026-01-01T00:00:00Z".into()),
+            body: ItemBody::AgentText {
+                text: "hello".into(),
+                answer: Some(true),
+            },
+        }],
+        more: true,
+        reset: false,
+        missing: false,
+    }
+}
+
+fn item_up_frames() -> Vec<FrontMsg> {
+    let read = |agent: Option<&str>, at| FrontMsg::ReadItems {
+        req: 7,
+        session: "s-1".into(),
+        agent: agent.map(str::to_owned),
+        at,
+    };
+    vec![
+        read(None, PageAt::From { from: 0 }),
+        read(Some("a0000000000000002"), PageAt::From { from: 42 }),
+        read(None, PageAt::Before { to: None }),
+        read(Some("a0000000000000002"), PageAt::Before { to: Some(42) }),
+        FrontMsg::Watch {
+            session: "s-1".into(),
+            from: 0,
+        },
+        FrontMsg::Watch {
+            session: "s-1".into(),
+            from: 99,
+        },
+        FrontMsg::Unwatch {
+            session: "s-1".into(),
+        },
+    ]
+}
+
+fn item_hub_frames() -> Vec<HubFrontMsg> {
+    vec![
+        HubFrontMsg::Items {
+            req: 7,
+            page: page(),
+        },
+        HubFrontMsg::ItemsFailed {
+            req: 7,
+            why: ReadError::Busy,
+        },
+        HubFrontMsg::Live {
+            session: "s-1".into(),
+            page: page(),
+        },
+        HubFrontMsg::WatchEnded {
+            session: "s-1".into(),
+            why: ReadError::NotLive,
+        },
+    ]
+}
+
+#[test]
+fn every_transcript_frame_round_trips() {
+    for frame in item_up_frames() {
+        assert_eq!(proto::decode_up(&proto::encode(&frame)), Ok(frame));
+    }
+    for frame in item_hub_frames() {
+        assert_eq!(proto::decode_hub(&proto::encode(&frame)), Ok(frame));
+    }
+}
+
+#[test]
+fn transcript_frames_have_their_wire_names() {
+    let read = proto::encode(&FrontMsg::ReadItems {
+        req: 3,
+        session: "s".into(),
+        agent: None,
+        at: PageAt::Before { to: Some(5) },
+    });
+    let value: serde_json::Value = serde_json::from_slice(&read).unwrap();
+    assert_eq!(value["type"], "read_items");
+    assert_eq!(value["at"], serde_json::json!({"dir": "before", "to": 5}));
+    assert_eq!(proto::CAP_ITEMS, "items");
+}
+
+#[test]
+fn transcript_frames_take_their_defaults() {
+    assert_eq!(
+        proto::decode_up(br#"{"v":1,"type":"watch","session":"s"}"#),
+        Ok(FrontMsg::Watch {
+            session: "s".into(),
+            from: 0,
+        })
+    );
+    assert_eq!(
+        proto::decode_up(
+            br#"{"v":1,"type":"read_items","req":1,"session":"s","at":{"dir":"before"}}"#
+        ),
+        Ok(FrontMsg::ReadItems {
+            req: 1,
+            session: "s".into(),
+            agent: None,
+            at: PageAt::Before { to: None },
+        })
+    );
+}
+
+#[test]
+fn every_client_type_is_known() {
+    for kind in [
+        "attach_frontend",
+        "ping",
+        "pong",
+        "redeem",
+        "read_items",
+        "watch",
+        "unwatch",
+    ] {
+        let frame = format!(r#"{{"v":1,"type":"{kind}"}}"#);
+        assert!(
+            !matches!(
+                proto::decode_up(frame.as_bytes()),
+                Err(FrameError::UnknownType(_))
+            ),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn unknown_directions_and_reasons_are_other() {
+    assert_eq!(
+        proto::decode_up(
+            br#"{"v":1,"type":"read_items","req":1,"session":"s","at":{"dir":"sideways","by":3}}"#
+        ),
+        Ok(FrontMsg::ReadItems {
+            req: 1,
+            session: "s".into(),
+            agent: None,
+            at: PageAt::Other,
+        })
+    );
+    assert_eq!(
+        proto::decode_hub(br#"{"v":1,"type":"items_failed","req":2,"why":"meteor"}"#),
+        Ok(HubFrontMsg::ItemsFailed {
+            req: 2,
+            why: ReadError::Other,
+        })
+    );
+    assert_eq!(
+        proto::decode_hub(br#"{"v":1,"type":"watch_ended","session":"s","why":"meteor"}"#),
+        Ok(HubFrontMsg::WatchEnded {
+            session: "s".into(),
+            why: ReadError::Other,
+        })
+    );
+}
+
+#[test]
+fn debug_of_a_page_shows_no_item_text() {
+    let shown = format!(
+        "{:?}",
+        HubFrontMsg::Items {
+            req: 7,
+            page: page()
+        }
+    );
+    assert!(
+        !shown.contains("hello") && shown.contains("items: 1"),
+        "{shown}"
+    );
 }

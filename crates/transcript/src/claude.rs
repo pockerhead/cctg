@@ -17,7 +17,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::item::cut_text;
 use crate::render::{self, UserText};
 use crate::stream::{self, Console};
 use crate::{
@@ -366,4 +365,14 @@ fn diffs(name: &str, input: &Value) -> Vec<Diff> {
             .unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// `text` cut to at most `limit` bytes on a char boundary, a cut ending with
+/// `…`; and whether it was cut.
+fn cut_text(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    let end = text.floor_char_boundary(limit.saturating_sub('\u{2026}'.len_utf8()));
+    (format!("{}\u{2026}", &text[..end]), true)
 }

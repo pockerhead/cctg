@@ -51,9 +51,9 @@ jobs:
         run: shellcheck --shell=sh install.sh
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: wasm32 check of cctg-front (TASK-101)
+      - name: wasm32 check of cctg-front and cctg-items (TASK-101, TASK-102)
         if: runner.os == 'Linux'
-        run: rustup target add wasm32-unknown-unknown --toolchain "$RUST_TOOLCHAIN" && cargo check -p cctg-front --target wasm32-unknown-unknown --locked
+        run: rustup target add wasm32-unknown-unknown --toolchain "$RUST_TOOLCHAIN" && cargo check -p cctg-front -p cctg-items --target wasm32-unknown-unknown --locked
       - name: test
         run: cargo test --workspace --locked --no-fail-fast
       - name: windows sandbox e2e (creates local users; hosted runners are admins with UAC off)

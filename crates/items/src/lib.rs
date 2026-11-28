@@ -1,3 +1,7 @@
+//! Neutral transcript items of every coding harness (TASK-100), shared by
+//! `transcript` and `cctg-front` (TASK-102). serde only, no IO, builds for
+//! wasm32.
+//!
 //! The neutral form of a session's transcript: what a person saw happen, in
 //! order, with no shape of the coding harness that wrote it. Each harness has
 //! its own adapter module that turns its log lines into these items.
@@ -16,7 +20,7 @@ pub const ID_LIMIT: usize = 256;
 
 /// The adapter contract of one coding harness: one line of its log and the
 /// byte offset where that line starts → the line's items, in order. Pure; an
-/// item's id is `(offset, index)`. Claude Code: [`crate::claude::line_items`].
+/// item's id is `(offset, index)`. Claude Code: `transcript::claude::line_items`.
 pub type LineItems = fn(&str, u64) -> Vec<Item>;
 
 /// One thing that happened in a session.
@@ -145,7 +149,8 @@ pub struct ItemPage {
     pub to: u64,
     #[serde(default)]
     pub items: Vec<Item>,
-    /// Lines past `to` did not fit.
+    /// Lines past `to` did not fit; for a `Before` page: lines before `from`
+    /// remain.
     #[serde(default)]
     pub more: bool,
     /// `from` is past the end or inside a line: the file was replaced; read
@@ -157,12 +162,19 @@ pub struct ItemPage {
     pub missing: bool,
 }
 
-/// `text` cut to at most `limit` bytes on a char boundary, a cut ending with
-/// `…`; and whether it was cut.
-pub(crate) fn cut_text(text: &str, limit: usize) -> (String, bool) {
-    if text.len() <= limit {
-        return (text.to_owned(), false);
-    }
-    let end = text.floor_char_boundary(limit.saturating_sub('\u{2026}'.len_utf8()));
-    (format!("{}\u{2026}", &text[..end]), true)
+/// Where one items page sits in a log (TASK-102).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "dir", rename_all = "snake_case")]
+pub enum PageAt {
+    /// Lines from byte `from` on (a line start).
+    From { from: u64 },
+    /// Lines that end at byte `to` or before; `None`: up to the end of the
+    /// last complete line.
+    Before {
+        #[serde(default)]
+        to: Option<u64>,
+    },
+    /// A direction of a newer peer.
+    #[serde(other)]
+    Other,
 }

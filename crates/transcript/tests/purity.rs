@@ -1,6 +1,5 @@
-const SOURCES: [(&str, &str); 8] = [
+const SOURCES: [(&str, &str); 7] = [
     ("claude.rs", include_str!("../src/claude.rs")),
-    ("item.rs", include_str!("../src/item.rs")),
     ("lib.rs", include_str!("../src/lib.rs")),
     ("markdown.rs", include_str!("../src/markdown.rs")),
     ("render.rs", include_str!("../src/render.rs")),
@@ -87,5 +86,8 @@ fn library_has_only_pure_dependencies() {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| line.split(['.', '=', ' ']).next())
         .collect();
-    assert_eq!(names, ["serde", "serde_json", "unicode-segmentation"]);
+    assert_eq!(
+        names,
+        ["cctg-items", "serde", "serde_json", "unicode-segmentation"]
+    );
 }

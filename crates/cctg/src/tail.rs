@@ -8,6 +8,8 @@
 //! line becomes its [`transcript::stream_events`]; lines without events are
 //! passed over but still move `to`. [`read_items`] reads the same lines
 //! into a page of neutral items (TASK-100) for a `session_read`.
+//! [`read_items_at`] also pages back (`PageAt::Before`) and reads a
+//! subagent's `<session>/subagents/agent-<id>.jsonl` (TASK-102).
 //!
 //! Only a transcript in the agent's own project folder is opened
 //! ([`OwnProject`]: `<CLAUDE_CONFIG_DIR|~/.claude>/projects/<project>` of
@@ -405,11 +407,22 @@ pub fn read_items(
         to: from,
         ..transcript::ItemPage::default()
     };
-    let Some(mut file) = project.and_then(|project| open_transcript(project, session_id)) else {
+    let Some(file) = project.and_then(|project| open_transcript(project, session_id)) else {
         return transcript::ItemPage {
             missing: true,
             ..empty
         };
+    };
+    items_from(file, from)
+}
+
+/// A forward page of an open log from byte `from`: [`read_items`] past the
+/// opening of the file.
+fn items_from(mut file: File, from: u64) -> transcript::ItemPage {
+    let empty = transcript::ItemPage {
+        from,
+        to: from,
+        ..transcript::ItemPage::default()
     };
     let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     if from > len || !at_line_start(&mut file, from) {
@@ -437,6 +450,152 @@ pub fn read_items(
         to,
         items: lines.into_iter().flat_map(|(_, items)| items).collect(),
         more,
+        reset: false,
+        missing: false,
+    }
+}
+
+/// A page of items at `at` of `session_id`'s transcript or, with `agent`,
+/// of its subagent's `<session_id>/subagents/agent-<agent>.jsonl` in the own
+/// folder (TASK-102). Never fails: no file (or an id that is no plain name)
+/// is `missing`; a `Before{to}` past the end or inside a line is `reset`. A
+/// backward page holds whole lines that end at `to` (or at the end of the
+/// last complete line) or before, its items in rising `(offset, index)`
+/// order; `more`: lines before its `from` remain.
+pub fn read_items_at(
+    project: Option<&OwnProject>,
+    session_id: &str,
+    agent: Option<&str>,
+    at: transcript::PageAt,
+) -> transcript::ItemPage {
+    let file = project.and_then(|project| open_log(project, session_id, agent));
+    let Some(mut file) = file else {
+        let (from, to) = match at {
+            transcript::PageAt::From { from } => (from, from),
+            transcript::PageAt::Before { to } => (to.unwrap_or(0), to.unwrap_or(0)),
+            transcript::PageAt::Other => (0, 0),
+        };
+        return transcript::ItemPage {
+            from,
+            to,
+            missing: true,
+            ..transcript::ItemPage::default()
+        };
+    };
+    match at {
+        transcript::PageAt::From { from } => items_from(file, from),
+        transcript::PageAt::Before { to } => {
+            let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let end = match to {
+                None => last_line_start(&mut file, len),
+                Some(t) if t > len || !at_line_start(&mut file, t) => {
+                    return transcript::ItemPage {
+                        from: t,
+                        to: t,
+                        reset: true,
+                        ..transcript::ItemPage::default()
+                    };
+                }
+                Some(t) => t,
+            };
+            read_lines_back(&mut file, end, MAX_RECORD)
+        }
+        // `reads.rs` answers `unsupported` first.
+        transcript::PageAt::Other => transcript::ItemPage::default(),
+    }
+}
+
+/// The main transcript, or the log of subagent `agent` of the session.
+fn open_log(project: &OwnProject, session_id: &str, agent: Option<&str>) -> Option<File> {
+    let Some(agent) = agent else {
+        return open_transcript(project, session_id);
+    };
+    if !is_plain_session_id(session_id) || !crate::hub::subagents::is_agent_id(agent) {
+        return None;
+    }
+    project.open(&[session_id, "subagents", &format!("agent-{agent}.jsonl")])
+}
+
+/// The items one line gives in any page, forward or back: all when they fit
+/// a page alone, else always the same prefix.
+fn line_page_items(line: &str, offset: u64) -> Vec<transcript::Item> {
+    let mut items = transcript::claude::line_items(line, offset);
+    let mut kept = 0;
+    items.retain(|item| {
+        kept += encoded_len(item);
+        kept <= MAX_PAGE_BYTES
+    });
+    items.truncate(MAX_CHUNK_ITEMS);
+    items
+}
+
+/// The complete lines that end at `end` (a line start) or before, read
+/// backwards under the caps of a forward page; a line longer than
+/// `max_record` is passed over whole. A read error ends the page where it
+/// happened, with `more: false`.
+fn read_lines_back(
+    file: &mut (impl Read + Seek),
+    end: u64,
+    max_record: u64,
+) -> transcript::ItemPage {
+    // Lines with items, latest first.
+    let mut lines: Vec<Vec<transcript::Item>> = Vec::new();
+    let (mut weight, mut count) = (0, 0);
+    let mut stop = end;
+    let mut io_error = false;
+    let mut block = BackBlock::default();
+    let mut bytes = Vec::new();
+    while stop > 0 {
+        if end - stop >= MAX_CHUNK_BYTES
+            || lines.len() >= MAX_CHUNK_LINES
+            || count >= MAX_CHUNK_ITEMS
+            || weight >= MAX_PAGE_BYTES
+        {
+            break;
+        }
+        // Byte `stop - 1` is the line's own newline.
+        let Some(start) = block.line_start(file, stop - 1) else {
+            io_error = true;
+            break;
+        };
+        if stop - start > max_record {
+            stop = start;
+            continue;
+        }
+        let line = match block.get(start, stop) {
+            Some(line) => line,
+            // The line began in an earlier block than it ends in.
+            None => {
+                bytes.resize((stop - start) as usize, 0);
+                if file.seek(SeekFrom::Start(start)).is_err()
+                    || file.read_exact(&mut bytes).is_err()
+                {
+                    io_error = true;
+                    break;
+                }
+                &bytes[..]
+            }
+        };
+        let items = line_page_items(&String::from_utf8_lossy(line), start);
+        let total: usize = items.iter().map(encoded_len).sum();
+        if !lines.is_empty()
+            && (weight + total > MAX_PAGE_BYTES || count + items.len() > MAX_CHUNK_ITEMS)
+        {
+            // Does not fit before the lines already taken: the next page.
+            break;
+        }
+        if !items.is_empty() {
+            weight += total;
+            count += items.len();
+            lines.push(items);
+        }
+        stop = start;
+    }
+    transcript::ItemPage {
+        from: stop,
+        to: end,
+        items: lines.into_iter().rev().flatten().collect(),
+        more: stop > 0 && !io_error,
         reset: false,
         missing: false,
     }
@@ -482,20 +641,70 @@ fn at_line_start(file: &mut File, at: u64) -> bool {
 /// is a newline: the end of the last complete line. 0 without any newline;
 /// `len` when the file cannot be read.
 fn last_line_start(file: &mut File, len: u64) -> u64 {
+    line_start(file, len).unwrap_or(len)
+}
+
+/// The last block of a file [`read_lines_back`] read, so that walking back
+/// line by line reads each block once.
+#[derive(Default)]
+struct BackBlock {
+    begin: u64,
+    bytes: Vec<u8>,
+}
+
+impl BackBlock {
+    /// [`line_start`] through the block: bytes it holds are not read again,
+    /// earlier ones are read 64 KiB at a time and become the block.
+    fn line_start(&mut self, file: &mut (impl Read + Seek), end: u64) -> Option<u64> {
+        let mut end = end;
+        loop {
+            if self.begin < end && end <= self.begin + self.bytes.len() as u64 {
+                let part = &self.bytes[..(end - self.begin) as usize];
+                if let Some(at) = part.iter().rposition(|&byte| byte == b'\n') {
+                    return Some(self.begin + at as u64 + 1);
+                }
+                end = self.begin;
+            }
+            if end == 0 {
+                return Some(0);
+            }
+            let begin = end.saturating_sub(64 << 10);
+            self.bytes.resize((end - begin) as usize, 0);
+            if file.seek(SeekFrom::Start(begin)).is_err()
+                || file.read_exact(&mut self.bytes).is_err()
+            {
+                self.bytes.clear();
+                return None;
+            }
+            self.begin = begin;
+        }
+    }
+
+    /// Bytes `[start, stop)` when the block holds all of them.
+    fn get(&self, start: u64, stop: u64) -> Option<&[u8]> {
+        let block_end = self.begin + self.bytes.len() as u64;
+        (self.begin <= start && stop <= block_end)
+            .then(|| &self.bytes[(start - self.begin) as usize..(stop - self.begin) as usize])
+    }
+}
+
+/// One past the last newline in bytes `[0, end)`, 0 without one; `None`
+/// when the file cannot be read.
+fn line_start(file: &mut (impl Read + Seek), end: u64) -> Option<u64> {
     let mut block = vec![0; 64 << 10];
-    let mut end = len;
+    let mut end = end;
     while end > 0 {
         let begin = end.saturating_sub(block.len() as u64);
         let part = &mut block[..(end - begin) as usize];
         if file.seek(SeekFrom::Start(begin)).is_err() || file.read_exact(part).is_err() {
-            return len;
+            return None;
         }
         if let Some(at) = part.iter().rposition(|&byte| byte == b'\n') {
-            return begin + at as u64 + 1;
+            return Some(begin + at as u64 + 1);
         }
         end = begin;
     }
-    0
+    Some(0)
 }
 
 /// Discards up to and including the next newline; the bytes discarded, or
@@ -1365,5 +1574,357 @@ mod tests {
             (first.items.len(), first.to, first.more),
             (1, after_edit, true)
         );
+    }
+
+    // TASK-102: pages back and subagent files.
+
+    fn page_at(dir: &TempDir, agent: Option<&str>, at: transcript::PageAt) -> transcript::ItemPage {
+        read_items_at(Some(&OwnProject::at(project(dir))), SESSION, agent, at)
+    }
+
+    fn before(to: Option<u64>) -> transcript::PageAt {
+        transcript::PageAt::Before { to }
+    }
+
+    /// `STREAM` repeated past two forward pages of lines with items.
+    fn long_stream() -> String {
+        let mut one = STREAM.to_owned();
+        if !one.ends_with('\n') {
+            one.push('\n');
+        }
+        let with_items = transcript::claude::items(&one)
+            .iter()
+            .map(|item| item.offset)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        one.repeat(2 * MAX_CHUNK_LINES / with_items + 2)
+    }
+
+    fn rising(items: &[transcript::Item]) -> bool {
+        items
+            .windows(2)
+            .all(|pair| (pair[0].offset, pair[0].index) < (pair[1].offset, pair[1].index))
+    }
+
+    #[test]
+    fn pages_back_from_the_end_give_every_item_in_order() {
+        let dir = TempDir::new("tail-items-back");
+        let path = transcript(&dir);
+        let whole = long_stream();
+        append(&path, &whole);
+        let mut pages = Vec::new();
+        let mut at = before(None);
+        loop {
+            let page = page_at(&dir, None, at);
+            assert!(!page.reset && !page.missing, "{:?}", (page.from, page.to));
+            assert!(rising(&page.items));
+            assert_eq!(page.more, page.from > 0);
+            assert!(answer_line(page.clone()) < crate::wire::MAX_LINE);
+            if let Some(last) = pages.last() {
+                let last: &transcript::ItemPage = last;
+                assert_eq!(page.to, last.from);
+            } else {
+                assert_eq!(page.to, whole.len() as u64);
+            }
+            at = before(Some(page.from));
+            let more = page.more;
+            pages.push(page);
+            if !more {
+                break;
+            }
+        }
+        assert!(pages.len() > 1, "{}", pages.len());
+        assert_eq!(pages.last().map(|page| page.from), Some(0));
+        let got: Vec<_> = pages
+            .into_iter()
+            .rev()
+            .flat_map(|page| page.items)
+            .collect();
+        assert_eq!(got, transcript::claude::items(&whole));
+    }
+
+    #[test]
+    fn a_line_gives_the_same_items_forward_back_and_alone() {
+        let dir = TempDir::new("tail-items-line");
+        let path = transcript(&dir);
+        let whole = long_stream();
+        append(&path, &whole);
+        let mut offset = 0;
+        for line in whole.split_inclusive('\n') {
+            let forward: Vec<_> = items_page(&dir, offset)
+                .items
+                .into_iter()
+                .filter(|item| item.offset == offset)
+                .collect();
+            assert_eq!(forward, line_page_items(line, offset), "{offset}");
+            offset += line.len() as u64;
+        }
+        // Three thoughts of 64 KiB, every byte escaped six times: the same
+        // prefix forward, back and alone.
+        let thought = serde_json::json!({ "type": "thinking", "thinking": "\u{1}".repeat(transcript::TEXT_LIMIT) });
+        let thoughts = serde_json::json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": [thought.clone(), thought.clone(), thought] },
+        });
+        let line = format!("{thoughts}\n");
+        append(&path, &line);
+        let alone = line_page_items(&line, offset);
+        assert!(!alone.is_empty() && alone.len() < 3, "{}", alone.len());
+        let forward = items_page(&dir, offset);
+        assert_eq!(forward.items, alone);
+        let back = page_at(&dir, None, before(None));
+        assert_eq!(back.to, offset + line.len() as u64);
+        assert!(back.from <= offset && back.more);
+        let back_line: Vec<_> = back
+            .items
+            .iter()
+            .filter(|item| item.offset == offset)
+            .cloned()
+            .collect();
+        assert_eq!(back_line, alone);
+        assert!(answer_line(back) < crate::wire::MAX_LINE);
+    }
+
+    #[test]
+    fn pages_back_of_a_torn_replaced_missing_or_empty_file() {
+        let dir = TempDir::new("tail-items-back-edges");
+        // No file.
+        let page = page_at(&dir, None, before(Some(7)));
+        assert!(page.missing && (page.from, page.to) == (7, 7), "{page:?}");
+        assert!(page_at(&dir, None, before(None)).missing);
+        assert!(read_items_at(None, SESSION, None, before(None)).missing);
+        let missing = page_at(&dir, None, transcript::PageAt::From { from: 5 });
+        assert!(missing.missing && (missing.from, missing.to) == (5, 5));
+        // Empty file.
+        let path = transcript(&dir);
+        let page = page_at(&dir, None, before(None));
+        assert_eq!(
+            page,
+            transcript::ItemPage {
+                from: 0,
+                to: 0,
+                ..transcript::ItemPage::default()
+            }
+        );
+        // A last line still being written is not taken.
+        let one = prompt("one");
+        let two = prompt("two");
+        append(&path, &one);
+        append(&path, &two[..10]);
+        let page = page_at(&dir, None, before(None));
+        assert_eq!((page.from, page.to), (0, one.len() as u64));
+        assert!(!page.more && !page.reset && !page.missing);
+        assert_eq!(page.items.len(), 1);
+        // Inside a line or past the end: the file was replaced.
+        let inside = page_at(&dir, None, before(Some(3)));
+        assert!(inside.reset && inside.items.is_empty() && (inside.from, inside.to) == (3, 3));
+        assert!(page_at(&dir, None, before(Some(10_000))).reset);
+        // `to` at a line end inside the file is fine.
+        let at_end = page_at(&dir, None, before(Some(one.len() as u64)));
+        assert_eq!(at_end, page);
+    }
+
+    #[test]
+    fn a_line_longer_than_a_record_is_passed_over_back() {
+        let dir = TempDir::new("tail-items-back-long");
+        let path = transcript(&dir);
+        let (a, long, b) = (prompt("a"), prompt(&"x".repeat(200)), prompt("b"));
+        append(&path, &a);
+        append(&path, &long);
+        append(&path, &b);
+        let mut file = File::open(&path).unwrap();
+        let end = (a.len() + long.len() + b.len()) as u64;
+        let page = read_lines_back(&mut file, end, 100);
+        assert_eq!((page.from, page.to, page.more), (0, end, false));
+        let offsets: Vec<u64> = page.items.iter().map(|item| item.offset).collect();
+        assert_eq!(offsets, [0, (a.len() + long.len()) as u64]);
+        // With the real record cap all three come.
+        assert_eq!(read_lines_back(&mut file, end, MAX_RECORD).items.len(), 3);
+    }
+
+    /// The read-back of slice 2 (a 64 KiB `line_start` per line), the oracle
+    /// for [`read_lines_back`].
+    fn read_lines_back_by_line(
+        file: &mut (impl Read + Seek),
+        end: u64,
+        max_record: u64,
+    ) -> transcript::ItemPage {
+        let mut lines: Vec<Vec<transcript::Item>> = Vec::new();
+        let (mut weight, mut count) = (0, 0);
+        let mut stop = end;
+        let mut io_error = false;
+        while stop > 0 {
+            if end - stop >= MAX_CHUNK_BYTES
+                || lines.len() >= MAX_CHUNK_LINES
+                || count >= MAX_CHUNK_ITEMS
+                || weight >= MAX_PAGE_BYTES
+            {
+                break;
+            }
+            let Some(start) = line_start(file, stop - 1) else {
+                io_error = true;
+                break;
+            };
+            if stop - start > max_record {
+                stop = start;
+                continue;
+            }
+            let mut bytes = vec![0; (stop - start) as usize];
+            if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut bytes).is_err() {
+                io_error = true;
+                break;
+            }
+            let items = line_page_items(&String::from_utf8_lossy(&bytes), start);
+            let total: usize = items.iter().map(encoded_len).sum();
+            if !lines.is_empty()
+                && (weight + total > MAX_PAGE_BYTES || count + items.len() > MAX_CHUNK_ITEMS)
+            {
+                break;
+            }
+            if !items.is_empty() {
+                weight += total;
+                count += items.len();
+                lines.push(items);
+            }
+            stop = start;
+        }
+        transcript::ItemPage {
+            from: stop,
+            to: end,
+            items: lines.into_iter().rev().flatten().collect(),
+            more: stop > 0 && !io_error,
+            reset: false,
+            missing: false,
+        }
+    }
+
+    /// A file in memory that counts the bytes read from it.
+    struct Counted {
+        file: std::io::Cursor<Vec<u8>>,
+        read: u64,
+    }
+
+    impl Counted {
+        fn new(bytes: &str) -> Self {
+            Self {
+                file: std::io::Cursor::new(bytes.as_bytes().to_vec()),
+                read: 0,
+            }
+        }
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.file.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+
+    /// Every line start of `text`, including 0 and its length.
+    fn line_ends(text: &str) -> Vec<u64> {
+        let mut ends = vec![0];
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            at += line.len() as u64;
+            ends.push(at);
+        }
+        ends
+    }
+
+    #[test]
+    fn pages_back_by_block_equal_pages_back_by_line() {
+        let mut short = long_stream();
+        // Lines over a block, across block borders and over a small record cap.
+        let mut long = String::new();
+        for (n, size) in [10usize, 70_000, 300, 65_536, 5, 200_000, 64_000, 1]
+            .into_iter()
+            .enumerate()
+        {
+            long.push_str(&prompt(&format!("{n}{}", "y".repeat(size))));
+            long.push_str(&prompt(&format!("{n}")));
+        }
+        short.push_str(&long);
+        for text in [short.as_str(), long.as_str()] {
+            let ends = line_ends(text);
+            for (i, &end) in ends.iter().enumerate() {
+                // Every line end of the long text, every fifth of the rest.
+                if text.len() > long.len() && i % 5 != 0 && end != text.len() as u64 {
+                    continue;
+                }
+                for max_record in [MAX_RECORD, 1000] {
+                    let new = read_lines_back(&mut Counted::new(text), end, max_record);
+                    let old = read_lines_back_by_line(&mut Counted::new(text), end, max_record);
+                    assert_eq!(new, old, "end {end} cap {max_record}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_back_of_short_lines_reads_each_block_once() {
+        // 300-byte lines without items: the page scans its whole 4 MiB.
+        let filler = format!("{{\"type\":\"mode\",\"pad\":\"{}\"}}\n", "z".repeat(270));
+        let mut text = prompt("first");
+        text.push_str(&filler.repeat((MAX_CHUNK_BYTES as usize) / filler.len() + 100));
+        let end = text.len() as u64;
+        let mut new_file = Counted::new(&text);
+        let new = read_lines_back(&mut new_file, end, MAX_RECORD);
+        let mut old_file = Counted::new(&text);
+        let old = read_lines_back_by_line(&mut old_file, end, MAX_RECORD);
+        assert_eq!(new, old);
+        let scanned = new.to - new.from;
+        assert!(scanned >= MAX_CHUNK_BYTES && new.more, "{scanned}");
+        eprintln!(
+            "page back of {} lines ({scanned} bytes): block reads {} bytes, line reads {} bytes",
+            scanned / filler.len() as u64,
+            new_file.read,
+            old_file.read
+        );
+        // Each byte once, plus at most the block that runs past the page.
+        assert!(new_file.read <= scanned + (64 << 10), "{}", new_file.read);
+    }
+
+    #[test]
+    fn a_subagent_file_is_read_both_ways_and_bad_ids_are_missing() {
+        let dir = TempDir::new("tail-items-agent");
+        let agent = "a0000000000000002";
+        let subagents = project(&dir).join(SESSION).join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let mut log = STREAM.to_owned();
+        if !log.ends_with('\n') {
+            log.push('\n');
+        }
+        std::fs::write(subagents.join(format!("agent-{agent}.jsonl")), &log).unwrap();
+        let want = transcript::claude::items(&log);
+        assert!(!want.is_empty());
+        let forward = page_at(&dir, Some(agent), transcript::PageAt::From { from: 0 });
+        assert!(!forward.more && !forward.missing);
+        assert_eq!(forward.items, want);
+        let back = page_at(&dir, Some(agent), before(None));
+        assert!(!back.more && !back.missing && back.from == 0);
+        assert_eq!(back.items, want);
+        assert!(answer_line(back) < crate::wire::MAX_LINE);
+        // The session's own transcript is not there: that is another file.
+        assert!(page_at(&dir, None, before(None)).missing);
+        for bad in ["../x", &"a".repeat(65), ""] {
+            assert!(
+                page_at(&dir, Some(bad), transcript::PageAt::From { from: 0 }).missing,
+                "{bad}"
+            );
+        }
+        let other = read_items_at(
+            Some(&OwnProject::at(project(&dir))),
+            "../other",
+            Some(agent),
+            before(None),
+        );
+        assert!(other.missing);
     }
 }

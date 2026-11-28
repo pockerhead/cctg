@@ -29,7 +29,7 @@ use cctg::hub::slots::{Control, Options, Slots};
 use cctg::tls::{Acceptor, CertPin, HubAddr, Reloadable, Stream};
 use cctg::wire::{self, AgentMsg, Heartbeat, HookEvent, HookPost, HubMsg, Rejection, Role, Secret};
 use cctg_front::fleet::Resync;
-use cctg_front::proto::{self, Bye, ClientInfo, ErrorCode, FrontMsg, HubFrontMsg};
+use cctg_front::proto::{self, Bye, ClientInfo, ErrorCode, FrontMsg, HubFrontMsg, ReadError};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::pem::PemObject;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -37,6 +37,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
+use transcript::{Item, ItemPage, PageAt};
 
 mod common;
 
@@ -181,6 +182,10 @@ fn front_of(devices: &Devices, fleet: mpsc::Sender<FleetAsk>, allowlist: Allowli
         links: Arc::default(),
         cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
         heartbeat: Heartbeat::default(),
+        items: mpsc::channel(1).0,
+        watches: Default::default(),
+        live: tokio::sync::broadcast::channel(1).0,
+        counters: Default::default(),
     }
 }
 
@@ -258,12 +263,18 @@ async fn slots_hub(devices: &Devices, name: &str) -> Hub {
     let mut slots = Slots::new(registry, store, outbox, options);
     let fleet = slots.fleet_asks();
     let links = slots.front_links();
+    let (items, watches) = (slots.item_asks(), slots.watches());
+    let (live, counters) = (slots.live_pages(), slots.item_counters());
     let (agents_tx, agents_rx) = mpsc::channel(64);
     let (hooks, hooks_rx) = mpsc::channel(64);
     let (control, control_rx) = mpsc::unbounded_channel::<Control>();
     let actor = tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
     let mut front = front_of(devices, fleet, owners());
     front.links = links;
+    front.items = items;
+    front.watches = watches;
+    front.live = live;
+    front.counters = counters;
     let (agent, addr, pin, task) = listen(devices, front.clone(), agents_tx).await;
     let (_, agents) = mpsc::channel(1);
     Hub {
@@ -435,7 +446,7 @@ async fn snapshot_then_live_events_over_tls() {
             frontend_id,
             display_name,
         } => {
-            assert_eq!(caps, ["fleet", "devices", "pulse"]);
+            assert_eq!(caps, ["fleet", "devices", "pulse", "items"]);
             assert_eq!(frontend_id, book.first_id);
             assert_eq!(display_name, "Анна");
         }
@@ -1333,6 +1344,11 @@ impl Drop for Agent {
 
 /// Starts the agent with `secret`, pinned to the hub's certificate.
 fn start_agent(hub: &Hub, secret: &Secret, work: &Work) -> Agent {
+    start_agent_for(hub, secret, work, &work.id)
+}
+
+/// The agent of session `id` in `work`'s folder.
+fn start_agent_for(hub: &Hub, secret: &Secret, work: &Work, id: &str) -> Agent {
     std::fs::write(
         work.home.join(".cctg").join("device.env"),
         format!(
@@ -1347,7 +1363,7 @@ fn start_agent(hub: &Hub, secret: &Secret, work: &Work) -> Agent {
         common::cctg(&work.home)
             .arg("agent")
             .current_dir(&work.workdir)
-            .env("CLAUDE_CODE_SESSION_ID", &work.id)
+            .env("CLAUDE_CODE_SESSION_ID", id)
             .env("CLAUDE_CONFIG_DIR", &work.config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1630,4 +1646,515 @@ async fn a_stale_interrupt_does_not_end_the_running_turn() {
     // The pulse reads: a new note ends the turn.
     work.append(&prompt(INTERRUPT));
     view_until(&mut client, &work.id, 5, |view| !view.turn).await;
+}
+
+// ---------------------------------------------------------------- TASK-102
+
+const STREAM_JSONL: &str = include_str!("../../transcript/tests/fixtures/stream.jsonl");
+
+impl Client {
+    /// The next transcript frame; events, devices and the heartbeat pass.
+    async fn item_frame(&mut self) -> HubFrontMsg {
+        loop {
+            match self.frame().await {
+                HubFrontMsg::Event { .. } | HubFrontMsg::Devices { .. } => {}
+                HubFrontMsg::Ping => self.send(&FrontMsg::Pong).await,
+                other => return other,
+            }
+        }
+    }
+
+    async fn read_items(&mut self, req: u64, session: &str, at: PageAt) -> ItemPage {
+        self.send(&FrontMsg::ReadItems {
+            req,
+            session: session.into(),
+            agent: None,
+            at,
+        })
+        .await;
+        match self.item_frame().await {
+            HubFrontMsg::Items { req: got, page } if got == req => page,
+            other => panic!("items {req}, not {other:?}"),
+        }
+    }
+
+    async fn watch(&mut self, session: &str, from: u64) {
+        self.send(&FrontMsg::Watch {
+            session: session.into(),
+            from,
+        })
+        .await;
+    }
+}
+
+/// What one window got of a watch: its items and the end of its last page.
+#[derive(Default)]
+struct Window {
+    items: Vec<Item>,
+    to: u64,
+}
+
+impl Window {
+    fn from(to: u64) -> Self {
+        Self {
+            items: Vec::new(),
+            to,
+        }
+    }
+
+    /// `live` pages until the window holds `want` (the items from its
+    /// start on); every page starts where the last one ended.
+    async fn live_until(&mut self, client: &mut Client, session: &str, want: &[Item]) {
+        let got = async {
+            while self.items != want {
+                match client.item_frame().await {
+                    HubFrontMsg::Live { session: of, page } if of == session => {
+                        assert!(!page.reset, "no reset here");
+                        assert_eq!(page.from, self.to, "contiguous pages");
+                        self.to = page.to;
+                        self.items.extend(page.items);
+                        assert!(
+                            self.items.len() <= want.len(),
+                            "more items than written: {} > {}",
+                            self.items.len(),
+                            want.len()
+                        );
+                    }
+                    other => panic!("a live page, not {other:?}"),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), got)
+            .await
+            .expect("the live items in time");
+    }
+}
+
+/// The items of `work`'s transcript from byte `from` on, up to its last
+/// complete line.
+fn items_of(work: &Work, from: u64) -> Vec<Item> {
+    let text = std::fs::read_to_string(&work.transcript).unwrap();
+    let whole = text.rfind('\n').map_or(0, |at| at + 1);
+    transcript::claude::items(&text[..whole])
+        .into_iter()
+        .filter(|item| item.offset >= from)
+        .collect()
+}
+
+fn text_line(text: &str, stop: &str) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":stop,"content":[
+            {"type":"text","text":text}]}})
+    )
+}
+
+fn no_repeats(items: &[Item]) {
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        assert!(seen.insert((item.offset, item.index)), "a repeat: {item:?}");
+    }
+}
+
+/// `work`'s session started with its agent linked and its topic created;
+/// then Telegram stops answering. The session's agent.
+async fn session_while_telegram_waits(hub: &Hub, book: &Book, work: &Work) -> Agent {
+    let (reply, attached) = tokio::sync::oneshot::channel();
+    hub.front
+        .fleet
+        .send(FleetAsk { since: None, reply })
+        .await
+        .unwrap();
+    let (_, mut feed) = cctg::hub::fleet::Feed::start(attached.await.unwrap(), Viewer::Owner);
+    hub.hooks
+        .as_ref()
+        .unwrap()
+        .send(work.post(HookEvent::SessionStart {
+            source: Some("startup".into()),
+            claude_pid: Some(4242),
+            parent_claude_pid: None,
+        }))
+        .await
+        .unwrap();
+    let agent = start_agent(hub, &book.agent, work);
+    view_until(&mut feed, &work.id, 20, |view| view.channel).await;
+    wait_until("the topic", || hub.fake.created.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hub.fake.flood.store(true, Ordering::SeqCst);
+    agent
+}
+
+/// Criterion 1: pages back from the end and forward from 0 over the link,
+/// with Telegram stalled; both give every item of the file in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paged_read_over_the_link() {
+    let book = book("items-paged");
+    let hub = slots_hub(&book.devices, "items-paged").await;
+    let work = work("items-paged");
+    work.append(&STREAM_JSONL.repeat(12));
+    let _agent = session_while_telegram_waits(&hub, &book, &work).await;
+    let (mut client, attached, _) = Client::attached(&hub.agent, &book.first).await;
+    let HubFrontMsg::Attached { caps, .. } = attached else {
+        unreachable!()
+    };
+    assert!(caps.iter().any(|cap| cap == proto::CAP_ITEMS), "{caps:?}");
+    let want = items_of(&work, 0);
+
+    let (mut back, mut at, mut pages) = (Vec::new(), PageAt::Before { to: None }, 0);
+    loop {
+        let page = client.read_items(pages, &work.id, at).await;
+        pages += 1;
+        assert!(
+            page.items
+                .windows(2)
+                .all(|pair| { (pair[0].offset, pair[0].index) < (pair[1].offset, pair[1].index) })
+        );
+        let mut older = page.items;
+        older.extend(back);
+        back = older;
+        if !page.more {
+            assert_eq!(page.from, 0);
+            break;
+        }
+        at = PageAt::Before {
+            to: Some(page.from),
+        };
+    }
+    assert!(pages > 1, "more than one page back");
+    assert_eq!(back, want);
+
+    let (mut forward, mut from) = (Vec::new(), 0);
+    loop {
+        let page = client
+            .read_items(100 + from, &work.id, PageAt::From { from })
+            .await;
+        forward.extend(page.items);
+        from = page.to;
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(forward, want);
+
+    client
+        .send(&FrontMsg::ReadItems {
+            req: 9_999,
+            session: "ffffffff-0000-4000-8000-00000000000f".into(),
+            agent: None,
+            at: PageAt::From { from: 0 },
+        })
+        .await;
+    assert_eq!(
+        client.item_frame().await,
+        HubFrontMsg::ItemsFailed {
+            req: 9_999,
+            why: ReadError::Unknown
+        }
+    );
+}
+
+/// The parts of one turn, appended one by one.
+fn turn_parts() -> [String; 4] {
+    [
+        prompt("go"),
+        text_line("looking", "tool_use"),
+        format!("{}{}", call("t1"), result("t1")),
+        text_line("done", "end_turn"),
+    ]
+}
+
+/// Criterion 1: a watch gets every part of a turn as it is written, in
+/// contiguous pages, also the final text written after `Stop`, while
+/// Telegram takes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_watch_over_the_link() {
+    let book = book("items-live");
+    let hub = slots_hub(&book.devices, "items-live").await;
+    let work = work("items-live");
+    let _agent = session_while_telegram_waits(&hub, &book, &work).await;
+    let hooks = hub.hooks.as_ref().unwrap();
+    let (mut client, _, _) = Client::attached(&hub.agent, &book.first).await;
+    client.watch(&work.id, 0).await;
+    hooks
+        .send(work.post(HookEvent::UserPromptSubmit { prompt_id: None }))
+        .await
+        .unwrap();
+    let mut window = Window::default();
+    let [first, rest @ ..] = turn_parts();
+    work.append(&first);
+    window
+        .live_until(&mut client, &work.id, &items_of(&work, 0))
+        .await;
+    for (n, part) in rest.iter().enumerate() {
+        if n == rest.len() - 1 {
+            // The turn is over before its last line is in the file.
+            hooks
+                .send(work.post(HookEvent::Stop {
+                    prompt_id: None,
+                    last_assistant_message: Some("done".into()),
+                }))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        work.append(part);
+        window
+            .live_until(&mut client, &work.id, &items_of(&work, 0))
+            .await;
+    }
+    no_repeats(&window.items);
+}
+
+/// Criterion 2: a link that drops in the middle of a turn, with half a line
+/// written, and comes back with `watch{from: last to}` loses and repeats
+/// nothing; from 0 it repeats, and dedup by `(offset, index)` leaves the
+/// same items. A second window from the middle gets its own contiguous
+/// pages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_mid_turn_loses_and_duplicates_nothing() {
+    let book = book("items-reconnect");
+    let hub = slots_hub(&book.devices, "items-reconnect").await;
+    let work = work("items-reconnect");
+    let _agent = session_while_telegram_waits(&hub, &book, &work).await;
+    let hooks = hub.hooks.as_ref().unwrap();
+    hooks
+        .send(work.post(HookEvent::UserPromptSubmit { prompt_id: None }))
+        .await
+        .unwrap();
+    let [prompt_line, looking, tool, done] = turn_parts();
+    let (mut first, _, _) = Client::attached(&hub.agent, &book.first).await;
+    first.watch(&work.id, 0).await;
+    let mut before = Window::default();
+    work.append(&format!("{prompt_line}{looking}"));
+    before
+        .live_until(&mut first, &work.id, &items_of(&work, 0))
+        .await;
+    let middle = before.to;
+    // Half a line, then the link drops.
+    let (head, tail) = tool.split_at(tool.len() / 2);
+    work.append(head);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(before.items, items_of(&work, 0), "half a line is no item");
+    drop(first);
+    work.append(&format!("{tail}{done}"));
+    hooks
+        .send(work.post(HookEvent::Stop {
+            prompt_id: None,
+            last_assistant_message: Some("done".into()),
+        }))
+        .await
+        .unwrap();
+    let all = items_of(&work, 0);
+
+    // (a, b, c) Back from the last `to`.
+    let (mut second, _, _) = Client::attached(&hub.agent, &book.second).await;
+    second.watch(&work.id, before.to).await;
+    let mut after = Window::from(before.to);
+    after
+        .live_until(&mut second, &work.id, &items_of(&work, before.to))
+        .await;
+    let mut joined = before.items.clone();
+    joined.extend(after.items);
+    no_repeats(&joined);
+    assert_eq!(joined, all);
+
+    // From 0 the same items come again; dedup leaves the file's items.
+    let (mut third, _, _) = Client::attached(&hub.agent, &book.first).await;
+    third.watch(&work.id, 0).await;
+    let mut again = Window::default();
+    again.live_until(&mut third, &work.id, &all).await;
+    let mut both = before.items.clone();
+    both.extend(again.items);
+    assert!(both.len() > all.len(), "repeats from an older cursor");
+    let mut seen = std::collections::HashSet::new();
+    both.retain(|item| seen.insert((item.offset, item.index)));
+    both.sort_by_key(|item| (item.offset, item.index));
+    assert_eq!(both, all);
+
+    // Two windows of one link: each from its own start.
+    let (mut fourth, _, _) = Client::attached(&hub.agent, &book.second).await;
+    fourth.watch(&work.id, middle).await;
+    let mut late = Window::from(middle);
+    late.live_until(&mut fourth, &work.id, &items_of(&work, middle))
+        .await;
+    work.append(&prompt("next"));
+    late.live_until(&mut fourth, &work.id, &items_of(&work, middle))
+        .await;
+    let mut early = Window::from(again.to);
+    early
+        .live_until(&mut third, &work.id, &items_of(&work, again.to))
+        .await;
+}
+
+/// TASK-101 QA 8a: `redeem` refused because this person has 8 frontends,
+/// because the hub has 32 devices, and because the book cannot be saved.
+#[tokio::test]
+async fn redeem_refusals_owner_full_full_and_unavailable() {
+    use cctg::hub::devices::{MAX_DEVICES, MAX_FRONTENDS_PER_OWNER};
+
+    async fn refused(ws_hub: &HubAddr, code: String) -> HubFrontMsg {
+        let mut client = WsClient::open(ws_hub).await;
+        client
+            .send(&FrontMsg::Redeem {
+                code,
+                name: "browser".into(),
+            })
+            .await;
+        let answer = client.frame().await;
+        assert_eq!(client.next().await, None, "the connection closes");
+        answer
+    }
+    let refusal = |about: &str| HubFrontMsg::Error {
+        code: ErrorCode::Refused,
+        about: Some(about.into()),
+    };
+
+    let crowded = book("ws-refusals");
+    let mut hub = bare_hub(&crowded.devices, |_| {}).await;
+    let (ws_hub, _cert, task) = ws_listen(hub.front.clone()).await;
+    hub.tasks.push(task);
+    let devices = &crowded.devices;
+    while devices.frontends_of(anna()) < MAX_FRONTENDS_PER_OWNER {
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        devices.join_as(&code, "desk", Role::Frontend).unwrap();
+    }
+    let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+    assert_eq!(refused(&ws_hub, code).await, refusal("owner_full"));
+    while devices.list().0.len() < MAX_DEVICES {
+        let code = devices.mint_code().unwrap();
+        devices.join(&code, "box").unwrap();
+    }
+    let other = PrivateChat::of_user(ANNA + 1);
+    let code = devices.mint_frontend_code(other, "Борис").unwrap();
+    assert_eq!(refused(&ws_hub, code).await, refusal("full"));
+
+    // The book cannot write its temp file: the code is spent, nothing saved.
+    let unsaved = book("ws-unsaved");
+    let mut hub = bare_hub(&unsaved.devices, |_| {}).await;
+    let (ws_hub, _cert, task) = ws_listen(hub.front.clone()).await;
+    hub.tasks.push(task);
+    std::fs::create_dir(unsaved._dir.0.join("devices.json.tmp")).unwrap();
+    let code = unsaved.devices.mint_frontend_code(anna(), "Анна").unwrap();
+    assert_eq!(refused(&ws_hub, code).await, refusal("unavailable"));
+}
+
+/// An ended session is read by the running session of its folder; its
+/// watch reads what there is, and after `claude --resume` the new lines
+/// come live, contiguous from the last `to`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_session_reads_through_its_folder_and_comes_back_on_resume() {
+    let book = book("items-ended");
+    let hub = slots_hub(&book.devices, "items-ended").await;
+    let work = work("items-ended");
+    let agent = session_while_telegram_waits(&hub, &book, &work).await;
+    work.append(STREAM_JSONL);
+    let hooks = hub.hooks.as_ref().unwrap();
+    hooks
+        .send(work.post(HookEvent::SessionEnd {
+            reason: Some("prompt_input_exit".into()),
+            claude_pid: Some(4242),
+        }))
+        .await
+        .unwrap();
+    drop(agent);
+    let other = "0a16e2e0-0000-4000-8000-000000000202";
+    let other_file = work.transcript.with_file_name(format!("{other}.jsonl"));
+    std::fs::write(&other_file, "").unwrap();
+    hooks
+        .send(HookPost::new(
+            "box".into(),
+            other.into(),
+            canonical_cwd(&work.workdir.to_string_lossy()),
+            other_file.to_string_lossy().into_owned(),
+            HookEvent::SessionStart {
+                source: Some("startup".into()),
+                claude_pid: Some(4343),
+                parent_claude_pid: None,
+            },
+        ))
+        .await
+        .unwrap();
+    let _other_agent = start_agent_for(&hub, &book.agent, &work, other);
+    let (mut client, _, _) = Client::attached(&hub.agent, &book.first).await;
+    let want = items_of(&work, 0);
+    let read = async {
+        for req in 0.. {
+            client
+                .send(&FrontMsg::ReadItems {
+                    req,
+                    session: work.id.clone(),
+                    agent: None,
+                    at: PageAt::From { from: 0 },
+                })
+                .await;
+            match client.item_frame().await {
+                HubFrontMsg::Items { page, .. } => return page,
+                // Until the other session's agent links.
+                HubFrontMsg::ItemsFailed {
+                    why: ReadError::Unavailable,
+                    ..
+                } => tokio::time::sleep(Duration::from_millis(200)).await,
+                other => panic!("items, not {other:?}"),
+            }
+        }
+        unreachable!()
+    };
+    let page = tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .expect("read through the folder");
+    assert_eq!(page.items, want);
+
+    client.watch(&work.id, 0).await;
+    let mut window = Window::default();
+    window.live_until(&mut client, &work.id, &want).await;
+    hooks
+        .send(work.post(HookEvent::SessionStart {
+            source: Some("resume".into()),
+            claude_pid: Some(4444),
+            parent_claude_pid: None,
+        }))
+        .await
+        .unwrap();
+    let _again = start_agent(&hub, &book.agent, &work);
+    work.append(&prompt("again"));
+    window
+        .live_until(&mut client, &work.id, &items_of(&work, 0))
+        .await;
+    no_repeats(&window.items);
+}
+
+/// A replaced log sends a reset page, then the new file from 0 (TASK-102 QA).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_log_resets_the_watch() {
+    let book = book("qa-replace");
+    let hub = slots_hub(&book.devices, "qa-replace").await;
+    let work = work("qa-replace");
+    work.append(&STREAM_JSONL.repeat(3));
+    let _agent = session_while_telegram_waits(&hub, &book, &work).await;
+    let (mut client, _, _) = Client::attached(&hub.agent, &book.first).await;
+    client.watch(&work.id, 0).await;
+    let mut window = Window::default();
+    window
+        .live_until(&mut client, &work.id, &items_of(&work, 0))
+        .await;
+    std::fs::write(&work.transcript, prompt("fresh")).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let HubFrontMsg::Live { page, .. } = client.item_frame().await {
+                return page;
+            }
+        }
+    })
+    .await
+    .expect("a page after the replace");
+    assert!(
+        got.reset,
+        "a reset first: {:?}",
+        (got.from, got.to, got.items.len())
+    );
+    let mut fresh = Window::from(0);
+    fresh
+        .live_until(&mut client, &work.id, &items_of(&work, 0))
+        .await;
+    assert_eq!(fresh.items.len(), 1);
 }
