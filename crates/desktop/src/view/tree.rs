@@ -84,6 +84,7 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
                 let item = row()
                     .key(key)
                     .role("treeitem")
+                    .label(&slot.title)
                     .focusable(true)
                     .focus_selected(selected)
                     .focus_ring(2.0, -1.0, t.accent)

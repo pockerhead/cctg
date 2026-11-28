@@ -131,7 +131,9 @@ try {
             const sessions = mirror.getByRole('button', { name: 'Сессии', exact: true });
             const feed = mirror.getByRole('button', { name: 'Лента', exact: true });
             const dock = mirror.getByRole('button', { name: 'Запросы', exact: true });
-            const slot = mirror.getByText('[smoke-host] smoke-folder · Smoke session', { exact: true });
+            const slot = mirror.getByRole('treeitem', {
+                name: '[smoke-host] smoke-folder · Smoke session', exact: true,
+            });
             for (const tab of [sessions, feed, dock]) await tab.waitFor();
             await slot.waitFor();
             const feedBox = await feed.boundingBox();
@@ -154,7 +156,7 @@ try {
             assert.deepEqual(errors, []);
             console.log(`${run.name}: join, attach, snapshot, narrow tabs, initial and live feed passed`);
         } catch (error) {
-            throw new Error(`${run.name}: ${error.message}\n${errors.join('\n')}`);
+            throw new Error(`${run.name}: ${error.message}\nframes: ${frames.join(', ')}\n${errors.join('\n')}`);
         } finally {
             await browser.close();
         }

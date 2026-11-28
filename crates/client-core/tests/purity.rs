@@ -34,20 +34,24 @@ fn core_is_sans_io() {
         }
     }
     let manifest = include_str!("../Cargo.toml");
-    let dependencies: Vec<_> = manifest
-        .split_once("[dependencies]\n")
-        .unwrap()
-        .1
-        .lines()
-        .take_while(|line| !line.starts_with('['))
-        .filter_map(|line| {
-            line.split(['.', ' ', '='])
-                .next()
-                .filter(|key| !key.is_empty())
-        })
-        .collect();
-    assert_eq!(
-        dependencies,
-        ["cctg-front", "serde", "serde_json", "transcript"]
-    );
+    for manifest in [
+        manifest.to_owned(),
+        manifest.replace("\r\n", "\n").replace('\n', "\r\n"),
+    ] {
+        let dependencies: Vec<_> = manifest
+            .lines()
+            .skip_while(|line| line.trim() != "[dependencies]")
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .filter_map(|line| {
+                line.split(['.', ' ', '='])
+                    .next()
+                    .filter(|key| !key.is_empty())
+            })
+            .collect();
+        assert_eq!(
+            dependencies,
+            ["cctg-front", "serde", "serde_json", "transcript"]
+        );
+    }
 }
