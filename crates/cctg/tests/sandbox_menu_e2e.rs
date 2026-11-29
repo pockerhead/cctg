@@ -735,8 +735,13 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
     })
     .await;
     hub.press("menu:s:0").await;
+    // Rows can be rendered before the actor has bound the agents and refreshed
+    // their controls. A callback answer also does not wait for the menu edit.
+    let enable = format!("menu:sb:0:{PRESSED_SLOT}");
     let menu = hub
-        .menu_until("five rows", |menu| menu.text.contains("\n5. "))
+        .menu_until("five rows with the sandbox control", |menu| {
+            menu.text.contains("\n5. ") && menu.buttons.iter().any(|(_, data)| data == &enable)
+        })
         .await;
     assert!(has_button(&menu, PRESSED_SLOT, "🔒"), "{:?}", menu.buttons);
     assert!(
