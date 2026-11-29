@@ -10,17 +10,20 @@ const [root, shots] = process.argv.slice(2).map(p => resolve(p));
 if (!root || !shots) throw new Error('usage: node ci/web-smoke.mjs <web-out dir> <screenshot dir>');
 const snapshot = await readFile(new URL('./web-smoke-snapshot.json', import.meta.url), 'utf8');
 const slots = JSON.parse(snapshot).snapshot.slots;
-const { prompt, tools, initial: initialText, live: liveText, long } = JSON.parse(
+const { prompt, tools, initial: initialText, live: liveText, long, fullText } = JSON.parse(
     await readFile(new URL('./web-smoke-items.json', import.meta.url), 'utf8'),
 );
-const answer = (offset, text) => ({ offset, index: 0, body: { type: 'agent_text', text, answer: true } });
-const initialItems = [{ offset: 0, index: 0, body: { type: 'user_message', text: prompt, origin: 'terminal' } }, ...tools, answer(10, initialText)];
-const longAnswer = answer(15, [long.start,
-    ...Array.from({ length: long.repetitions }, (_, i) => `Абзац ${i + 1}. ${long.paragraph}`),
-    '```text\nnotes/index-v2.md -> notes/reading-position.md\n```', long.end,
-].join('\n\n'));
+const uiPrefs = 'cctg-ui-view-v2';
+const agentText = (offset, text, answer) => ({ offset, index: 0, body: { type: 'agent_text', text, answer } });
+const initialItems = [{ offset: 0, index: 0, body: { type: 'user_message', text: prompt, origin: 'terminal' } }, ...tools, agentText(10, initialText, true)];
+const longOffset = 15;
+const paragraphs = Array.from({ length: long.repetitions }, (_, i) => `Абзац ${i + 1}. ${long.paragraph}`);
+const longItem = ({ start, end, answer }) => agentText(longOffset, [start, ...paragraphs,
+    '```text\nnotes/index-v2.md -> notes/reading-position.md\n```', end,
+].join('\n\n'), answer);
 const attachedFrames = ['1:redeem', '2:hello', '2:attach_frontend'];
 const sessionFrames = [...attachedFrames, '2:read_items', '2:watch'];
+const reattachFrames = ['3:hello', '3:attach_frontend'];
 const scenes = [
     { name: 'desk-fleet', width: 1440, height: 900 },
     { name: 'desk-session', width: 1440, height: 900, slot: 2, title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок' },
@@ -28,8 +31,12 @@ const scenes = [
     { name: 'mob-session', width: 390, height: 844, slot: 1, title: '[atlas] notebook · Навигация в заметках', request: 'Как сохранить место в длинной заметке?' },
     { name: 'mob-perm', width: 390, height: 844, slot: 2, title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок' },
 ];
-const longScene = { ...scenes.find(scene => scene.name === 'mob-session'), name: 'mob-long-answer', longAnswer: true };
-scenes.push(longScene);
+const mobileSession = scenes.find(scene => scene.name === 'mob-session');
+scenes.push(
+    { ...mobileSession, name: 'mob-long-answer', long: { ...long, answer: true } },
+    { ...mobileSession, name: 'mob-long-text', long: { ...fullText, answer: false }, reload: true },
+    { ...mobileSession, name: 'mob-storage-denied', long: { ...fullText, answer: false }, denyStorage: true },
+);
 const TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'text/javascript',
@@ -82,57 +89,111 @@ async function capture(page, path, scene) {
     return image;
 }
 
-async function checkLongAnswer(page, mirror, shot) {
-    await page.keyboard.press('Home');
-    const start = mirror.getByText(long.start, { exact: true });
-    const short = mirror.getByText(initialText, { exact: true });
-    await start.waitFor();
-    await short.waitFor();
-    const startBox = await start.boundingBox();
-    assert.ok(startBox?.width && startBox?.height, 'long answer has no start layout');
+// Rune mirrors each scroll viewport with a clipped parent and translated content.
+const scrollContent = '[data-rune-scroll-content]';
+const translation = outer => outer.evaluate(el => new DOMMatrixReadOnly(el.style.transform || undefined).m42);
+async function wheelIn(page, outer, deltaY) {
+    const point = await outer.evaluate(el => {
+        const view = el.parentElement.getBoundingClientRect();
+        return [view.left + view.width / 2, view.top + view.height / 2];
+    });
+    await page.mouse.move(...point);
+    await page.mouse.wheel(0, deltaY);
+}
 
-    // Rune mirrors each scroll viewport with a clipped parent and a translated content layer.
-    // Use the short row as the outer scroll reference; a tall row must not introduce another one.
-    const selector = '[data-rune-scroll-content]';
-    const outer = await short.evaluateHandle((el, selector) => el.closest(selector), selector);
-    assert.ok(outer.asElement(), 'short answer has no conversation scroller');
-    assert.ok(await start.evaluate((el, { outer, selector }) => {
-        const view = outer.parentElement.getBoundingClientRect();
+// Used inside the browser; require the exact same outer scroller, not just a mounted node.
+function visibleParagraph({ outer, marker, selector, expectedTop, beforeY }) {
+    const view = outer.parentElement?.getBoundingClientRect();
+    if (!view || (beforeY !== undefined && new DOMMatrixReadOnly(outer.style.transform || undefined).m42 >= beforeY)) return false;
+    for (const el of outer.querySelectorAll('p')) {
+        if (el.textContent !== marker || el.closest(selector) !== outer) continue;
         const rect = el.getBoundingClientRect();
-        return el.closest(selector) === outer && rect.top >= view.top && rect.bottom <= view.bottom;
-    }, { outer, selector }), 'long answer must start fully visible inside the same conversation scroller');
+        const top = rect.top - view.top;
+        if (rect.height > 0 && top >= 0 && rect.bottom <= view.bottom &&
+            (expectedTop === undefined || Math.abs(top - expectedTop) <= 2)) return { top };
+    }
+    return false;
+}
 
-    const end = mirror.getByText(long.end, { exact: true });
+async function checkLongAnswer(page, mirror, shot, item) {
+    const live = mirror.getByText(liveText, { exact: true });
+    const outer = await live.evaluateHandle((el, selector) => el.closest(selector), scrollContent);
+    assert.ok(outer.asElement(), 'live answer has no conversation scroller');
+    const args = { outer, selector: scrollContent };
+    await wheelIn(page, outer, -100_000);
+    await page.waitForFunction(visibleParagraph, { ...args, marker: item.start });
+    await page.waitForFunction(visibleParagraph, { ...args, marker: initialText });
+    const end = mirror.getByText(item.end, { exact: true });
     await end.waitFor({ state: 'attached' });
     assert.ok(await end.evaluate((el, { outer, selector }) => {
         const view = outer.parentElement.getBoundingClientRect();
         return el.closest(selector) === outer && el.getBoundingClientRect().top >= view.bottom;
-    }, { outer, selector }), 'end marker must start below the conversation viewport');
-    const beforeY = await outer.evaluate(el => new DOMMatrixReadOnly(el.style.transform || undefined).m42);
+    }, args), 'end marker must start below the conversation viewport');
+    const beforeY = await translation(outer);
     const before = await shot('-before');
 
-    await page.mouse.move(startBox.x + startBox.width / 2, startBox.y + startBox.height / 2);
-    await page.mouse.wheel(0, 5000);
-    await page.waitForFunction(({ outer, selector, marker, beforeY }) => {
-        const view = outer.parentElement?.getBoundingClientRect();
-        if (!view || new DOMMatrixReadOnly(outer.style.transform || undefined).m42 >= beforeY) return false;
-        return Array.from(outer.querySelectorAll('p')).some(el => {
-            if (el.textContent !== marker || el.closest(selector) !== outer) return false;
-            const rect = el.getBoundingClientRect();
-            return rect.height > 0 && rect.top >= view.top && rect.bottom <= view.bottom;
-        });
-    }, { outer, selector, marker: long.end, beforeY });
+    await wheelIn(page, outer, 100_000);
+    await page.waitForFunction(visibleParagraph, { ...args, marker: item.end, beforeY });
     // The geometry uses the mirror. The PNG pair is for visual inspection of the rasterized marker.
     const after = await shot('-after');
     assert.ok(!before.equals(after), 'canvas did not change after scrolling to the end marker');
-    await outer.dispose();
-    await mirror.getByText(liveText, { exact: true }).waitFor();
+    await live.waitFor();
+    return outer;
+}
+
+async function saveMidAnswer(page, mirror, outer, scene, session) {
+    const marker = paragraphs[Math.floor(paragraphs.length / 2)];
+    const paragraph = mirror.getByText(marker, { exact: true });
+    const delta = await paragraph.evaluate((el, outer) => {
+        const view = outer.parentElement.getBoundingClientRect();
+        return el.getBoundingClientRect().top - (view.top + view.height / 4);
+    }, outer);
+    assert.ok(delta < -300, 'midpoint must be distinctly above the tail');
+    await wheelIn(page, outer, delta);
+    const position = await page.waitForFunction(({ key, offset }) => {
+        const data = JSON.parse(localStorage.getItem(key));
+        const pos = data?.view_v2?.position;
+        return Array.isArray(pos) && pos[0] === offset && pos[1] === 0 && pos[2] > 0 ? data : false;
+    }, { key: uiPrefs, offset: longOffset });
+    const saved = await position.jsonValue();
+    assert.equal(saved.detail, 'full');
+    assert.equal(saved.view_v2.detail, 'full');
+    assert.equal(saved.view_v2.slot, scene.slot);
+    assert.deepEqual(saved.view_v2.feed, [session, null]);
+    const location = await page.waitForFunction(visibleParagraph, { outer, marker, selector: scrollContent });
+    return { marker, expectedTop: (await location.jsonValue()).top };
+}
+
+async function checkSearchIme(page, mirror, search, click, scene) {
+    const original = mirror.getByRole('treeitem', { name: /Обновление индекса/ });
+    const match = mirror.getByRole('treeitem', { name: scene.title, exact: true });
+    await click(search);
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Text input');
+    const cdp = await page.context().newCDPSession(page);
+    try {
+        const text = 'Навигация';
+        await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+        await page.waitForFunction(text => document.activeElement?.value === text, text);
+        assert.equal(await original.count(), 1, 'uncommitted IME text must not filter Fleet');
+        await cdp.send('Input.insertText', { text });
+        await original.waitFor({ state: 'detached' });
+        await match.waitFor();
+        await page.keyboard.press('ControlOrMeta+a');
+        await page.keyboard.press('Backspace');
+        await original.waitFor();
+    } finally {
+        await cdp.detach();
+    }
 }
 
 try {
     for (const run of runs) for (const scene of scenes) {
-        const expectedFrames = scene.slot ? sessionFrames : attachedFrames;
+        const firstFrames = scene.slot ? sessionFrames : attachedFrames;
+        const expectedFrames = [...firstFrames,
+            ...(scene.reload || scene.denyStorage ? [...reattachFrames, '3:read_items', '3:watch'] : []),
+        ];
         const session = scene.slot ? slots[scene.slot - 1].current_session : null;
+        const items = scene.long ? [...initialItems, longItem(scene.long)] : initialItems;
         const browser = await chromium.launch({ headless: true, args: run.args });
         const errors = [];
         const frames = [];
@@ -144,6 +205,23 @@ try {
                 colorScheme: 'dark', reducedMotion: 'reduce', serviceWorkers: 'block',
             });
             page.setDefaultTimeout(60_000);
+            if (scene.denyStorage) {
+                // Deny only the UI preference record; credentials still let the new runtime attach.
+                await page.addInitScript(key => {
+                    for (const method of ['getItem', 'setItem']) {
+                        const original = Storage.prototype[method];
+                        Storage.prototype[method] = function (name, ...args) {
+                            if (name === key) {
+                                const counter = `denied-${method}`;
+                                document.documentElement.setAttribute(counter,
+                                    Number(document.documentElement.getAttribute(counter)) + 1);
+                                throw new DOMException('Smoke UI storage denied', 'SecurityError');
+                            }
+                            return original.call(this, name, ...args);
+                        };
+                    }
+                }, uiPrefs);
+            }
             page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
             page.on('console', message => {
                 if (message.type() === 'error') errors.push(`console: ${message.text()}`);
@@ -183,12 +261,12 @@ try {
                             assert.ok(msg.agent == null && msg.at.dir === 'before' && msg.at.to == null);
                             assert.ok(Number.isSafeInteger(msg.req) && msg.req > 0);
                             socket.send(JSON.stringify({ v: 1, type: 'items', req: msg.req,
-                                page: { from: 0, to: 20, items: scene.longAnswer ? [...initialItems, longAnswer] : initialItems } }));
+                                page: { from: 0, to: 20, items } }));
                         } else if (msg.type === 'watch') {
                             assert.equal(msg.session, session);
                             assert.equal(msg.from, 20);
                             socket.send(JSON.stringify({ v: 1, type: 'live', session,
-                                page: { from: 20, to: 40, items: [answer(20, liveText)] } }));
+                                page: { from: 20, to: 40, items: [agentText(20, liveText, true)] } }));
                         }
                     } catch (e) {
                         errors.push(`mock peer: ${e.message}`);
@@ -197,9 +275,13 @@ try {
                 });
             });
 
+            const ready = async () => {
+                await page.locator('canvas[data-rune-canvas]').waitFor();
+                await page.locator('#status').waitFor({ state: 'detached' });
+            };
+            const checkRenderer = () => assert.equal(gpu, run.name === 'webgpu', 'unexpected browser renderer');
             await page.goto(`${base}/?cpu=${run.cpu}`);
-            await page.locator('canvas[data-rune-canvas]').waitFor();
-            await page.locator('#status').waitFor({ state: 'detached' });
+            await ready();
             const mirror = page.locator('[data-rune-a11y]');
             await mirror.getByText('Подключить клиент', { exact: true }).waitFor();
             const linkField = mirror.getByRole('textbox', { name: 'Ссылка подключения', exact: true });
@@ -219,37 +301,92 @@ try {
                 assert.ok(bounds?.width && bounds?.height, 'interactive surface has no layout');
                 await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
             };
-            await fleet.waitFor();
-            await search.waitFor();
-            await mirror.getByRole('treeitem', { name: /Обновление индекса/ }).waitFor();
+            const indexer = mirror.getByRole('treeitem', { name: /Обновление индекса/ });
+            const waitFleet = async () => {
+                await fleet.waitFor();
+                await search.waitFor();
+                await indexer.waitFor();
+            };
+            await waitFleet();
             assert.deepEqual(frames, attachedFrames, 'fresh Fleet must not open a feed');
+            if (scene.reload) await checkSearchIme(page, mirror, search, click, scene);
 
-            if (scene.slot) {
-                await click(mirror.getByRole('treeitem', { name: scene.title, exact: true }));
+            const live = mirror.getByText(liveText, { exact: true });
+            const selectSession = () => click(mirror.getByRole('treeitem', { name: scene.title, exact: true }));
+            const waitSession = async ({ waitLive = true } = {}) => {
                 await footer.waitFor();
-                const live = mirror.getByText(liveText, { exact: true });
-                if (scene.longAnswer) {
-                    await mirror.getByText(long.start, { exact: true }).or(live).first().waitFor();
+                await mirror.getByText(scene.request, { exact: true }).waitFor();
+                if (waitLive) await live.waitFor();
+            };
+            const shot = (suffix = '') => capture(page, resolve(shots, `${run.name}-${scene.name}${suffix}.png`), scene);
+            if (scene.slot) {
+                await selectSession();
+                await waitSession();
+                const start = scene.long && mirror.getByText(scene.long.start, { exact: true });
+                const end = scene.long && mirror.getByText(scene.long.end, { exact: true });
+                if (scene.long?.answer === false) {
+                    assert.equal(await start.count(), 0, 'Brief must not render the Full-only start marker');
+                    assert.equal(await end.count(), 0, 'Brief must not render the Full-only end marker');
+                }
+                const deniedWrites = async () => Number(await page.locator('html').getAttribute('denied-setItem'));
+                const writesBeforeFull = scene.denyStorage ? await deniedWrites() : 0;
+                if (scene.long?.answer !== true) {
+                    await click(mirror.getByRole('button', { name: 'Full', exact: true }));
+                    if (!scene.denyStorage) {
+                        await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.detail === 'full', uiPrefs);
+                    }
+                }
+                if (scene.denyStorage) {
+                    await end.waitFor({ state: 'attached' });
+                    assert.ok(await deniedWrites() > writesBeforeFull,
+                        'Full must work despite a failed UI preference write');
+                } else if (scene.long) {
+                    const outer = await checkLongAnswer(page, mirror, shot, scene.long);
+                    if (scene.reload) {
+                        const position = await saveMidAnswer(page, mirror, outer, scene, session);
+                        await shot('-before-reload');
+                        await outer.dispose();
+                        checkRenderer();
+                        gpu = false;
+                        await page.reload();
+                        await ready();
+                        await waitSession({ waitLive: false }); // The tail may be unmounted at the restored position.
+                        const restored = await mirror.getByText(position.marker, { exact: true })
+                            .evaluateHandle((el, selector) => el.closest(selector), scrollContent);
+                        assert.ok(restored.asElement(), 'restored feed has no conversation scroller');
+                        await page.waitForFunction(visibleParagraph, { outer: restored, selector: scrollContent, ...position });
+                        await shot('-after-reload');
+                        await restored.dispose();
+                    } else {
+                        await outer.dispose();
+                    }
                 } else {
                     await mirror.getByText(initialText, { exact: true }).waitFor();
-                    await live.waitFor();
+                    await shot();
                 }
-                await mirror.getByText(scene.request, { exact: true }).waitFor();
-            }
-            const shot = (suffix = '') => capture(page, resolve(shots, `${run.name}-${scene.name}${suffix}.png`), scene);
-            if (scene.longAnswer) await checkLongAnswer(page, mirror, shot);
-            else await shot();
-            if (scene.slot) {
+                if (scene.denyStorage) {
+                    checkRenderer();
+                    gpu = false;
+                    await page.reload();
+                    await ready();
+                    await waitFleet();
+                    assert.ok(Number(await page.locator('html').getAttribute('denied-getItem')) > 0);
+                    assert.deepEqual(frames, [...sessionFrames, ...reattachFrames], 'denied storage must not restore a feed');
+                    await selectSession();
+                    await waitSession();
+                    assert.equal(await end.count(), 0, 'denied storage must not restore Full');
+                }
                 await click(mirror.getByRole('button', { name: scene.width < 760 ? 'Назад' : 'Fleet', exact: true }));
                 await footer.waitFor({ state: 'detached' });
                 await search.waitFor();
+            } else {
+                await shot();
             }
-            assert.equal(sockets, 2);
+            assert.equal(sockets, scene.reload || scene.denyStorage ? 3 : 2);
             assert.deepEqual(frames, expectedFrames);
-            if (run.name === 'webgpu') assert.ok(gpu, 'expected the WebGPU renderer');
-            else assert.ok(!gpu, 'forced CPU smoke unexpectedly selected WebGPU');
+            checkRenderer();
             assert.deepEqual(errors, []);
-            console.log(`${run.name}/${scene.name}: fresh Fleet${scene.slot ? ', Session, live items, Back' : ''}; exact viewport and read-only frames`);
+            console.log(`${run.name}/${scene.name}: exact viewport, renderer and read-only frames`);
         } catch (error) {
             throw new Error(`${run.name}/${scene.name}: ${error.message}\nframes: ${frames.join(', ')}\n${errors.join('\n')}`);
         } finally {
