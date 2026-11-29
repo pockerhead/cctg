@@ -28,7 +28,7 @@ use super::status::Activity;
 use crate::fleet::{
     Answer, Behavior, Body, Child, ChildKind, Compacting, Cursor, Event, InteractionKey,
     InteractionState, InteractionView, MetricsView, Question, QuestionOption, Resync, SessionKind,
-    SessionView, SlotPhase, SlotView, Snapshot, ToolRun, Via,
+    SessionView, SlotPhase, SlotView, Snapshot, ToolRun,
 };
 use crate::wire;
 
@@ -276,12 +276,12 @@ fn prompt_state(prompt: &Prompt) -> InteractionState {
         } => InteractionState::Selected {
             behavior: behavior(chosen),
             by: prompt.decided_by.clone(),
-            via: Via::Telegram,
+            via: prompt.decided_via.clone(),
         },
         permissions::State::Decided(chosen) => InteractionState::Decided {
             behavior: Some(behavior(chosen)),
             by: prompt.decided_by.clone(),
-            via: Via::Telegram,
+            via: prompt.decided_via.clone(),
         },
         permissions::State::Closed => InteractionState::Closed,
         permissions::State::Expired => InteractionState::Expired,
@@ -771,6 +771,7 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::Via;
     use crate::hub::chat::{Chat, PrivateChat};
     use crate::hub::registry::{Block, SubagentEntry};
     use crate::wire::{AskedOption, AskedQuestion, HookEvent, HookPost, PermissionRequest};
@@ -1058,6 +1059,47 @@ mod tests {
                     behavior: Some(Behavior::Allow),
                     by: Some("Anna".into()),
                     via: Via::Telegram,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prompt_decided_from_a_frontend_projects_its_via() {
+        let mut world = World::default();
+        world.start(A, r"C:\Work\One");
+        let key = world.prompt(A, "abcde");
+        if let Some(prompt) = world.prompts.get_mut(key) {
+            prompt.decided_via = Via::Frontend {
+                frontend: "f1".into(),
+            };
+        }
+        let got = prompt_states(
+            &mut world,
+            key,
+            &[
+                permissions::State::Selected {
+                    behavior: wire::Behavior::Allow,
+                    verdict_id: 9,
+                },
+                permissions::State::Decided(wire::Behavior::Allow),
+            ],
+        );
+        let via = Via::Frontend {
+            frontend: "f1".into(),
+        };
+        assert_eq!(
+            states(&got),
+            vec![
+                InteractionState::Selected {
+                    behavior: Behavior::Allow,
+                    by: None,
+                    via: via.clone(),
+                },
+                InteractionState::Decided {
+                    behavior: Some(Behavior::Allow),
+                    by: None,
+                    via,
                 },
             ]
         );

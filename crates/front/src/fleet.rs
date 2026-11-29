@@ -130,8 +130,7 @@ pub enum Behavior {
 #[serde(rename_all = "snake_case")]
 pub enum Via {
     Telegram,
-    /// A frontend record id (roadmap step 8 sets it; the hub sends only
-    /// `Telegram` until then).
+    /// A frontend record id (TASK-107).
     Frontend {
         frontend: String,
     },

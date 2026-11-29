@@ -486,6 +486,12 @@ async fn relay(
                             items.watches.remove(&session);
                             true
                         }
+                        // TASK-107: the action plane is wired in a later
+                        // step; until then the hub answers like one that
+                        // cannot act.
+                        Ok(FrontMsg::Submit { .. } | FrontMsg::Decide { .. } | FrontMsg::Answer { .. }) => {
+                            link.error(ErrorCode::Unsupported, None).await
+                        }
                         Err(FrameError::UnknownType(kind)) => {
                             link.error(ErrorCode::UnknownType, Some(kind)).await
                         }
