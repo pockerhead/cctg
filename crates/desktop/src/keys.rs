@@ -1,15 +1,20 @@
 use crate::{
-    state::{Region, State},
+    state::{Region, Route, State},
     view::{
-        list,
+        fleet, list,
         tree::{self, Entry},
     },
 };
-use cctg_client_core::{Command, Row, protocol_fleet::InteractionState};
+use cctg_client_core::{Command, Row, protocol_fleet::InteractionView};
 use rune::{Chord, KeyEvent, Tx};
 use rune_kit::{ComboboxEvent, ComboboxOption};
 
 pub const TREE: &str = "tree";
+pub const SEARCH: &str = "session-search";
+
+pub(crate) fn dock_key(i: &InteractionView) -> String {
+    format!("dock-{}", i.key.0.replace('%', "%25").replace('/', "%2F"))
+}
 pub const FEED: &str = "conversation";
 pub const ANSWER_START: &str = "answer-start";
 pub const ANSWER_END: &str = "answer-end";
@@ -24,11 +29,13 @@ fn is(ev: &KeyEvent, tx: &Tx, spec: &str) -> bool {
     Chord::parse(spec).is_ok_and(|c| c.matches_tx(ev, tx))
 }
 
+pub(crate) fn activate(ev: &KeyEvent, tx: &Tx) -> bool {
+    is(ev, tx, "enter") || is(ev, tx, "space")
+}
+
 pub fn commands(s: &State) -> Vec<ComboboxOption> {
     let mut options: Vec<_> = [
-        ("sessions", "Перейти к дереву", "G S"),
-        ("feed", "Перейти к ленте", "G F"),
-        ("requests", "Перейти к запросам", ""),
+        ("sessions", "Перейти к списку", "G S"),
         ("detail", "Brief / Full", ""),
         ("diff-mode", "Diff: split / unified", ""),
         ("reconnect", "Переподключиться", ""),
@@ -41,18 +48,21 @@ pub fn commands(s: &State) -> Vec<ComboboxOption> {
         ..ComboboxOption::new(id, label)
     })
     .collect();
-    options.extend(
-        s.tree
-            .iter()
-            .flat_map(|h| &h.folders)
-            .flat_map(|f| &f.slots)
-            .map(|slot| {
-                ComboboxOption::new(
-                    format!("open-{}", slot.slot),
-                    format!("Открыть: {}", slot.title),
-                )
-            }),
-    );
+    if s.selected.is_some() {
+        options.push(ComboboxOption {
+            detail: "G F".into(),
+            ..ComboboxOption::new("feed", "Перейти к ленте")
+        });
+    }
+    if fleet::dock_requests(s).next().is_some() {
+        options.push(ComboboxOption::new("requests", "Перейти к запросам"));
+    }
+    options.extend(fleet::cards(s).into_iter().map(|card| {
+        ComboboxOption::new(
+            format!("open-{}", card.slot.slot),
+            format!("Открыть: {}", card.slot.title),
+        )
+    }));
     options
 }
 
@@ -63,11 +73,13 @@ pub fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         "feed" => return focus(s, Region::Feed, tx),
         "requests" => return focus(s, Region::Dock, tx),
         "join" => {
+            s.suspend_feed();
             s.editing_join = true;
             s.form_error = None;
             return tx.focus(JOIN, true);
         }
         "forget" => {
+            s.suspend_feed();
             s.confirm_forget = true;
             return tx.focus("cancel-forget", true);
         }
@@ -87,24 +99,81 @@ pub fn choose(s: &mut State, id: &str, tx: &mut Tx) {
     }
 }
 
+pub fn back(s: &mut State, tx: &mut Tx) {
+    s.set_route(Route::Fleet, Region::Tree);
+    focus(s, Region::Tree, tx);
+}
+
 pub fn focus(s: &mut State, region: Region, tx: &mut Tx) {
-    s.region = region;
     match region {
         Region::Tree => {
+            let route = if s.narrow { Route::Fleet } else { s.route };
+            s.set_route(route, region);
             let key = tree::entries(s)
                 .find(|e| s.tree_cursor.as_ref().is_some_and(|k| k == &e.key()))
                 .or_else(|| tree::entries(s).next())
-                .map_or_else(|| TREE.into(), |e| e.key());
+                .map_or_else(|| SEARCH.into(), |e| e.key());
             tx.focus(key, true);
         }
-        Region::Feed => tx.focus(FEED, true),
-        Region::Dock => tx.focus("dock-0", true),
+        Region::Feed if s.selected.is_some() => {
+            s.set_route(Route::Session, region);
+            tx.focus(FEED, true);
+        }
+        Region::Dock => {
+            let first = fleet::dock_requests(s).next().map(dock_key);
+            if let Some(key) = first {
+                s.set_route(Route::Session, region);
+                tx.focus(key, true);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn change_entries(s: &mut State, tx: &mut Tx, edit: impl FnOnce(&mut State)) {
+    let prior = entry_location(s, tx);
+    edit(s);
+    reconcile_entries(s, tx, prior);
+}
+
+pub(crate) fn entry_location(s: &State, tx: &Tx) -> Option<(usize, u32)> {
+    let key = tx.focused()?;
+    tree::entries(s)
+        .enumerate()
+        .find_map(|(i, e)| (e.key() == key).then(|| (i, e.parent())))
+}
+
+pub(crate) fn reconcile_entries(s: &mut State, tx: &mut Tx, prior: Option<(usize, u32)>) {
+    let entries: Vec<_> = tree::entries(s).map(|e| e.key()).collect();
+    if s.tree_cursor
+        .as_ref()
+        .is_some_and(|key| !entries.contains(key))
+    {
+        s.tree_cursor = None;
+    }
+    if let Some((index, parent)) = prior
+        && tx
+            .focused()
+            .is_some_and(|key| !entries.iter().any(|e| e == key))
+    {
+        let parent = slot_key(parent);
+        let key = if entries.contains(&parent) {
+            Some(parent)
+        } else {
+            entries
+                .get(index.min(entries.len().saturating_sub(1)))
+                .cloned()
+        };
+        s.tree_cursor = key.clone();
+        tx.focus(key.unwrap_or_else(|| SEARCH.into()), true);
     }
 }
 
 pub fn open_slot(s: &mut State, slot: u32, tx: &mut Tx) {
     s.open_slot(slot, tx);
-    focus(s, Region::Feed, tx);
+    if s.selected == Some(slot) && s.route == Route::Session {
+        focus(s, Region::Feed, tx);
+    }
 }
 
 pub fn cancel_join(s: &mut State, tx: &mut Tx) {
@@ -132,6 +201,10 @@ pub fn global(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             focus(s, s.region, tx);
             return true;
         }
+        return false;
+    }
+    if tx.focused() == Some(SEARCH) {
+        s.g_pending = false;
         return false;
     }
     let pending = std::mem::take(&mut s.g_pending);
@@ -190,7 +263,7 @@ pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if is(ev, tx, "enter") {
             let key = current.key();
             match current {
-                Entry::Slot(slot) => open_slot(s, slot.slot, tx),
+                Entry::Slot(slot, _) => open_slot(s, slot.slot, tx),
                 Entry::Child(slot, child) => {
                     let id = slot.slot;
                     let feed = tree::child_key(slot, child);
@@ -201,10 +274,9 @@ pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
-        let parent = match current {
-            Entry::Slot(slot) | Entry::Child(slot, _) => slot.slot,
-        };
-        if is(ev, tx, "right") && matches!(current, Entry::Slot(slot) if !slot.children.is_empty())
+        let parent = current.parent();
+        if is(ev, tx, "right")
+            && matches!(current, Entry::Slot(slot, _) if !slot.children.is_empty())
         {
             s.expanded.insert(parent);
             return true;
@@ -335,23 +407,18 @@ pub fn dock(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(delta) = step(ev, tx)
         && !s.g_pending
     {
-        let current: usize = tx
-            .focused()
-            .and_then(|k| k.strip_prefix("dock-"))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let n = s
-            .client
-            .fleet()
-            .interactions
-            .values()
-            .filter(|i| i.state == InteractionState::Open && Some(i.slot) == s.selected)
-            .count()
-            .max(1);
-        let to = format!("dock-{}", (current as isize + delta).rem_euclid(n as isize));
-        tx.focus(&to, true);
-        tx.scroll_into_view(to);
-        return true;
+        let entries: Vec<_> = fleet::dock_requests(s).map(dock_key).collect();
+        if !entries.is_empty() {
+            let current = entries
+                .iter()
+                .position(|key| tx.focused() == Some(key.as_str()))
+                .unwrap_or(0);
+            let to =
+                &entries[(current as isize + delta).rem_euclid(entries.len() as isize) as usize];
+            tx.focus(to, true);
+            tx.scroll_into_view(to);
+            return true;
+        }
     }
     global(s, ev, tx)
 }

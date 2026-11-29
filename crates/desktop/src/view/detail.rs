@@ -1,8 +1,6 @@
 use super::Tokens;
 use crate::state::State;
-use cctg_client_core::{
-    Down, JoinError, LinkFailure, Phase, proto::Bye, protocol_fleet::SlotPhase,
-};
+use cctg_client_core::{Down, JoinError, LinkFailure, Phase, proto::Bye};
 use rune::{El, col, text, tok::type_};
 
 pub(super) fn title(s: &State, t: &Tokens) -> El {
@@ -41,18 +39,8 @@ pub(super) fn title(s: &State, t: &Tokens) -> El {
                     "завершена"
                 }
             )
-        } else if slot.waiting || slot.state == SlotPhase::Waiting {
-            "Ждёт ответа".into()
-        } else if slot.busy {
-            "Работает".into()
         } else {
-            match slot.state {
-                SlotPhase::Alive => "На связи",
-                SlotPhase::Dead => "Завершена",
-                SlotPhase::NoChannel => "Нет канала",
-                SlotPhase::Waiting => "Ждёт ответа",
-            }
-            .into()
+            super::fleet::status(s, slot).label().into()
         };
         header = header.child(
             text(status)

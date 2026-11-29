@@ -22,16 +22,18 @@ const CHILD_LOG: &str = include_str!("../../transcript/tests/fixtures/subagent_h
 type Ui = Runtime<State>;
 
 fn runtime(size: (f32, f32)) -> (Ui, FakeTransport) {
+    runtime_with(size, MemStore::default(), Prefs::memory)
+}
+
+fn runtime_with(
+    size: (f32, f32),
+    store: MemStore,
+    prefs: impl Fn() -> Prefs + 'static,
+) -> (Ui, FakeTransport) {
     let wire = FakeTransport::default();
     let wire2 = wire.clone();
     let mut rt = App::new(spec())
-        .init(move || {
-            State::new(
-                Box::new(wire2.clone()),
-                Box::new(MemStore::default()),
-                Prefs::memory(),
-            )
-        })
+        .init(move || State::new(Box::new(wire2.clone()), Box::new(store.clone()), prefs()))
         .headless_runtime(size, Env::new(true, 1.0));
     settle(&mut rt);
     (rt, wire)
@@ -274,6 +276,16 @@ fn items(rt: &mut Ui, req: u64, items: Vec<Item>, to: u64) {
         },
     );
 }
+fn focus_first_slot(rt: &mut Ui) {
+    for _ in 0..12 {
+        if focused(rt, "slot-1") {
+            return;
+        }
+        key(rt, Key::Tab);
+    }
+    assert!(focused(rt, "slot-1"));
+}
+
 fn open(rt: &mut Ui, slot: u32) {
     rt.update(move |s, tx| s.open_slot(slot, tx));
     settle(rt);
@@ -285,8 +297,7 @@ fn entirely_by_keyboard() {
     join(&mut rt, &wire);
     fleet(&mut rt, false);
     assert!(has(&rt, "alpha") && has(&rt, "beta") && has(&rt, "app #2"));
-    key(&mut rt, Key::Tab);
-    assert!(focused(&rt, "slot-1"));
+    focus_first_slot(&mut rt);
     key(&mut rt, Key::Right);
     assert!(has(&rt, "↳ Explore crate") && has(&rt, "⇣ nested nested-f"));
     key(&mut rt, Key::Enter);
@@ -323,7 +334,7 @@ fn entirely_by_keyboard() {
     assert!(find(&rt, "child-report").is_some());
     assert!(has(&rt, first_line));
     key(&mut rt, Key::Tab);
-    assert!(focused(&rt, "dock-0"));
+    assert!(focused(&rt, "dock-test-question"));
     assert!(has(&rt, "Confirm sample change"));
     assert!(has(&rt, "Ответить можно в Telegram"));
     command(&mut rt, "#2");
@@ -385,7 +396,7 @@ fn selected_slot_follows_its_current_session_but_keeps_a_valid_child() {
         let (mut rt, wire) = runtime((1280.0, 880.0));
         join(&mut rt, &wire);
         fleet(&mut rt, false);
-        key(&mut rt, Key::Tab);
+        focus_first_slot(&mut rt);
         if child {
             key(&mut rt, Key::Right);
             key(&mut rt, Key::Down);
@@ -425,7 +436,6 @@ fn selected_slot_follows_its_current_session_but_keeps_a_valid_child() {
             [slot_event, session_event]
         };
         for (i, event) in ordered.into_iter().enumerate() {
-            let rolls_over = matches!(&event, Event::SlotUpsert(_));
             frame(
                 &mut rt,
                 HubFrontMsg::Event {
@@ -433,7 +443,10 @@ fn selected_slot_follows_its_current_session_but_keeps_a_valid_child() {
                     event,
                 },
             );
-            if rolls_over {
+            if i == 0 {
+                assert_eq!(rt.state.open.as_ref().unwrap().session, PARENT);
+                assert!(has(&rt, "Previous conversation"));
+            } else {
                 assert_eq!(rt.state.open.as_ref().unwrap().session, NEXT);
                 assert!(rt.state.open.as_ref().unwrap().agent.is_none());
                 assert!(!has(&rt, "Previous conversation"));
@@ -455,7 +468,7 @@ fn a_full_latest_window_shows_the_limit_instead_of_older() {
     let (mut rt, wire) = runtime((1280.0, 880.0));
     join(&mut rt, &wire);
     fleet(&mut rt, false);
-    key(&mut rt, Key::Tab);
+    focus_first_slot(&mut rt);
     key(&mut rt, Key::Enter);
     let req = request(&wire, PARENT, None);
     frame(
@@ -486,10 +499,14 @@ fn narrow_has_a_single_column_and_operable_tabs() {
     join(&mut rt, &wire);
     fleet(&mut rt, false);
     assert!(find(&rt, "tree-column").is_none() && find(&rt, "dock-column").is_none());
-    assert!(find(&rt, "tabs").is_some());
+    assert!(find(&rt, "tabs").is_none());
     assert!(find(&rt, "conversation").is_none());
     typed(&mut rt, "g");
     typed(&mut rt, "f");
+    assert!(find(&rt, "conversation").is_none());
+    focus_first_slot(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(find(&rt, "tabs").is_some());
     let [x, _, width, _] = find(&rt, "conversation").unwrap().rect;
     assert!(x >= 0.0 && x + width <= 360.5 && width > 330.0);
     assert!(focused(&rt, "conversation"));
@@ -501,7 +518,7 @@ fn diff_and_markdown_use_the_kit_renderers() {
     let (mut rt, wire) = runtime((1280.0, 880.0));
     join(&mut rt, &wire);
     fleet(&mut rt, false);
-    key(&mut rt, Key::Tab);
+    focus_first_slot(&mut rt);
     key(&mut rt, Key::Enter);
     let code = "let sample = 42;";
     let call = Item {
@@ -595,7 +612,7 @@ fn tall_agent_markdown_pages_in_the_conversation_and_keeps_cursor() {
         let (mut rt, wire) = runtime((390.0, 844.0));
         join(&mut rt, &wire);
         fleet(&mut rt, false);
-        key(&mut rt, Key::Tab);
+        focus_first_slot(&mut rt);
         key(&mut rt, Key::Enter);
         assert!(focused(&rt, "conversation"));
         let req = request(&wire, PARENT, None);
@@ -710,7 +727,7 @@ fn keyboard_reveals_an_unmounted_tall_row_without_mounting_the_history() {
         let (mut rt, wire) = runtime((390.0, 844.0));
         join(&mut rt, &wire);
         fleet(&mut rt, false);
-        key(&mut rt, Key::Tab);
+        focus_first_slot(&mut rt);
         key(&mut rt, Key::Enter);
         let mut history: Vec<_> = (0..240)
             .map(|i| answer(i * 20, format!("Earlier line {i}")))
@@ -747,7 +764,7 @@ fn a_tall_prompt_retains_its_own_keyboard_scroll() {
     let (mut rt, wire) = runtime((390.0, 844.0));
     join(&mut rt, &wire);
     fleet(&mut rt, false);
-    key(&mut rt, Key::Tab);
+    focus_first_slot(&mut rt);
     key(&mut rt, Key::Enter);
     let prompt = Item {
         body: ItemBody::UserMessage {
@@ -777,7 +794,7 @@ fn prepending_identical_text_keeps_the_cursor_and_reset_drops_its_key() {
     let (mut rt, wire) = runtime((1280.0, 880.0));
     join(&mut rt, &wire);
     fleet(&mut rt, false);
-    key(&mut rt, Key::Tab);
+    focus_first_slot(&mut rt);
     key(&mut rt, Key::Enter);
     let req = request(&wire, PARENT, None);
     let page = |from, to, more, reset| ItemPage {
@@ -825,6 +842,215 @@ fn prepending_identical_text_keeps_the_cursor_and_reset_drops_its_key() {
     assert!(find(&rt, "cursor").is_none());
     key(&mut rt, Key::Up);
     assert_ne!(find(&rt, "cursor").unwrap().path, cursor_path);
+}
+
+#[test]
+fn fleet_ranks_before_host_and_filter_does_not_replace_selection() {
+    let (mut rt, wire) = runtime((390.0, 844.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    let mut worker = rt.state.client.fleet().sessions[PARENT].clone();
+    worker.id = "worker".into();
+    worker.host = "zeta".into();
+    worker.slot = 4;
+    worker.turn = true;
+    let slot = SlotView {
+        slot: 4,
+        host: worker.host.clone(),
+        folder: "app".into(),
+        ordinal: 1,
+        current_session: Some(worker.id.clone()),
+        state: SlotPhase::Alive,
+    };
+    for (seq, event) in [
+        (12, Event::SessionUpsert(Box::new(worker))),
+        (13, Event::SlotUpsert(slot)),
+    ] {
+        frame(&mut rt, HubFrontMsg::Event { seq, event });
+    }
+    assert_eq!(
+        elements(&rt)
+            .into_iter()
+            .filter_map(|e| e.key.filter(|k| k.starts_with("slot-")))
+            .collect::<Vec<_>>(),
+        ["slot-1", "slot-4", "slot-3", "slot-2"]
+    );
+    assert!(!wire.drain().iter().any(|s| matches!(s, Sent::Frame(bytes) if matches!(decode_up(bytes), Ok(FrontMsg::ReadItems { .. } | FrontMsg::Watch { .. })))));
+    focus_first_slot(&mut rt);
+    key(&mut rt, Key::Enter);
+    let req = request(&wire, PARENT, None);
+    items(
+        &mut rt,
+        req,
+        vec![answer(0, "Selected transcript".into())],
+        20,
+    );
+    wire.drain();
+    key(&mut rt, Key::Escape);
+    rt.update(|_, tx| tx.focus("filter-working", true));
+    settle(&mut rt);
+    assert!(focused(&rt, "filter-working"));
+    key(&mut rt, Key::Enter);
+    assert!(find(&rt, "slot-4").is_some() && find(&rt, "slot-1").is_none());
+    assert_eq!(rt.state.selected, Some(1));
+    typed(&mut rt, "g");
+    typed(&mut rt, "f");
+    assert!(has(&rt, "Selected transcript"));
+    assert!(wire.drain().is_empty());
+}
+
+#[test]
+fn search_opens_matching_children_only_in_the_projection() {
+    let (mut rt, wire) = runtime((390.0, 844.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    let mut parent = rt.state.client.fleet().sessions[PARENT].clone();
+    parent.children[0].label = "Ёлка Проверка".into();
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 12,
+            event: Event::SessionUpsert(Box::new(parent)),
+        },
+    );
+    assert!(!has(&rt, "Ёлка Проверка"));
+    typed(&mut rt, "g");
+    rt.update(|_, tx| tx.focus("session-search", true));
+    settle(&mut rt);
+    typed(&mut rt, "j");
+    assert!(has(&rt, "Нет совпадений"));
+    key(&mut rt, Key::Backspace);
+    rt.paste("  ёЛКА   проверка  ");
+    settle(&mut rt);
+    assert!(find(&rt, "slot-1").is_some() && find(&rt, "slot-3").is_none());
+    assert!(has(&rt, "Ёлка Проверка") && !has(&rt, "⇣ nested"));
+    assert!(rt.state.selected.is_none());
+    press(
+        &mut rt,
+        Key::Command('a'),
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    key(&mut rt, Key::Backspace);
+    assert!(find(&rt, "slot-3").is_some() && !has(&rt, "Ёлка Проверка"));
+    assert!(!wire.drain().iter().any(|s| matches!(s, Sent::Frame(bytes) if matches!(decode_up(bytes), Ok(FrontMsg::ReadItems { .. } | FrontMsg::Watch { .. })))));
+}
+
+#[test]
+fn exact_child_and_measured_row_restore_after_restart() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("anchor-{}", std::process::id()));
+    let path = dir.join("prefs.json");
+    let store = MemStore::default();
+    let fresh = || {
+        let path = path.clone();
+        runtime_with((390.0, 844.0), store.clone(), move || Prefs::at(&path))
+    };
+    let history = || {
+        (0..200)
+            .map(|i| answer(i * 20, format!("Reading marker {i}")))
+            .collect()
+    };
+    let (mut rt, wire) = fresh();
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    focus_first_slot(&mut rt);
+    key(&mut rt, Key::Right);
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Enter);
+    items(
+        &mut rt,
+        request(&wire, PARENT, Some(AGENT)),
+        history(),
+        4_000,
+    );
+    key(&mut rt, Key::PageUp);
+    key(&mut rt, Key::PageUp);
+    for _ in 0..80 {
+        rt.frame(DT);
+    }
+    let saved: serde_json::Value = Prefs::at(&path).get("view_v2").unwrap();
+    let position = saved["position"]
+        .as_array()
+        .expect("not tail or unmeasured");
+    let offset = position[0].as_u64().unwrap();
+    let inset = position[2].as_f64().unwrap() as f32;
+    assert!(offset > 0 && offset < 3_800);
+    let marker = format!("Reading marker {}", offset / 20);
+    let before =
+        text_element(&rt, &marker).unwrap().rect[1] - find(&rt, "conversation").unwrap().rect[1];
+    assert!(
+        (before + inset).abs() < 12.0,
+        "text inset versus row inset: {before} {inset}"
+    );
+    let relative = |rt: &Ui| {
+        text_element(rt, &marker).unwrap().rect[1] - find(rt, "conversation").unwrap().rect[1]
+    };
+    wire.drain();
+    key(&mut rt, Key::Escape);
+    assert!(find(&rt, "conversation").is_none());
+    typed(&mut rt, "g");
+    typed(&mut rt, "f");
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+    assert!(
+        (relative(&rt) - before).abs() < 2.0,
+        "before={before} after={} saved={saved}",
+        relative(&rt)
+    );
+    for size in [(1_280.0, 880.0), (390.0, 844.0)] {
+        rt.set_viewport(size, 1.0);
+        for _ in 0..40 {
+            rt.frame(DT);
+        }
+        assert!(
+            (relative(&rt) - before).abs() < 2.0,
+            "{size:?}: {} != {before}",
+            relative(&rt)
+        );
+    }
+    assert!(wire.drain().is_empty());
+    drop(rt);
+
+    let (mut rt, wire) = fresh();
+    event(&mut rt, LinkEvent::Up);
+    attached(&mut rt);
+    assert!(rt.state.open.is_none());
+    fleet(&mut rt, false);
+    assert_eq!(
+        rt.state.open.as_ref().unwrap().agent.as_deref(),
+        Some(AGENT)
+    );
+    items(
+        &mut rt,
+        request(&wire, PARENT, Some(AGENT)),
+        history(),
+        4_000,
+    );
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+    let after = text_element(&rt, &marker)
+        .expect("the same history item was mounted")
+        .rect[1]
+        - find(&rt, "conversation").unwrap().rect[1];
+    assert!((after - before).abs() < 2.0, "{before} != {after}");
+    drop(rt);
+
+    let mut unavailable = saved;
+    unavailable["feed"][1] = json!("missing-child");
+    Prefs::at(&path).set("view_v2", &unavailable).unwrap();
+    let (mut rt, wire) = fresh();
+    event(&mut rt, LinkEvent::Up);
+    attached(&mut rt);
+    fleet(&mut rt, false);
+    assert!(find(&rt, "slot-1").is_some());
+    assert!(rt.state.open.is_none() && rt.state.selected.is_none());
+    assert!(!wire.drain().iter().any(|s| matches!(s, Sent::Frame(bytes) if matches!(decode_up(bytes), Ok(FrontMsg::ReadItems { .. })))));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

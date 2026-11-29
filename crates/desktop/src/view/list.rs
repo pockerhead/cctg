@@ -125,7 +125,20 @@ fn message(s: &State, i: usize) -> El {
     let t = tokens();
     let row = &s.rows[i];
     let key = &s.row_keys[i];
-    let mut card = col().w_full().padding(10.0).gap(5.0);
+    let mount = s.scroll.mount;
+    let measured = key.clone();
+    let mut card =
+        col()
+            .w_full()
+            .padding(10.0)
+            .gap(5.0)
+            .on_layout_tx(move |s: &mut State, rect, tx| {
+                if s.scroll.mount == mount {
+                    s.scroll.rects.insert(measured.clone(), rect);
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+                tx.live_only();
+            });
     if s.cursor.as_ref() == Some(key) {
         card = card.border(1.0, t.line).radius(8.0).child(
             el().key("cursor")
@@ -279,10 +292,12 @@ fn read_error(why: ReadError) -> &'static str {
 }
 
 pub(super) fn conversation(s: &State, t: &Tokens) -> El {
-    let scroll_y = s.scroll_y.clone();
+    let mount = s.scroll.mount;
+    let scroll = s.scroll.pos.clone();
     let mut viewport = col()
         .key(keys::FEED)
         .w_full()
+        .h_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
@@ -291,8 +306,13 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
         .focusable(true)
         .focus_ring(2.0, -2.0, t.accent)
         .on_key(keys::feed)
-        .on_scroll_offset(move |p| {
-            scroll_y.set(p.offset[1]);
+        .on_scroll_offset(move |p| scroll.set(Some(p)))
+        .on_layout_tx(move |s: &mut State, rect, tx| {
+            if s.scroll.mount == mount {
+                s.viewport_measured(rect);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+            tx.live_only();
         });
     let old_hub = matches!(s.client.phase(), Phase::Attached { caps } if !caps.iter().any(|cap| cap == CAP_ITEMS));
     let feed = s.open.as_ref().and_then(|key| s.client.feeds().get(key));
@@ -333,7 +353,13 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
                     80.0,
                     |s: &State, i| s.row_keys[i].as_str().into(),
                     message,
-                ),
+                )
+                .on_visible_rows(move |s: &mut State, range| {
+                    if s.scroll.mount == mount {
+                        s.scroll.visible = range;
+                    }
+                    false
+                }),
         );
     }
     let viewport = viewport.scroll_bar(&s.kit);
@@ -366,5 +392,13 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
                 .py(4.0),
         );
     }
-    feed_panel.child(viewport)
+    feed_panel.child(
+        col()
+            .key(format!("feed-mount-{mount}"))
+            .grow(1.0)
+            .min_h(0.0)
+            .shrink()
+            .w_full()
+            .child(viewport),
+    )
 }

@@ -1,5 +1,6 @@
 mod detail;
 mod dock;
+pub(crate) mod fleet;
 pub(crate) mod list;
 mod shell;
 pub(crate) mod tree;
@@ -89,7 +90,29 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 tx.live_only();
             },
         );
-    let root = col().key("root").w_full().h_full().fill(fill);
+    let root =
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(fill)
+            .on_layout_tx(|s: &mut State, rect, tx| {
+                let narrow = rect[2] < NARROW;
+                if narrow != s.narrow {
+                    s.set_narrow(narrow);
+                    if narrow
+                        && s.route == crate::state::Route::Session
+                        && s.region == crate::state::Region::Tree
+                    {
+                        s.region = crate::state::Region::Feed;
+                        tx.focus(crate::keys::FEED, true);
+                    } else if tx.focused() == Some(crate::keys::FEED) {
+                        tx.focus(crate::keys::FEED, true);
+                    }
+                } else {
+                    tx.live_only();
+                }
+            });
     #[cfg(target_os = "macos")]
     let root = root.system_material(rune::SystemMaterial::Sidebar);
     let mut layer = Vec::new();

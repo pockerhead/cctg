@@ -1,7 +1,7 @@
 use super::{Tokens, button, detail, dock, list, panel, tree};
 use crate::{
     keys,
-    state::{Region, State},
+    state::{Region, Route, State},
 };
 use cctg_client_core::{Command, Detail, Phase};
 use rune::edit::TextEdit;
@@ -22,20 +22,26 @@ pub(super) fn shell(s: &State, t: &Tokens, narrow: bool, layer: &mut Vec<El>) ->
     if s.confirm_forget {
         return shell.child(confirm(s, t));
     }
-    shell = shell.child(if narrow {
-        match s.region {
-            Region::Tree => tree::tree(s, t),
-            Region::Feed => list::conversation(s, t),
-            Region::Dock => dock::dock(s, t),
-        }
+    if s.route == Route::Fleet {
+        return shell.child(tree::tree(s, t));
+    }
+    // Keep the conversation's Rune path across breakpoints so its virtual window and
+    // scroll anchor survive a layout change.
+    let mut columns = row()
+        .key("columns")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .gap(8.0);
+    if narrow {
+        columns = columns.child(if s.region == Region::Dock {
+            dock::dock(s, t)
+        } else {
+            list::conversation(s, t).h_full()
+        });
     } else {
-        row()
-            .key("columns")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .gap(8.0)
+        columns = columns
             .child(
                 col()
                     .key("tree-column")
@@ -50,8 +56,9 @@ pub(super) fn shell(s: &State, t: &Tokens, narrow: bool, layer: &mut Vec<El>) ->
                     .w(208.0)
                     .h_full()
                     .child(dock::dock(s, t)),
-            )
-    });
+            );
+    }
+    shell = shell.child(columns);
     if narrow {
         let mut tabs = row().key("tabs").w_full().gap(6.0);
         for (region, key, label) in [
@@ -59,6 +66,9 @@ pub(super) fn shell(s: &State, t: &Tokens, narrow: bool, layer: &mut Vec<El>) ->
             (Region::Feed, "tab-feed", "Лента"),
             (Region::Dock, "tab-dock", "Запросы"),
         ] {
+            if region == Region::Dock && super::fleet::dock_requests(s).next().is_none() {
+                continue;
+            }
             let active = region == s.region;
             tabs = tabs.child(
                 button(key, label, t)
@@ -90,6 +100,21 @@ fn top(s: &State, t: &Tokens, narrow: bool, layer: &mut Vec<El>) -> El {
         controls = controls.child(col().grow(1.0));
     }
     if !s.join_screen() && !s.confirm_forget {
+        let go = if s.route == Route::Session {
+            Some(button("back-fleet", "Назад", t).on_press_tx(keys::back))
+        } else if s.selected.is_some()
+            && (s.open.is_some() || s.selected.and_then(|id| s.slot(id)).is_some())
+        {
+            Some(
+                button("selected-session", "Лента", t)
+                    .on_press_tx(|s: &mut State, tx| keys::focus(s, Region::Feed, tx)),
+            )
+        } else {
+            None
+        };
+        if let Some(go) = go {
+            controls = controls.child(go);
+        }
         let detail = if s.detail == Detail::Brief {
             "Brief"
         } else {

@@ -6,6 +6,7 @@ mod keys;
 mod stage;
 pub mod state;
 mod view;
+mod view_prefs;
 
 pub use app::spec;
 

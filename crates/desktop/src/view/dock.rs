@@ -1,6 +1,6 @@
 use super::{Tokens, panel};
 use crate::{keys, state::State};
-use cctg_client_core::protocol_fleet::{Body, InteractionState};
+use cctg_client_core::protocol_fleet::Body;
 use rune::{El, ScrollSpec, col, text, tok::type_};
 use rune_kit::ScrollBar;
 
@@ -13,15 +13,9 @@ pub(super) fn dock(s: &State, t: &Tokens) -> El {
         .focus_group()
         .on_key(keys::dock);
     let mut entries = 0;
-    for interaction in s
-        .client
-        .fleet()
-        .interactions
-        .values()
-        .filter(|i| i.state == InteractionState::Open && Some(i.slot) == s.selected)
-    {
+    for interaction in super::fleet::dock_requests(s) {
         let mut card = col()
-            .key(format!("dock-{entries}"))
+            .key(keys::dock_key(interaction))
             .role("listitem")
             .focusable(true)
             .focus_ring(2.0, -1.0, t.accent)
@@ -37,6 +31,24 @@ pub(super) fn dock(s: &State, t: &Tokens) -> El {
                 .wrap_anywhere()
                 .w_full()
         };
+        if s.open
+            .as_ref()
+            .is_some_and(|key| key.session != interaction.session)
+        {
+            let source = s.selected.and_then(|id| s.slot(id)).and_then(|slot| {
+                slot.children.iter().find(|c| {
+                    c.id == interaction.session
+                        && c.kind == cctg_client_core::protocol_fleet::ChildKind::Nested
+                })
+            });
+            if let Some(source) = source {
+                card = card.child(
+                    text(format!("⇣ {}", source.label))
+                        .font(type_::LABEL)
+                        .color(t.muted),
+                );
+            }
+        }
         match &interaction.body {
             Body::Permission {
                 tool, description, ..
@@ -63,9 +75,6 @@ pub(super) fn dock(s: &State, t: &Tokens) -> El {
     if entries == 0 {
         list = list.child(
             text("Нет открытых запросов")
-                .key("dock-0")
-                .focusable(true)
-                .focus_ring(2.0, -1.0, t.accent)
                 .font(type_::BODY)
                 .color(t.muted),
         );
