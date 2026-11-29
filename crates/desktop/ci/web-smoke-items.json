@@ -1,0 +1,9 @@
+{
+  "prompt": "Что изменилось в навигации по заметкам?",
+  "tools": [
+    { "offset": 1, "index": 0, "body": { "type": "tool_call", "id": "read-index", "name": "Read", "kind": "read", "title": "Read: notes/index.md" } },
+    { "offset": 2, "index": 0, "body": { "type": "tool_call", "id": "edit-index", "name": "Edit", "kind": "edit", "title": "Edit: notes/index-v2.md" } }
+  ],
+  "initial": "Проверил переход между каталогом и заметкой. Выбранный раздел остаётся на месте при возврате.",
+  "live": "Фильтр не меняет открытый документ. При новом входе сохраняется точная позиция чтения."
+}

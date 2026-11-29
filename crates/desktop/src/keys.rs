@@ -1,7 +1,7 @@
 use crate::{
     state::{Region, Route, State},
     view::{
-        fleet, list,
+        Layout, dashboard, fleet, list,
         tree::{self, Entry},
     },
 };
@@ -15,6 +15,46 @@ pub const SEARCH: &str = "session-search";
 pub(crate) fn dock_key(i: &InteractionView) -> String {
     format!("dock-{}", i.key.0.replace('%', "%25").replace('/', "%2F"))
 }
+pub(crate) fn priority_key(request: &InteractionView) -> String {
+    format!("priority-{}", dock_key(request))
+}
+
+pub(crate) fn open_priority(s: &mut State, slot: u32, key: &str, tx: &mut Tx) {
+    open_slot(s, slot, tx);
+    if s.route == Route::Session && fleet::dock_requests(s).any(|request| dock_key(request) == key)
+    {
+        s.region = Region::Dock;
+        tx.focus(key, true);
+        tx.scroll_into_view(key.to_owned());
+    }
+}
+
+pub(crate) fn priority(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let entries = dashboard::priority(s);
+    if let Some(index) = entries
+        .iter()
+        .position(|request| tx.focused() == Some(&priority_key(request)))
+    {
+        if let Some(delta) = step(ev, tx)
+            && !s.g_pending
+        {
+            let key = priority_key(
+                entries[(index as isize + delta).rem_euclid(entries.len() as isize) as usize],
+            );
+            tx.focus(&key, true);
+            tx.scroll_into_view(key);
+            return true;
+        }
+        if activate(ev, tx) {
+            let request = entries[index];
+            let (slot, key) = (request.slot, dock_key(request));
+            open_priority(s, slot, &key, tx);
+            return true;
+        }
+    }
+    global(s, ev, tx)
+}
+
 pub const FEED: &str = "conversation";
 pub const ANSWER_START: &str = "answer-start";
 pub const ANSWER_END: &str = "answer-end";
@@ -48,7 +88,7 @@ pub fn commands(s: &State) -> Vec<ComboboxOption> {
         ..ComboboxOption::new(id, label)
     })
     .collect();
-    if s.selected.is_some() {
+    if session_available(s) {
         options.push(ComboboxOption {
             detail: "G F".into(),
             ..ComboboxOption::new("feed", "Перейти к ленте")
@@ -99,6 +139,85 @@ pub fn choose(s: &mut State, id: &str, tx: &mut Tx) {
     }
 }
 
+pub(crate) fn session_available(s: &State) -> bool {
+    s.selected.is_some() && (s.open.is_some() || s.selected.and_then(|id| s.slot(id)).is_some())
+}
+
+pub(crate) fn slot_focus_key(route: Route, slot: u32) -> String {
+    let key = slot_key(slot);
+    if route == Route::Fleet {
+        key
+    } else {
+        format!("sidebar-{key}")
+    }
+}
+
+pub(crate) fn open_details(s: &mut State, tx: &mut Tx) {
+    s.details_open = true;
+    tx.focus("details-close", true);
+}
+
+pub(crate) fn close_details(s: &mut State, tx: &mut Tx) {
+    s.details_open = false;
+    tx.focus("details-trigger", true);
+}
+
+pub(crate) fn details(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.details_open && s.layout != Layout::Wide && is(ev, tx, "escape") {
+        close_details(s, tx);
+        return true;
+    }
+    global(s, ev, tx)
+}
+
+fn request_keys(s: &State) -> Vec<String> {
+    match s.route {
+        Route::Fleet => dashboard::priority(s)
+            .into_iter()
+            .map(priority_key)
+            .collect(),
+        Route::Session => fleet::dock_requests(s).map(dock_key).collect(),
+    }
+}
+
+pub(crate) fn request_location(s: &State, tx: &Tx) -> Option<(usize, String)> {
+    let focused = tx.focused()?;
+    if !focused.starts_with("dock-") && !focused.starts_with("priority-") {
+        return None;
+    }
+    request_keys(s)
+        .into_iter()
+        .enumerate()
+        .find(|(_, key)| focused == key)
+}
+
+pub(crate) fn reconcile_requests(s: &mut State, tx: &mut Tx, prior: Option<(usize, String)>) {
+    let Some((index, key)) = prior else {
+        return;
+    };
+    if tx.focused() != Some(&key) {
+        return;
+    }
+    let cards = request_keys(s);
+    if cards.contains(&key) {
+        return;
+    }
+    if let Some(next) = cards.get(index).or_else(|| cards.last()) {
+        tx.focus(next, true);
+        tx.scroll_into_view(next.clone());
+    } else {
+        focus(
+            s,
+            if s.route == Route::Session {
+                Region::Feed
+            } else {
+                Region::Tree
+            },
+            tx,
+        );
+    }
+}
+
 pub fn back(s: &mut State, tx: &mut Tx) {
     s.set_route(Route::Fleet, Region::Tree);
     focus(s, Region::Tree, tx);
@@ -107,15 +226,20 @@ pub fn back(s: &mut State, tx: &mut Tx) {
 pub fn focus(s: &mut State, region: Region, tx: &mut Tx) {
     match region {
         Region::Tree => {
-            let route = if s.narrow { Route::Fleet } else { s.route };
+            let route = if s.layout == Layout::Narrow {
+                Route::Fleet
+            } else {
+                s.route
+            };
             s.set_route(route, region);
             let key = tree::entries(s)
-                .find(|e| s.tree_cursor.as_ref().is_some_and(|k| k == &e.key()))
+                .find(|e| s.tree_cursor.as_ref().is_some_and(|k| k == &e.key(s.route)))
                 .or_else(|| tree::entries(s).next())
-                .map_or_else(|| SEARCH.into(), |e| e.key());
-            tx.focus(key, true);
+                .map_or_else(|| SEARCH.into(), |e| e.key(s.route));
+            tx.focus(&key, true);
+            tx.scroll_into_view(key);
         }
-        Region::Feed if s.selected.is_some() => {
+        Region::Feed if session_available(s) => {
             s.set_route(Route::Session, region);
             tx.focus(FEED, true);
         }
@@ -123,7 +247,8 @@ pub fn focus(s: &mut State, region: Region, tx: &mut Tx) {
             let first = fleet::dock_requests(s).next().map(dock_key);
             if let Some(key) = first {
                 s.set_route(Route::Session, region);
-                tx.focus(key, true);
+                tx.focus(&key, true);
+                tx.scroll_into_view(key);
             }
         }
         _ => {}
@@ -140,11 +265,11 @@ pub(crate) fn entry_location(s: &State, tx: &Tx) -> Option<(usize, u32)> {
     let key = tx.focused()?;
     tree::entries(s)
         .enumerate()
-        .find_map(|(i, e)| (e.key() == key).then(|| (i, e.parent())))
+        .find_map(|(i, e)| (e.key(s.route) == key).then(|| (i, e.parent())))
 }
 
 pub(crate) fn reconcile_entries(s: &mut State, tx: &mut Tx, prior: Option<(usize, u32)>) {
-    let entries: Vec<_> = tree::entries(s).map(|e| e.key()).collect();
+    let entries: Vec<_> = tree::entries(s).map(|e| e.key(s.route)).collect();
     if s.tree_cursor
         .as_ref()
         .is_some_and(|key| !entries.contains(key))
@@ -156,7 +281,7 @@ pub(crate) fn reconcile_entries(s: &mut State, tx: &mut Tx, prior: Option<(usize
             .focused()
             .is_some_and(|key| !entries.iter().any(|e| e == key))
     {
-        let parent = slot_key(parent);
+        let parent = slot_focus_key(s.route, parent);
         let key = if entries.contains(&parent) {
             Some(parent)
         } else {
@@ -207,6 +332,10 @@ pub fn global(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.g_pending = false;
         return false;
     }
+    if s.details_open && s.layout != Layout::Wide && is(ev, tx, "escape") {
+        close_details(s, tx);
+        return true;
+    }
     let pending = std::mem::take(&mut s.g_pending);
     if is(ev, tx, "mod+k") {
         if !s.palette.is_open() {
@@ -246,14 +375,14 @@ pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let entries: Vec<_> = tree::entries(s).collect();
     let at = entries
         .iter()
-        .position(|entry| tx.focused().is_some_and(|k| entry.key() == k))
+        .position(|entry| tx.focused().is_some_and(|k| entry.key(s.route) == k))
         .unwrap_or(0);
     if !entries.is_empty() {
         if let Some(delta) = step(ev, tx)
             && !s.g_pending
         {
             let i = (at as isize + delta).rem_euclid(entries.len() as isize) as usize;
-            let key = entries[i].key();
+            let key = entries[i].key(s.route);
             s.tree_cursor = Some(key.clone());
             tx.focus(&key, true);
             tx.scroll_into_view(key);
@@ -261,7 +390,7 @@ pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         let current = &entries[at];
         if is(ev, tx, "enter") {
-            let key = current.key();
+            let key = current.key(s.route);
             match current {
                 Entry::Slot(slot, _) => open_slot(s, slot.slot, tx),
                 Entry::Child(slot, child) => {
@@ -282,7 +411,7 @@ pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if is(ev, tx, "left") && s.expanded.remove(&parent) {
-            let key = slot_key(parent);
+            let key = slot_focus_key(s.route, parent);
             s.tree_cursor = Some(key.clone());
             tx.focus(key, true);
             return true;
@@ -293,6 +422,10 @@ pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn feed(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if is(ev, tx, "escape") {
+        if s.details_open && s.layout != Layout::Wide {
+            close_details(s, tx);
+            return true;
+        }
         focus(s, Region::Tree, tx);
         return true;
     }
@@ -401,7 +534,11 @@ pub fn message(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn dock(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if is(ev, tx, "escape") {
-        focus(s, Region::Feed, tx);
+        if s.details_open && s.layout != Layout::Wide {
+            close_details(s, tx);
+        } else {
+            focus(s, Region::Feed, tx);
+        }
         return true;
     }
     if let Some(delta) = step(ev, tx)

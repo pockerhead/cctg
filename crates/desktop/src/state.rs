@@ -1,6 +1,6 @@
 use crate::{
     driver, keys,
-    view::{fleet, tree},
+    view::{Layout, fleet, tree},
     view_prefs::{Position, Restore, View, ViewPrefs},
 };
 use cctg_client_core::{
@@ -48,7 +48,9 @@ pub struct State {
     pub selected: Option<u32>,
     pub open: Option<FeedKey>,
     pub route: Route,
-    pub(crate) narrow: bool,
+    pub(crate) layout: Layout,
+    pub(crate) height: f32,
+    pub(crate) details_open: bool,
     pub(crate) filter: fleet::Filter,
     pub(crate) search: TextEdit,
     pub(crate) tree: Vec<Host>,
@@ -150,7 +152,9 @@ impl State {
             selected: None,
             open: None,
             route: Route::Fleet,
-            narrow: false,
+            layout: Layout::default(),
+            height: 800.0,
+            details_open: false,
             filter: fleet::Filter::All,
             search: TextEdit::new(""),
             tree: Vec::new(),
@@ -222,6 +226,7 @@ impl State {
 
     pub fn on_link(&mut self, event: LinkEvent, tx: &mut Tx) {
         let prior = keys::entry_location(self, tx);
+        let requests = keys::request_location(self, tx);
         let before = self.client.fleet().cursor();
         let was_resyncing = self.client.fleet().awaiting_snapshot;
         self.client.on_link(event, self.now());
@@ -235,6 +240,7 @@ impl State {
         }
         if fleet_changed {
             keys::reconcile_entries(self, tx, prior);
+            keys::reconcile_requests(self, tx, requests);
         }
         self.refresh_rows(tx);
         self.wake(tx);
@@ -400,8 +406,8 @@ impl State {
         if key.is_none() && node.session.is_some() {
             return;
         }
-        self.tree_cursor = Some(keys::slot_key(slot));
         self.open_feed(slot, key, tx);
+        self.tree_cursor = Some(keys::slot_focus_key(self.route, slot));
     }
 
     pub(crate) fn open_feed(&mut self, slot: u32, key: Option<FeedKey>, tx: &mut Tx) {
@@ -461,24 +467,18 @@ impl State {
         self.reset_sampler(self.position.or(Some(Position::Tail)));
     }
 
-    pub(crate) fn set_narrow(&mut self, narrow: bool) {
-        self.narrow = narrow;
-        if self.route == Route::Session && self.region == Region::Dock {
-            let position = self
-                .scroll
-                .pending
-                .map(|pending| pending.position)
-                .or(self.scroll.seen.map(|(p, _)| p))
-                .or(self.position);
-            self.reset_sampler(position.or(Some(Position::Tail)));
-        }
-    }
-
     pub(crate) fn set_route(&mut self, route: Route, region: Region) {
-        if self.route != route
-            || self.narrow && (self.region == Region::Dock) != (region == Region::Dock)
-        {
+        if self.route != route {
             self.suspend_feed();
+            self.details_open = false;
+            if let Some(key) = &mut self.tree_cursor {
+                let base = key.strip_prefix("sidebar-").unwrap_or(key.as_str());
+                *key = if route == Route::Fleet {
+                    base.to_owned()
+                } else {
+                    format!("sidebar-{base}")
+                };
+            }
         }
         self.route = route;
         self.region = region;
@@ -773,7 +773,6 @@ pub(crate) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.route == Route::Session
         && !s.join_screen()
         && !s.confirm_forget
-        && !(s.narrow && s.region == Region::Dock)
         && !s.restore_position(tx)
         && let Some(position) = s.sample_position()
     {

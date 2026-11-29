@@ -385,7 +385,7 @@ fn live_then_reconnect_and_resync_keep_the_old_feed() {
     );
     assert!(has(&rt, "синхронизация"));
     fleet(&mut rt, true);
-    assert!(find(&rt, "slot-1").is_none());
+    assert!(find(&rt, "sidebar-slot-1").is_none());
     assert!(has(&rt, "Сессия больше не в hub") && has(&rt, "Initial answer"));
 }
 
@@ -494,23 +494,172 @@ fn a_full_latest_window_shows_the_limit_instead_of_older() {
 }
 
 #[test]
-fn narrow_has_a_single_column_and_operable_tabs() {
-    let (mut rt, wire) = runtime((360.0, 720.0));
+fn narrow_routes_and_details_are_keyboard_accessible() {
+    let (mut rt, wire) = runtime((320.0, 420.0));
     join(&mut rt, &wire);
     fleet(&mut rt, false);
-    assert!(find(&rt, "tree-column").is_none() && find(&rt, "dock-column").is_none());
-    assert!(find(&rt, "tabs").is_none());
+    assert!(find(&rt, "tree-column").is_none() && find(&rt, "rail").is_none());
     assert!(find(&rt, "conversation").is_none());
     typed(&mut rt, "g");
     typed(&mut rt, "f");
     assert!(find(&rt, "conversation").is_none());
     focus_first_slot(&mut rt);
     key(&mut rt, Key::Enter);
-    assert!(find(&rt, "tabs").is_some());
-    let [x, _, width, _] = find(&rt, "conversation").unwrap().rect;
-    assert!(x >= 0.0 && x + width <= 360.5 && width > 330.0);
+    let [x, _, width, h] = find(&rt, "conversation").unwrap().rect;
+    assert!(x >= 0.0 && x + width <= 320.5 && width > 300.0 && h > 0.0);
     assert!(focused(&rt, "conversation"));
     assert!(find(&rt, "sessions").is_none());
+    assert!(find(&rt, "details-panel").is_none());
+    rt.update(|_, tx| tx.focus("details-trigger", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(focused(&rt, "details-close") && find(&rt, "details-panel").is_some());
+    key(&mut rt, Key::Escape);
+    assert!(focused(&rt, "details-trigger") && find(&rt, "details-panel").is_none());
+    rt.update(|_, tx| tx.focus("back-fleet", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(focused(&rt, "slot-1") && find(&rt, "conversation").is_none());
+    typed(&mut rt, "g");
+    typed(&mut rt, "f");
+    assert!(focused(&rt, "conversation"));
+    for (width, rail, side, details) in [
+        (759.0, false, false, false),
+        (760.0, true, true, false),
+        (1199.0, true, true, false),
+        (1200.0, true, true, true),
+    ] {
+        rt.set_viewport((width, 420.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(find(&rt, "rail").is_some(), rail);
+        assert_eq!(find(&rt, "tree-column").is_some(), side);
+        assert_eq!(find(&rt, "details-panel").is_some(), details);
+        assert!(find(&rt, "conversation").is_some());
+    }
+    let reads = wire
+        .drain()
+        .into_iter()
+        .filter(|sent| {
+            matches!(sent, Sent::Frame(bytes)
+        if matches!(decode_up(bytes), Ok(FrontMsg::ReadItems { .. })))
+        })
+        .count();
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn fleet_priority_keyboard_uses_render_order_and_opens_exact_dock_card() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    event(
+        &mut rt,
+        LinkEvent::Frame(include_bytes!("../ci/web-smoke-snapshot.json").to_vec()),
+    );
+    assert!(find(&rt, "priority-dock-p2.demo").is_some());
+    rt.update(|_, tx| tx.focus("priority-dock-p2.demo", true));
+    settle(&mut rt);
+    assert!(focused(&rt, "priority-dock-p2.demo"));
+    typed(&mut rt, "j");
+    assert!(focused(&rt, "priority-dock-q1.demo"));
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, Some(1));
+    assert!(focused(&rt, "dock-q1.demo"));
+    let _ = request(&wire, "aaaaaaaa-0000-4000-8000-000000000001", None);
+    key(&mut rt, Key::Escape);
+    assert!(focused(&rt, "conversation"));
+    typed(&mut rt, "g");
+    typed(&mut rt, "s");
+    assert!(focused(&rt, "sidebar-slot-1"));
+    assert!(wire.drain().is_empty());
+}
+
+#[test]
+fn short_read_only_dock_keeps_feed_and_reconciles_focus() {
+    use cctg_client_core::protocol_fleet::{Question, QuestionOption};
+    let (mut rt, wire) = runtime((320.0, 360.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    let permission = InteractionView {
+        key: InteractionKey("a-permission".into()),
+        session: PARENT.into(),
+        slot: 1,
+        state: InteractionState::Open,
+        body: Body::Permission {
+            tool: "Edit".into(),
+            description: "Review fixture".into(),
+            input_preview: "long-fixture-path/".repeat(70),
+            hook: true,
+        },
+    };
+    let question = InteractionView {
+        key: InteractionKey("b-question".into()),
+        session: PARENT.into(),
+        slot: 1,
+        state: InteractionState::Open,
+        body: Body::Question {
+            questions: vec![Question {
+                question: "Sample question?".into(),
+                header: "Reading mode".into(),
+                multi_select: false,
+                options: vec![QuestionOption {
+                    label: "Keep place".into(),
+                    description: "Long explanation ".repeat(50),
+                }],
+            }],
+            step: 0,
+            answers: vec![],
+        },
+    };
+    for (seq, interaction) in [(12, permission), (13, question)] {
+        frame(
+            &mut rt,
+            HubFrontMsg::Event {
+                seq,
+                event: Event::InteractionUpsert(Box::new(interaction)),
+            },
+        );
+    }
+    focus_first_slot(&mut rt);
+    key(&mut rt, Key::Enter);
+    items(
+        &mut rt,
+        request(&wire, PARENT, None),
+        vec![answer(0, "Readable above dock".into())],
+        20,
+    );
+    wire.drain();
+    let feed = find(&rt, "conversation").unwrap();
+    let dock = find(&rt, "dock-scroll").unwrap();
+    assert!(feed.rect[3] > 80.0 && dock.rect[3] > 0.0 && dock.rect[3] <= 116.0);
+    let footer = find(&rt, "read-only-composer").unwrap();
+    assert!(dock.rect[1] >= feed.rect[1] + feed.rect[3] - 0.5);
+    assert!(footer.rect[1] >= dock.rect[1] + dock.rect[3] - 0.5);
+    assert!(footer.rect[0] + footer.rect[2] <= 320.5 && footer.rect[1] + footer.rect[3] <= 360.5);
+    assert_eq!(dock.scroll_axes, [false, true]);
+    assert!(has(&rt, "Reading mode") && has(&rt, "Keep place"));
+    assert!(has(&rt, "Ответить можно в Telegram"));
+    command(&mut rt, "к запросам");
+    assert!(focused(&rt, "dock-a-permission"));
+    key(&mut rt, Key::Enter);
+    assert!(wire.drain().is_empty());
+    for (seq, removed, next) in [
+        (14, "a-permission", "dock-b-question"),
+        (15, "b-question", "dock-test-question"),
+        (16, "test-question", "conversation"),
+    ] {
+        frame(
+            &mut rt,
+            HubFrontMsg::Event {
+                seq,
+                event: Event::InteractionRemoved {
+                    key: InteractionKey(removed.into()),
+                },
+            },
+        );
+        assert!(focused(&rt, next), "{removed} -> {next}");
+    }
+    assert!(find(&rt, "dock-scroll").is_none());
+    assert!(wire.drain().is_empty());
 }
 
 #[test]

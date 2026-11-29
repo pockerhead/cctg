@@ -1,107 +1,154 @@
-use super::{Tokens, panel};
+use super::Tokens;
 use crate::{keys, state::State};
-use cctg_client_core::protocol_fleet::Body;
+use cctg_client_core::protocol_fleet::{Body, ChildKind, InteractionView};
 use rune::{El, ScrollSpec, col, text, tok::type_};
 use rune_kit::ScrollBar;
 
-pub(super) fn dock(s: &State, t: &Tokens) -> El {
-    let mut list = col()
-        .key(keys::DOCK)
-        .role("list")
+pub(super) fn footer(s: &State, t: &Tokens, narrow: bool) -> El {
+    let mut footer = col()
+        .key("read-only-footer")
         .w_full()
-        .gap(8.0)
-        .focus_group()
-        .on_key(keys::dock);
-    let mut entries = 0;
-    for interaction in super::fleet::dock_requests(s) {
-        let mut card = col()
-            .key(keys::dock_key(interaction))
-            .role("listitem")
-            .focusable(true)
-            .focus_ring(2.0, -1.0, t.accent)
+        .px(if narrow { 10.0 } else { 20.0 })
+        .pb(12.0);
+    let cards: Vec<_> = super::fleet::dock_requests(s).collect();
+    if !cards.is_empty() {
+        let mut list = col()
+            .key(keys::DOCK)
+            .role("list")
             .w_full()
-            .padding(10.0)
-            .gap(5.0)
-            .radius(8.0)
-            .fill(t.raised);
-        let label = |value: String| {
-            text(value)
-                .font(type_::BODY)
-                .color(t.text)
-                .wrap_anywhere()
+            .gap(4.0)
+            .focus_group()
+            .on_key(keys::dock);
+        for request in cards {
+            list = list.child(card(s, t, request));
+        }
+        footer = footer.child(
+            col()
+                .key("dock-scroll")
                 .w_full()
-        };
-        if s.open
-            .as_ref()
-            .is_some_and(|key| key.session != interaction.session)
-        {
-            let source = s.selected.and_then(|id| s.slot(id)).and_then(|slot| {
-                slot.children.iter().find(|c| {
-                    c.id == interaction.session
-                        && c.kind == cctg_client_core::protocol_fleet::ChildKind::Nested
+                .shrink()
+                .min_h(0.0)
+                .max_h((s.height * 0.32).clamp(28.0, 270.0))
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
                 })
-            });
-            if let Some(source) = source {
+                .child(list)
+                .scroll_bar(&s.kit),
+        );
+    }
+    footer.child(
+        col()
+            .key("read-only-composer")
+            .w_full()
+            .padding(12.0)
+            .radius(10.0)
+            .fill(t.raised)
+            .border(1.0, t.line)
+            .child(
+                text("Ответить можно в Telegram")
+                    .font(type_::LABEL)
+                    .color(t.muted),
+            ),
+    )
+}
+
+fn card(s: &State, t: &Tokens, request: &InteractionView) -> El {
+    let (kind, accent) = match &request.body {
+        Body::Permission { .. } => ("Запрос разрешения", t.warning),
+        Body::Question { .. } => ("Вопрос", t.accent),
+    };
+    let label = |value: &str| {
+        text(value)
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap_anywhere()
+            .w_full()
+    };
+    let mut card = col()
+        .key(keys::dock_key(request))
+        .role("listitem")
+        .focusable(true)
+        .focus_ring(2.0, -1.0, t.accent)
+        .w_full()
+        .padding(10.0)
+        .gap(5.0)
+        .radius(10.0)
+        .fill(accent.alpha(0.08))
+        .border(1.0, accent.alpha(0.40))
+        .child(text(kind).font(type_::LABEL).color(accent));
+    if s.open
+        .as_ref()
+        .is_some_and(|key| key.session != request.session)
+        && let Some(source) = s.selected.and_then(|id| s.slot(id)).and_then(|slot| {
+            slot.children
+                .iter()
+                .find(|child| child.kind == ChildKind::Nested && child.id == request.session)
+        })
+    {
+        card = card.child(
+            text(&source.label)
+                .font(type_::LABEL)
+                .color(t.muted)
+                .wrap_anywhere(),
+        );
+    }
+    match &request.body {
+        Body::Permission {
+            tool,
+            description,
+            input_preview,
+            ..
+        } => {
+            card = card.child(label(tool));
+            if !description.is_empty() {
+                card = card.child(label(description));
+            }
+            if !input_preview.is_empty() {
                 card = card.child(
-                    text(format!("⇣ {}", source.label))
-                        .font(type_::LABEL)
-                        .color(t.muted),
+                    text(input_preview)
+                        .font(type_::MONO_CAPTION.mono())
+                        .color(t.text)
+                        .wrap_anywhere()
+                        .w_full()
+                        .padding(8.0)
+                        .radius(6.0)
+                        .fill(t.bg.alpha(0.72)),
                 );
             }
         }
-        match &interaction.body {
-            Body::Permission {
-                tool, description, ..
-            } => card = card.child(label(format!("{tool} · {description}"))),
-            Body::Question {
-                questions, step, ..
-            } => {
-                if let Some(q) = questions.get(*step) {
-                    card = card.child(label(q.question.clone()));
-                    for option in &q.options {
-                        let title = if option.description.is_empty() {
-                            option.label.clone()
-                        } else {
-                            format!("{} — {}", option.label, option.description)
-                        };
-                        card = card.child(label(title));
+        Body::Question {
+            questions, step, ..
+        } => {
+            if let Some(q) = questions.get(*step) {
+                if !q.header.is_empty() {
+                    card = card.child(
+                        text(&q.header)
+                            .font(type_::LABEL)
+                            .color(t.muted)
+                            .wrap_anywhere(),
+                    );
+                }
+                card = card.child(label(&q.question));
+                for option in &q.options {
+                    let mut choice = col()
+                        .w_full()
+                        .padding(6.0)
+                        .gap(2.0)
+                        .radius(6.0)
+                        .fill(t.raised)
+                        .child(label(&option.label));
+                    if !option.description.is_empty() {
+                        choice = choice.child(
+                            text(&option.description)
+                                .font(type_::LABEL)
+                                .color(t.muted)
+                                .wrap_anywhere(),
+                        );
                     }
+                    card = card.child(choice);
                 }
             }
         }
-        list = list.child(card);
-        entries += 1;
     }
-    if entries == 0 {
-        list = list.child(
-            text("Нет открытых запросов")
-                .font(type_::BODY)
-                .color(t.muted),
-        );
-    }
-    let scroll = col()
-        .key("dock-scroll")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list)
-        .scroll_bar(&s.kit);
-    panel(t)
-        .key("requests")
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .padding(12.0)
-        .gap(8.0)
-        .child(text("Запросы").font(type_::TITLE).color(t.text))
-        .child(
-            text("Ответить можно в Telegram")
-                .font(type_::LABEL)
-                .color(t.muted),
-        )
-        .child(scroll)
+    card
 }

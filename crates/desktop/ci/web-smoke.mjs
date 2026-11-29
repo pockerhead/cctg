@@ -9,11 +9,21 @@ import { chromium } from 'playwright';
 const [root, shots] = process.argv.slice(2).map(p => resolve(p));
 if (!root || !shots) throw new Error('usage: node ci/web-smoke.mjs <web-out dir> <screenshot dir>');
 const snapshot = await readFile(new URL('./web-smoke-snapshot.json', import.meta.url), 'utf8');
-const session = JSON.parse(snapshot).snapshot.slots[0].current_session;
-const initialText = 'Synthetic initial answer';
-const liveText = 'Synthetic live answer';
+const slots = JSON.parse(snapshot).snapshot.slots;
+const { prompt, tools, initial: initialText, live: liveText } = JSON.parse(
+    await readFile(new URL('./web-smoke-items.json', import.meta.url), 'utf8'),
+);
 const answer = (offset, text) => ({ offset, index: 0, body: { type: 'agent_text', text, answer: true } });
-const expectedFrames = ['1:redeem', '2:hello', '2:attach_frontend', '2:read_items', '2:watch'];
+const initialItems = [{ offset: 0, index: 0, body: { type: 'user_message', text: prompt, origin: 'terminal' } }, ...tools, answer(10, initialText)];
+const attachedFrames = ['1:redeem', '2:hello', '2:attach_frontend'];
+const sessionFrames = [...attachedFrames, '2:read_items', '2:watch'];
+const scenes = [
+    { name: 'desk-fleet', width: 1440, height: 900 },
+    { name: 'desk-session', width: 1440, height: 900, slot: 2, title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок' },
+    { name: 'mob-fleet', width: 390, height: 844 },
+    { name: 'mob-session', width: 390, height: 844, slot: 1, title: '[atlas] notebook · Навигация в заметках', request: 'Как сохранить место в длинной заметке?' },
+    { name: 'mob-perm', width: 390, height: 844, slot: 2, title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок' },
+];
 const TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'text/javascript',
@@ -52,14 +62,19 @@ const runs = [
 ];
 
 try {
-    for (const run of runs) {
+    for (const run of runs) for (const scene of scenes) {
+        const expectedFrames = scene.slot ? sessionFrames : attachedFrames;
+        const session = scene.slot ? slots[scene.slot - 1].current_session : null;
         const browser = await chromium.launch({ headless: true, args: run.args });
         const errors = [];
         const frames = [];
         let sockets = 0;
         let gpu = false;
         try {
-            const page = await browser.newPage({ viewport: { width: 360, height: 760 } });
+            const page = await browser.newPage({
+                viewport: { width: scene.width, height: scene.height }, deviceScaleFactor: 1,
+                colorScheme: 'dark', reducedMotion: 'reduce', serviceWorkers: 'block',
+            });
             page.setDefaultTimeout(60_000);
             page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
             page.on('console', message => {
@@ -100,7 +115,7 @@ try {
                             assert.ok(msg.agent == null && msg.at.dir === 'before' && msg.at.to == null);
                             assert.ok(Number.isSafeInteger(msg.req) && msg.req > 0);
                             socket.send(JSON.stringify({ v: 1, type: 'items', req: msg.req,
-                                page: { from: 0, to: 20, items: [answer(0, initialText)] } }));
+                                page: { from: 0, to: 20, items: initialItems } }));
                         } else if (msg.type === 'watch') {
                             assert.equal(msg.session, session);
                             assert.equal(msg.from, 20);
@@ -127,36 +142,51 @@ try {
             await page.keyboard.insertText(`cctg://join?v=1&ws=${encodeURIComponent(ws)}&code=${code}`);
             await page.keyboard.press('Enter');
 
-            // On narrow screens these controls are tabs, not simultaneous columns.
-            const sessions = mirror.getByRole('button', { name: 'Сессии', exact: true });
-            const feed = mirror.getByRole('button', { name: 'Лента', exact: true });
-            const dock = mirror.getByRole('button', { name: 'Запросы', exact: true });
-            const slot = mirror.getByRole('treeitem', {
-                name: '[smoke-host] smoke-folder · Smoke session', exact: true,
+            const fleet = mirror.getByText('Fleet', { exact: true }).last();
+            const search = mirror.getByRole('textbox', { name: 'Поиск сессий', exact: true });
+            const footer = mirror.getByText('Ответить можно в Telegram', { exact: true });
+            const click = async target => {
+                await target.waitFor();
+                const bounds = await target.boundingBox();
+                assert.ok(bounds?.width && bounds?.height, 'interactive surface has no layout');
+                await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+            };
+            await fleet.waitFor();
+            await search.waitFor();
+            await mirror.getByRole('treeitem', { name: /Обновление индекса/ }).waitFor();
+            assert.deepEqual(frames, attachedFrames, 'fresh Fleet must not open a feed');
+
+            if (scene.slot) {
+                await click(mirror.getByRole('treeitem', { name: scene.title, exact: true }));
+                await footer.waitFor();
+                await mirror.getByText(initialText, { exact: true }).waitFor();
+                await mirror.getByText(liveText, { exact: true }).waitFor();
+                await mirror.getByText(scene.request, { exact: true }).waitFor();
+            }
+            await page.mouse.move(-10, -10);
+            await page.evaluate(async () => {
+                await document.fonts.ready;
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             });
-            for (const tab of [sessions, feed, dock]) await tab.waitFor();
-            await slot.waitFor();
-            const feedBox = await feed.boundingBox();
-            assert.ok(feedBox, 'feed tab has no layout');
-            await page.mouse.click(feedBox.x + feedBox.width / 2, feedBox.y + feedBox.height / 2);
-            await slot.waitFor({ state: 'detached' });
-            const sessionsBox = await sessions.boundingBox();
-            assert.ok(sessionsBox, 'sessions tab has no layout');
-            await page.mouse.click(sessionsBox.x + sessionsBox.width / 2, sessionsBox.y + sessionsBox.height / 2);
-            await slot.waitFor();
-            const slotBox = await slot.boundingBox();
-            assert.ok(slotBox, 'slot has no layout');
-            await page.mouse.click(slotBox.x + slotBox.width / 2, slotBox.y + slotBox.height / 2);
-            await mirror.getByText(initialText, { exact: true }).waitFor();
-            await mirror.getByText(liveText, { exact: true }).waitFor();
-            await page.screenshot({ path: resolve(shots, `${run.name}.png`) });
+            assert.deepEqual(await page.evaluate(() => {
+                const canvas = document.querySelector('canvas[data-rune-canvas]');
+                return [innerWidth, innerHeight, devicePixelRatio, canvas.width, canvas.height];
+            }), [scene.width, scene.height, 1, scene.width, scene.height]);
+            const image = await page.screenshot({ path: resolve(shots, `${run.name}-${scene.name}.png`) });
+            assert.deepEqual([image.readUInt32BE(16), image.readUInt32BE(20)], [scene.width, scene.height]);
+            if (scene.slot) {
+                await click(mirror.getByRole('button', { name: scene.width < 760 ? 'Назад' : 'Fleet', exact: true }));
+                await footer.waitFor({ state: 'detached' });
+                await search.waitFor();
+            }
             assert.equal(sockets, 2);
             assert.deepEqual(frames, expectedFrames);
             if (run.name === 'webgpu') assert.ok(gpu, 'expected the WebGPU renderer');
+            else assert.ok(!gpu, 'forced CPU smoke unexpectedly selected WebGPU');
             assert.deepEqual(errors, []);
-            console.log(`${run.name}: join, attach, snapshot, narrow tabs, initial and live feed passed`);
+            console.log(`${run.name}/${scene.name}: fresh Fleet${scene.slot ? ', Session, live items, Back' : ''}; exact viewport and read-only frames`);
         } catch (error) {
-            throw new Error(`${run.name}: ${error.message}\nframes: ${frames.join(', ')}\n${errors.join('\n')}`);
+            throw new Error(`${run.name}/${scene.name}: ${error.message}\nframes: ${frames.join(', ')}\n${errors.join('\n')}`);
         } finally {
             await browser.close();
         }

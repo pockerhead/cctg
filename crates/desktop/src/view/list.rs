@@ -1,4 +1,4 @@
-use super::{Tokens, button, panel, tokens};
+use super::{Layout, Tokens, button, tokens};
 use crate::{keys, state::State};
 use cctg_client_core::{
     ChildBody, FeedKey, Phase, Row, child_body,
@@ -170,17 +170,24 @@ fn message(s: &State, i: usize) -> El {
                         .pin(Some(0.0), None, None, Some(0.0)),
                 ),
         ),
-        Row::Prompt { text: value } => card
-            .fill(t.raised)
-            .radius(8.0)
-            .child(text("Вы").font(type_::LABEL).color(t.accent))
-            .child(text_block(
-                s,
-                message_key,
-                markdown(s, value),
-                is_long(value),
-                &t,
-            )),
+        Row::Prompt { text: value } => card.padding(0.0).items_end().child(
+            col()
+                .w_frac(0.88)
+                .max_w(540.0)
+                .padding(10.0)
+                .gap(5.0)
+                .fill(t.accent.alpha(0.10))
+                .border(1.0, t.accent.alpha(0.24))
+                .radius(10.0)
+                .child(text("Вы").font(type_::LABEL).color(t.accent))
+                .child(text_block(
+                    s,
+                    message_key,
+                    markdown(s, value),
+                    is_long(value),
+                    &t,
+                )),
+        ),
         Row::Service { text: value } => card.child(text_block(
             s,
             message_key,
@@ -198,6 +205,10 @@ fn message(s: &State, i: usize) -> El {
             child,
             cut,
         } => {
+            card = card
+                .fill(t.accent.alpha(0.045))
+                .border(1.0, t.line)
+                .radius(8.0);
             let child_open = s.child.as_ref().filter(|(open, _)| open == id);
             let diff_open = s.diff.as_ref().is_some_and(|(open, _)| open == id);
             let glyph = if child_open.is_some() || diff_open {
@@ -303,6 +314,7 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
         .scroll_anchor()
+        .child(el().key("feed-tail-space").grow(1.0).min_h(0.0))
         .focusable(true)
         .focus_ring(2.0, -2.0, t.accent)
         .on_key(keys::feed)
@@ -347,6 +359,13 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
             col()
                 .key("rows")
                 .w_full()
+                .max_w(850.0)
+                .gap(8.0)
+                .px(if s.layout == Layout::Narrow {
+                    10.0
+                } else {
+                    20.0
+                })
                 .growth(GrowthSpec::default())
                 .virtual_rows(
                     s.rows.len(),
@@ -363,13 +382,13 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
         );
     }
     let viewport = viewport.scroll_bar(&s.kit);
-    let mut feed_panel = panel(t)
+    let mut feed_panel = col()
         .key("main")
+        .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .min_w(0.0)
-        .child(super::detail::title(s, t));
+        .min_w(0.0);
     if let Some(caption) = caption {
         feed_panel = feed_panel.child(
             text(caption)

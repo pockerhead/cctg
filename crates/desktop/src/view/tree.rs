@@ -1,7 +1,6 @@
 use super::{
     Tokens, button,
     fleet::{self, Filter, Status},
-    panel,
 };
 use crate::{
     keys,
@@ -20,12 +19,17 @@ pub(crate) enum Entry<'a> {
 }
 
 impl Entry<'_> {
-    pub fn key(&self) -> String {
-        match self {
+    pub fn key(&self, route: Route) -> String {
+        let key = match self {
             Self::Slot(slot, _) => keys::slot_key(slot.slot),
             Self::Child(slot, child) => {
                 format!("child-{}-{:?}-{}", slot.slot, child.kind, child.id)
             }
+        };
+        if route == Route::Fleet {
+            key
+        } else {
+            format!("sidebar-{key}")
         }
     }
 
@@ -93,27 +97,52 @@ pub fn entries(s: &State) -> impl Iterator<Item = Entry<'_>> {
     entries.into_iter()
 }
 
-pub(super) fn tree(s: &State, t: &Tokens) -> El {
+pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) -> El {
+    let is_fleet = s.route == Route::Fleet;
     let mut list = col()
         .key(keys::TREE)
         .role("tree")
         .w_full()
-        .gap(4.0)
+        .gap(if is_fleet { 10.0 } else { 4.0 })
         .focus_group()
         .on_key(keys::tree);
     let mut count = 0;
+    let mut groups = Vec::new();
+    let mut group: Option<El> = None;
+    let cards = fleet::cards(s);
+    let mut last_section = None;
     for entry in entries(s) {
         count += 1;
-        let key = entry.key();
+        let key = entry.key(s.route);
         let focused = s.tree_cursor.as_ref() == Some(&key);
         match entry {
             Entry::Slot(slot, status) => {
-                let state_color = match status {
-                    Status::Waiting => t.warning,
-                    Status::Working => t.accent,
-                    Status::Idle => t.live,
-                    Status::Ended | Status::Offline => t.muted,
+                if let Some(group) = group.take() {
+                    groups.push((false, group));
+                }
+                let card = cards
+                    .iter()
+                    .find(|c| c.slot.slot == slot.slot)
+                    .expect("visible card");
+                let rank_label = match status {
+                    Status::Ended | Status::Offline => "Завершены / нет канала",
+                    _ => status.label(),
                 };
+                if !is_fleet || columns == 1 {
+                    let section = (rank_label, if is_fleet { "" } else { card.host });
+                    if last_section != Some(section) {
+                        let title = if is_fleet { section.0 } else { section.1 };
+                        groups.push((
+                            true,
+                            text(title)
+                                .font(type_::MONO_CAPTION.mono())
+                                .color(t.muted)
+                                .pt(6.0),
+                        ));
+                        last_section = Some(section);
+                    }
+                }
+                let state_color = t.status(status);
                 let id = slot.slot;
                 let active = s.selected == Some(id)
                     && s.open.as_ref().is_none_or(|k| {
@@ -127,24 +156,46 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
                     .focus_selected(focused)
                     .focus_ring(2.0, -1.0, t.accent)
                     .w_full()
-                    .min_h(34.0)
-                    .px(8.0)
+                    .min_h(match (is_fleet, columns) {
+                        (true, 1) => 54.0,
+                        (true, _) => 82.0,
+                        _ => 42.0,
+                    })
+                    .px(if is_fleet { 12.0 } else { 8.0 })
                     .gap(8.0)
                     .center_y()
                     .radius(8.0)
-                    .fill(if active { t.raised } else { t.panel.alpha(0.0) })
+                    .fill(if active {
+                        t.accent.alpha(0.12)
+                    } else {
+                        t.panel.alpha(0.0)
+                    })
                     .child(el().size(6.0, 6.0).radius(3.0).fill(state_color))
                     .child(
                         col()
                             .grow(1.0)
                             .min_w(0.0)
                             .child(
-                                text(&slot.title)
-                                    .font(type_::BODY)
-                                    .wrap_anywhere()
-                                    .color(t.text),
+                                text(
+                                    slot.title
+                                        .split_once("] ")
+                                        .map_or(slot.title.as_str(), |(_, title)| title),
+                                )
+                                .font(type_::BODY)
+                                .wrap_anywhere()
+                                .max_lines(2)
+                                .color(t.text),
                             )
-                            .child(text(status.label()).font(type_::LABEL).color(state_color)),
+                            .child(
+                                text(if is_fleet {
+                                    format!("{} · {}", card.host, status.label())
+                                } else {
+                                    status.label().to_owned()
+                                })
+                                .font(type_::LABEL)
+                                .max_lines(1)
+                                .color(state_color),
+                            ),
                     )
                     .on_press_tx(move |s: &mut State, tx| keys::open_slot(s, id, tx));
                 let mut line = row()
@@ -172,39 +223,68 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
                         }),
                     );
                 }
-                list = list.child(line);
+                let group_el = col().w_full().gap(2.0).min_w(0.0);
+                group = Some(if is_fleet {
+                    group_el
+                        .fill(t.panel)
+                        .border(1.0, if active { t.accent.alpha(0.5) } else { t.line })
+                        .radius(10.0)
+                        .child(line)
+                } else {
+                    group_el.child(line)
+                });
             }
             Entry::Child(slot, child) => {
                 let id = slot.slot;
                 let feed = child_key(slot, child);
                 let active = s.selected == Some(id) && feed.is_some() && s.open == feed;
                 let capture = key.clone();
-                list = list.child(
-                    row()
-                        .key(key)
-                        .role("treeitem")
-                        .min_h(30.0)
-                        .w_full()
-                        .px(18.0)
-                        .center_y()
-                        .focusable(true)
-                        .focus_selected(focused)
-                        .focus_ring(2.0, -1.0, t.accent)
-                        .fill(if active { t.raised } else { t.panel.alpha(0.0) })
-                        .child(
-                            text(child_label(child))
-                                .font(type_::LABEL)
-                                .wrap_anywhere()
-                                .color(if child.running { t.accent } else { t.muted }),
-                        )
-                        .on_press_tx(move |s: &mut State, tx| {
-                            s.tree_cursor = Some(capture.clone());
-                            s.open_feed(id, feed.clone(), tx);
-                            keys::focus(s, crate::state::Region::Feed, tx);
-                        }),
-                );
+                group = group.take().map(|group| {
+                    group.child(
+                        row()
+                            .key(key)
+                            .role("treeitem")
+                            .min_h(30.0)
+                            .w_full()
+                            .px(18.0)
+                            .center_y()
+                            .focusable(true)
+                            .focus_selected(focused)
+                            .focus_ring(2.0, -1.0, t.accent)
+                            .fill(if active {
+                                t.accent.alpha(0.12)
+                            } else {
+                                t.panel.alpha(0.0)
+                            })
+                            .child(
+                                text(child_label(child))
+                                    .font(type_::LABEL)
+                                    .wrap_anywhere()
+                                    .color(if child.running { t.accent } else { t.muted }),
+                            )
+                            .on_press_tx(move |s: &mut State, tx| {
+                                s.tree_cursor = Some(capture.clone());
+                                s.open_feed(id, feed.clone(), tx);
+                                keys::focus(s, crate::state::Region::Feed, tx);
+                            }),
+                    )
+                });
             }
         }
+    }
+    if let Some(group) = group {
+        groups.push((false, group));
+    }
+    let mut tiles = Vec::new();
+    for (heading, item) in groups {
+        if heading || columns == 1 {
+            list = list.child(item);
+        } else {
+            tiles.push(item);
+        }
+    }
+    if !tiles.is_empty() {
+        list = list.child(super::dashboard::grid(tiles, columns));
     }
     if count == 0 {
         list = list.child(
@@ -226,12 +306,23 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(list)
+        .child(if let Some(priority) = priority {
+            col()
+                .w_full()
+                .gap(18.0)
+                .child(priority)
+                .child(text("Сессии").font(type_::BODY).color(t.muted))
+                .child(list)
+        } else {
+            list
+        })
         .scroll_bar(&s.kit);
     let search = text_input(&s.search, type_::BODY)
         .single_line()
         .key(keys::SEARCH)
         .label("Поиск сессий")
+        .placeholder("Поиск сессий", t.muted)
+        .radius(8.0)
         .w_full()
         .padding(8.0)
         .fill(t.raised)
@@ -244,7 +335,6 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
             }
         })
         .on_input_change(|s: &mut State, tx| keys::reconcile_entries(s, tx, None));
-    let cards = fleet::cards(s);
     let mut filters = row().w_full().wrap().gap(4.0);
     for (filter, id, label) in [
         (Filter::Waiting, "filter-waiting", "Ждут"),
@@ -272,28 +362,29 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
         .map(|c| c.host)
         .collect::<std::collections::HashSet<_>>()
         .len();
-    panel(t)
+    let mut section = col()
         .key("sessions")
+        .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .padding(12.0)
-        .gap(6.0)
+        .fill(if is_fleet { t.bg.alpha(0.0) } else { t.panel })
+        .padding(if columns > 1 { 24.0 } else { 14.0 })
+        .gap(10.0)
         .child(
-            text(if s.route == Route::Fleet {
-                "Fleet"
-            } else {
-                "Сессии"
-            })
-            .font(type_::TITLE)
-            .color(t.text),
-        )
-        .child(
+            text(if is_fleet { "Fleet" } else { "Сессии" })
+                .font(rune::TextStyle::new(
+                    if is_fleet { 22.0 } else { 16.0 },
+                    600.0,
+                ))
+                .color(t.accent),
+        );
+    if is_fleet {
+        section = section.child(
             text(format!("Хосты с сессиями: {hosts}"))
                 .font(type_::LABEL)
                 .color(t.muted),
-        )
-        .child(search)
-        .child(filters)
-        .child(scroll)
+        );
+    }
+    section.child(search).child(filters).child(scroll)
 }

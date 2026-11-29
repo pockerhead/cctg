@@ -1,4 +1,4 @@
-use super::{Tokens, button, detail, dock, list, panel, tree};
+use super::{Layout, Tokens, button, dashboard, detail, dock, list, panel, tree};
 use crate::{
     keys,
     state::{Region, Route, State},
@@ -8,152 +8,227 @@ use rune::edit::TextEdit;
 use rune::{El, ScrollSpec, col, row, text, text_input, tok::type_};
 use rune_kit::{Combobox, Placement, ScrollBar};
 
-pub(super) fn shell(s: &State, t: &Tokens, narrow: bool, layer: &mut Vec<El>) -> El {
-    let mut shell = col()
-        .key("shell")
-        .w_full()
-        .h_full()
-        .padding(if narrow { 6.0 } else { 12.0 })
-        .gap(8.0)
-        .child(top(s, t, narrow, layer));
-    if s.join_screen() {
-        return shell.child(join(s, t));
+pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) -> El {
+    let narrow = layout == Layout::Narrow;
+    let wide = layout == Layout::Wide;
+    let base = col().key("shell").w_full().h_full();
+    if s.join_screen() || s.confirm_forget {
+        return base
+            .padding(12.0)
+            .gap(8.0)
+            .child(text("cctg").font(type_::TITLE).color(t.accent))
+            .child(connection(s, t))
+            .child(if s.join_screen() {
+                join(s, t)
+            } else {
+                confirm(s, t)
+            });
     }
-    if s.confirm_forget {
-        return shell.child(confirm(s, t));
+    let mut menu = Some(palette(s, t, narrow, layer));
+    let mut columns = row().key("columns").w_full().grow(1.0).shrink().min_h(0.0);
+    if !narrow {
+        columns = columns.child(rail(s, t, menu.take().expect("commands")));
     }
     if s.route == Route::Fleet {
-        return shell.child(tree::tree(s, t));
+        let mut content = col().grow(1.0).shrink().min_h(0.0).min_w(0.0);
+        let mut bar = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .px(14.0)
+            .py(7.0)
+            .child(connection(s, t).grow(1.0));
+        if narrow {
+            if keys::session_available(s) {
+                bar = bar.child(session_button(t));
+            }
+            bar = bar.child(menu.take().expect("commands"));
+        }
+        content = content.child(bar).child(dashboard::dashboard(s, t, layout));
+        return base.child(columns.child(content));
     }
-    // Keep the conversation's Rune path across breakpoints so its virtual window and
-    // scroll anchor survive a layout change.
-    let mut columns = row()
-        .key("columns")
+    if !narrow {
+        columns = columns.child(
+            col()
+                .key("tree-column")
+                .w(if wide { 330.0 } else { 248.0 })
+                .h_full()
+                .child(tree::tree(s, t, 1, None)),
+        );
+    }
+    let mut header = row()
+        .key("session-header")
         .w_full()
+        .center_y()
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .fill(t.panel)
+        .border(1.0, t.line);
+    if narrow {
+        header = header.child(action("back-fleet", "Назад", t, keys::back));
+    }
+    header = header.child(detail::title(s, t).w(0.0).grow(1.0).shrink().min_w(0.0));
+    if narrow {
+        header = header.child(menu.take().expect("commands"));
+    }
+    let mut modes = row().center_y().gap(4.0);
+    for (mode, id, label) in [
+        (Detail::Brief, "detail-brief", "Brief"),
+        (Detail::Full, "detail-full", "Full"),
+    ] {
+        modes = modes.child(
+            action(id, label, t, move |s, tx| {
+                if s.detail != mode {
+                    s.toggle_detail(tx);
+                }
+            })
+            .border(
+                1.0,
+                if s.detail == mode {
+                    t.accent.alpha(0.5)
+                } else {
+                    t.line
+                },
+            ),
+        );
+    }
+    if !wide {
+        modes = modes.child(action("details-trigger", "Детали", t, keys::open_details));
+    }
+    let heading = if narrow {
+        col().w_full().child(header).child(
+            modes
+                .w_full()
+                .wrap()
+                .px(10.0)
+                .py(4.0)
+                .fill(t.panel)
+                .child(connection(s, t).grow(1.0).shrink().max_lines(2)),
+        )
+    } else {
+        col()
+            .w_full()
+            .child(header.child(modes))
+            .child(connection(s, t).px(12.0).py(4.0))
+    };
+    let mut center = col()
+        .key("center")
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .gap(8.0);
-    if narrow {
-        columns = columns.child(if s.region == Region::Dock {
-            dock::dock(s, t)
-        } else {
-            list::conversation(s, t).h_full()
-        });
-    } else {
-        columns = columns
-            .child(
-                col()
-                    .key("tree-column")
-                    .w(230.0)
-                    .h_full()
-                    .child(tree::tree(s, t)),
-            )
-            .child(list::conversation(s, t).h_full())
-            .child(
-                col()
-                    .key("dock-column")
-                    .w(208.0)
-                    .h_full()
-                    .child(dock::dock(s, t)),
-            );
+        .min_w(0.0)
+        .fill(t.bg.alpha(0.35))
+        .child(heading)
+        .child(list::conversation(s, t));
+    if let Some(activity) = detail::activity(s, t, narrow) {
+        center = center.child(activity);
     }
-    shell = shell.child(columns);
-    if narrow {
-        let mut tabs = row().key("tabs").w_full().gap(6.0);
-        for (region, key, label) in [
-            (Region::Tree, "tab-tree", "Сессии"),
-            (Region::Feed, "tab-feed", "Лента"),
-            (Region::Dock, "tab-dock", "Запросы"),
-        ] {
-            if region == Region::Dock && super::fleet::dock_requests(s).next().is_none() {
-                continue;
-            }
-            let active = region == s.region;
-            tabs = tabs.child(
-                button(key, label, t)
-                    .grow(1.0)
-                    .min_h(44.0)
-                    .border(1.0, if active { t.accent } else { t.line })
-                    .on_press_tx(move |s: &mut State, tx| keys::focus(s, region, tx)),
-            );
-        }
-        shell = shell.child(tabs);
+    let center = center.child(dock::footer(s, t, narrow));
+    let mut content = row()
+        .key("session-content")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .child(center);
+    if wide {
+        content = content.child(detail::panel(s, t, false).w(300.0));
+    } else if s.details_open {
+        content = content.child(
+            detail::panel(s, t, true)
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .w_full()
+                .max_w(300.0),
+        );
     }
-    shell
+    base.child(columns.child(content))
 }
 
-fn top(s: &State, t: &Tokens, narrow: bool, layer: &mut Vec<El>) -> El {
-    let brand = text("cctg").font(type_::TITLE).color(t.accent);
-    let connection = || {
-        text(detail::connection(s))
-            .key("connection")
-            .font(type_::LABEL)
-            .color(t.muted)
-            .wrap_anywhere()
-            .min_w(0.0)
-    };
-    let mut controls = row().w_full().center_y().gap(8.0).child(brand);
-    if !narrow {
-        controls = controls.child(connection().grow(1.0));
-    } else {
-        controls = controls.child(col().grow(1.0));
+fn connection(s: &State, t: &Tokens) -> El {
+    text(detail::connection(s))
+        .key("connection")
+        .font(type_::LABEL)
+        .color(t.muted)
+        .wrap_anywhere()
+        .min_w(0.0)
+}
+
+fn session_button(t: &Tokens) -> El {
+    action("selected-session", "Лента", t, |s, tx| {
+        keys::focus(s, Region::Feed, tx)
+    })
+}
+
+fn rail(s: &State, t: &Tokens, menu: El) -> El {
+    let mut rail = col()
+        .key("rail")
+        .w(68.0)
+        .h_full()
+        .gap(10.0)
+        .items_center()
+        .py(14.0)
+        .fill(super::rgb("#0a101c").alpha(0.75))
+        .border(1.0, t.line)
+        .child(text("cctg").font(type_::BODY).color(t.accent))
+        .child(
+            action("back-fleet", "Fleet", t, keys::back)
+                .size(52.0, 44.0)
+                .border(
+                    1.0,
+                    if s.route == Route::Fleet {
+                        t.accent.alpha(0.5)
+                    } else {
+                        t.line
+                    },
+                ),
+        );
+    if keys::session_available(s) {
+        rail = rail.child(session_button(t).size(52.0, 44.0).border(
+            1.0,
+            if s.route == Route::Session {
+                t.accent.alpha(0.5)
+            } else {
+                t.line
+            },
+        ));
     }
-    if !s.join_screen() && !s.confirm_forget {
-        let go = if s.route == Route::Session {
-            Some(button("back-fleet", "Назад", t).on_press_tx(keys::back))
-        } else if s.selected.is_some()
-            && (s.open.is_some() || s.selected.and_then(|id| s.slot(id)).is_some())
-        {
-            Some(
-                button("selected-session", "Лента", t)
-                    .on_press_tx(|s: &mut State, tx| keys::focus(s, Region::Feed, tx)),
-            )
-        } else {
-            None
-        };
-        if let Some(go) = go {
-            controls = controls.child(go);
-        }
-        let detail = if s.detail == Detail::Brief {
-            "Brief"
-        } else {
-            "Full"
-        };
-        let trigger = button("palette-trigger", "Команды", t).tab_index(-1);
-        let palette = Combobox::new(
-            "palette",
-            &s.palette,
-            &keys::commands(s),
-            |s: &mut State| &mut s.palette,
-        )
-        .label("Команды")
-        .search_placeholder("Найти команду")
-        .width(if narrow { 260.0 } else { 360.0 })
-        .max_height(310.0)
-        .placement(Placement::BottomEnd)
-        .trigger(trigger)
-        .on_choose(keys::choose)
-        .build(&s.kit, layer);
-        controls = controls
-            .child(
-                button("detail-toggle", detail, t)
-                    .tab_index(-1)
-                    .on_press_tx(State::toggle_detail),
-            )
-            .child(palette);
-    }
-    let mut top = panel(t)
-        .key("top")
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(4.0)
-        .child(controls);
-    if narrow {
-        top = top.child(connection());
-    }
-    top
+    rail.child(col().grow(1.0)).child(menu)
+}
+
+fn palette(s: &State, t: &Tokens, narrow: bool, layer: &mut Vec<El>) -> El {
+    let trigger = button("palette-trigger", "···", t).label("Команды");
+    Combobox::new(
+        "palette",
+        &s.palette,
+        &keys::commands(s),
+        |s: &mut State| &mut s.palette,
+    )
+    .label("Команды")
+    .search_placeholder("Найти команду")
+    .width(if narrow { 260.0 } else { 320.0 })
+    .max_height(310.0)
+    .placement(Placement::BottomEnd)
+    .trigger(trigger)
+    .on_choose(keys::choose)
+    .build(&s.kit, layer)
+}
+
+pub(super) fn action(
+    key: &str,
+    label: &str,
+    t: &Tokens,
+    handler: impl Fn(&mut State, &mut rune::Tx) + Copy + 'static,
+) -> El {
+    button(key, label, t)
+        .on_press_tx(handler)
+        .on_key(move |s: &mut State, ev, tx| {
+            if !keys::activate(ev, tx) {
+                return false;
+            }
+            handler(s, tx);
+            true
+        })
 }
 
 fn field(

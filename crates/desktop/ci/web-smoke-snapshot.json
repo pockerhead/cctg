@@ -2,17 +2,133 @@
   "v": 1,
   "type": "snapshot",
   "snapshot": {
-    "cursor": { "epoch": 1, "seq": 0 },
+    "cursor": {
+      "epoch": 1,
+      "seq": 0
+    },
     "slots": [
-      { "slot": 1, "host": "smoke-host", "folder": "smoke-folder", "ordinal": 1, "current_session": "aaaaaaaa-0000-4000-8000-000000000001", "state": "alive" }
+      {
+        "slot": 1,
+        "host": "atlas",
+        "folder": "notebook",
+        "ordinal": 1,
+        "current_session": "aaaaaaaa-0000-4000-8000-000000000001",
+        "state": "waiting"
+      },
+      {
+        "slot": 2,
+        "host": "atlas",
+        "folder": "indexer",
+        "ordinal": 1,
+        "current_session": "aaaaaaaa-0000-4000-8000-000000000002",
+        "state": "waiting"
+      },
+      {
+        "slot": 3,
+        "host": "birch",
+        "folder": "studio",
+        "ordinal": 1,
+        "current_session": "aaaaaaaa-0000-4000-8000-000000000003",
+        "state": "alive"
+      },
+      {
+        "slot": 4,
+        "host": "atlas",
+        "folder": "library",
+        "ordinal": 1,
+        "current_session": "aaaaaaaa-0000-4000-8000-000000000004",
+        "state": "alive"
+      },
+      {
+        "slot": 5,
+        "host": "birch",
+        "folder": "archive",
+        "ordinal": 1,
+        "current_session": "aaaaaaaa-0000-4000-8000-000000000005",
+        "state": "dead"
+      },
+      {
+        "slot": 6,
+        "host": "birch",
+        "folder": "reader",
+        "ordinal": 1,
+        "current_session": "aaaaaaaa-0000-4000-8000-000000000006",
+        "state": "no_channel"
+      }
     ],
     "sessions": [
       {
         "id": "aaaaaaaa-0000-4000-8000-000000000001",
         "slot": 1,
-        "host": "smoke-host",
+        "host": "atlas",
         "kind": "top_level",
-        "title": "Smoke session",
+        "title": "Навигация в заметках",
+        "ended": false,
+        "channel": true,
+        "waiting": true,
+        "turn": false,
+        "interrupt_sent": false,
+        "running": [],
+        "compacting": null,
+        "metrics": {
+          "model": "Model A",
+          "effort": "medium",
+          "context": 32,
+          "five_hour": 11,
+          "seven_day": 7
+        },
+        "children": [
+          {
+            "id": "synthetic-reviewer",
+            "kind": "subagent",
+            "label": "Проверка навигации",
+            "running": false
+          }
+        ]
+      },
+      {
+        "id": "aaaaaaaa-0000-4000-8000-000000000002",
+        "slot": 2,
+        "host": "atlas",
+        "kind": "top_level",
+        "title": "Обновление индекса",
+        "ended": false,
+        "channel": true,
+        "waiting": true,
+        "turn": false,
+        "interrupt_sent": false,
+        "running": [],
+        "compacting": null,
+        "metrics": null,
+        "children": []
+      },
+      {
+        "id": "aaaaaaaa-0000-4000-8000-000000000003",
+        "slot": 3,
+        "host": "birch",
+        "kind": "top_level",
+        "title": "Проверка макета",
+        "ended": false,
+        "channel": true,
+        "waiting": false,
+        "turn": true,
+        "interrupt_sent": false,
+        "running": [
+          {
+            "id": "tool-1",
+            "line": "Read: palette.toml"
+          }
+        ],
+        "compacting": null,
+        "metrics": null,
+        "children": []
+      },
+      {
+        "id": "aaaaaaaa-0000-4000-8000-000000000004",
+        "slot": 4,
+        "host": "atlas",
+        "kind": "top_level",
+        "title": "Поиск по каталогу",
         "ended": false,
         "channel": true,
         "waiting": false,
@@ -22,9 +138,85 @@
         "compacting": null,
         "metrics": null,
         "children": []
+      },
+      {
+        "id": "aaaaaaaa-0000-4000-8000-000000000005",
+        "slot": 5,
+        "host": "birch",
+        "kind": "top_level",
+        "title": "Архив заметок",
+        "ended": true,
+        "channel": false,
+        "waiting": false,
+        "turn": false,
+        "interrupt_sent": false,
+        "running": [],
+        "compacting": null,
+        "metrics": null,
+        "children": []
+      },
+      {
+        "id": "aaaaaaaa-0000-4000-8000-000000000006",
+        "slot": 6,
+        "host": "birch",
+        "kind": "top_level",
+        "title": "Режим чтения",
+        "ended": false,
+        "channel": false,
+        "waiting": false,
+        "turn": false,
+        "interrupt_sent": false,
+        "running": [],
+        "compacting": null,
+        "metrics": null,
+        "children": []
       }
     ],
-    "interactions": []
+    "interactions": [
+      {
+        "key": "q1.demo",
+        "session": "aaaaaaaa-0000-4000-8000-000000000001",
+        "slot": 1,
+        "state": "open",
+        "body": {
+          "question": {
+            "questions": [
+              {
+                "question": "Как сохранить место в длинной заметке?",
+                "header": "Позиция чтения",
+                "multi_select": false,
+                "options": [
+                  {
+                    "label": "По абзацу",
+                    "description": "Вернуться к тому же фрагменту"
+                  },
+                  {
+                    "label": "В конец",
+                    "description": "Открыть последние изменения"
+                  }
+                ]
+              }
+            ],
+            "step": 0,
+            "answers": []
+          }
+        }
+      },
+      {
+        "key": "p2.demo",
+        "session": "aaaaaaaa-0000-4000-8000-000000000002",
+        "slot": 2,
+        "state": "open",
+        "body": {
+          "permission": {
+            "tool": "Edit",
+            "description": "Обновить индекс заметок",
+            "input_preview": "notes/index.md → notes/index-v2.md",
+            "hook": false
+          }
+        }
+      }
+    ]
   },
   "devices": []
 }
