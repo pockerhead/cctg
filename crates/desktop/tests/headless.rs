@@ -1394,18 +1394,39 @@ fn brief_overflow_snapshot_contains_visible_scroll_thumb() {
     );
     let [x, y, w, h] = find(&rt, "conversation").unwrap().rect;
     assert!(h > 200.0);
-    // The feed starts at the live tail; wheel up to move away from it.
-    rt.wheel_xy(x + w / 2.0, y + h / 2.0, 0.0, 220.0);
-    settle(&mut rt);
-    let snapshot = elements(&rt);
-    let thumb = snapshot
-        .iter()
-        .find(|e| e.key.as_deref() == Some("thumb") && e.path.contains("conversation-scroll-area"))
-        .expect("feed thumb in headless snapshot");
-    let (rect, opacity) = rt.presented(&thumb.path).expect("presented thumb");
+    let thumb_state = |rt: &Ui| {
+        let snapshot = elements(rt);
+        let thumb = snapshot
+            .iter()
+            .find(|e| {
+                e.key.as_deref() == Some("thumb") && e.path.contains("conversation-scroll-area")
+            })
+            .expect("feed thumb in headless snapshot")
+            .clone();
+        let presented = rt.presented(&thumb.path).expect("presented thumb");
+        (snapshot, thumb, presented)
+    };
+    let at_tail = thumb_state(&rt).2.0;
+    // The feed starts at the live tail; wheel up to move away from it. Small steps: a step
+    // that remounts virtual rows commits instantly, and an instant commit suppresses the
+    // overlay bar's reveal pulse that frame (rune-kit scroll_bar visibility), so one big
+    // delta can scroll without ever showing the thumb. Which step remounts depends on
+    // platform font metrics, so keep wheeling until a plain scroll step reveals the bar.
+    let mut shown = None;
+    for _ in 0..40 {
+        rt.wheel_xy(x + w / 2.0, y + h / 2.0, 0.0, 24.0);
+        settle(&mut rt);
+        let (snapshot, thumb, (rect, opacity)) = thumb_state(&rt);
+        if opacity > 0.01 {
+            shown = Some((snapshot, thumb, rect));
+            break;
+        }
+    }
+    let (snapshot, thumb, rect) = shown.expect("thumb reveals while wheeling up from the tail");
+    assert!(rect[2] > 0.0 && rect[3] >= 24.0 && rect[3] < h, "{rect:?}");
     assert!(
-        rect[2] > 0.0 && rect[3] >= 24.0 && rect[3] < h && opacity > 0.01,
-        "{rect:?} {opacity}"
+        rect[1] < at_tail[1],
+        "thumb follows the scroll away from the tail: {rect:?} vs {at_tail:?}"
     );
     assert!(
         thumb.fill.a > 0.01,

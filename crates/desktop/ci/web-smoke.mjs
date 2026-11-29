@@ -74,16 +74,17 @@ const runs = [
     { name: 'cpu', cpu: 'only', args: [] },
 ];
 
-async function capture(page, path, scene) {
+async function capture(page, path, scene, surface) {
     await page.mouse.move(-10, -10);
     await page.evaluate(async () => {
         await document.fonts.ready;
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
-    assert.deepEqual(await page.evaluate(() => {
-        const canvas = document.querySelector('canvas[data-rune-canvas]');
+    // cpu=only draws into the 2D canvas under the WebGPU one, which stays unsized.
+    assert.deepEqual(await page.evaluate(selector => {
+        const canvas = document.querySelector(selector);
         return [innerWidth, innerHeight, devicePixelRatio, canvas.width, canvas.height];
-    }), [scene.width, scene.height, 1, scene.width, scene.height]);
+    }, surface), [scene.width, scene.height, 1, scene.width, scene.height]);
     const image = await page.screenshot({ path });
     assert.deepEqual([image.readUInt32BE(16), image.readUInt32BE(20)], [scene.width, scene.height]);
     return image;
@@ -168,7 +169,13 @@ async function checkSearchIme(page, mirror, search, click, scene) {
     const original = mirror.getByRole('treeitem', { name: /Обновление индекса/ });
     const match = mirror.getByRole('treeitem', { name: scene.title, exact: true });
     await click(search);
-    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Text input');
+    // Rune edits through one hidden textarea and names it after the focused field
+    // (bridge.js focusA11y), so the search field's focus shows its own label, not
+    // the default 'Text input'.
+    await page.waitForFunction(() => {
+        const el = document.activeElement;
+        return el instanceof HTMLTextAreaElement && el.getAttribute('aria-label') === 'Поиск сессий';
+    });
     const cdp = await page.context().newCDPSession(page);
     try {
         const text = 'Навигация';
@@ -318,7 +325,8 @@ try {
                 await mirror.getByText(scene.request, { exact: true }).waitFor();
                 if (waitLive) await live.waitFor();
             };
-            const shot = (suffix = '') => capture(page, resolve(shots, `${run.name}-${scene.name}${suffix}.png`), scene);
+            const shot = (suffix = '') => capture(page, resolve(shots, `${run.name}-${scene.name}${suffix}.png`), scene,
+                run.name === 'cpu' ? 'canvas[data-rune-cpu]' : 'canvas[data-rune-canvas]');
             if (scene.slot) {
                 await selectSession();
                 await waitSession();

@@ -112,15 +112,8 @@ jobs:
       - run: cargo fmt -- --check
       - run: cargo clippy -j 1 --all-targets --locked -- -D warnings
       - run: cargo build -j 1 --locked
-      # Keep the offscreen AppHandle test on all runners. The brief scene's
-      # scrollbar snapshot is checked only on Linux and macOS (Q7).
       - name: desktop tests
-        run: |
-          args=(--test-threads 1)
-          if [[ $RUNNER_OS == Windows ]]; then
-            args+=(--skip brief_overflow_snapshot_contains_visible_scroll_thumb)
-          fi
-          cargo test -j 1 --locked -- "${args[@]}"
+        run: cargo test -j 1 --locked -- --test-threads 1
       - run: git diff --exit-code Cargo.lock
 
   web:
