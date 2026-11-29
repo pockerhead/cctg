@@ -119,10 +119,12 @@ mod tests {
                         "Synthetic".into(),
                     )
                     .unwrap();
+                    let mut prefs = Prefs::memory();
+                    prefs.set("detail", "full").unwrap();
                     State::new(
                         Box::new(WIRE.with(Clone::clone)),
                         Box::new(MemStore::with_saved(saved)),
-                        Prefs::memory(),
+                        prefs,
                     )
                 });
             let handle = app.handle();

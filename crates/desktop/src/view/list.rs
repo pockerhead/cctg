@@ -121,6 +121,10 @@ fn child_panel(s: &State, key: &FeedKey, t: &Tokens) -> El {
     block
 }
 
+fn tool_row(row: &Row) -> bool {
+    matches!(row, Row::Call { .. } | Row::Result { .. })
+}
+
 fn message(s: &State, i: usize) -> El {
     let t = tokens();
     let row = &s.rows[i];
@@ -139,6 +143,17 @@ fn message(s: &State, i: usize) -> El {
                 }
                 tx.live_only();
             });
+    if tool_row(row) {
+        card = card.py(4.0).fill(t.panel).child(
+            el().absolute(0.0, 0.0)
+                .w(1.0)
+                .h_full()
+                .fill(t.accent.alpha(0.35)),
+        );
+        if i == 0 || !tool_row(&s.rows[i - 1]) {
+            card = card.child(text("Инструменты").font(type_::LABEL).color(t.muted));
+        }
+    }
     if s.cursor.as_ref() == Some(key) {
         card = card.border(1.0, t.line).radius(8.0).child(
             el().key("cursor")
@@ -170,7 +185,7 @@ fn message(s: &State, i: usize) -> El {
                         .pin(Some(0.0), None, None, Some(0.0)),
                 ),
         ),
-        Row::Prompt { text: value } => card.padding(0.0).items_end().child(
+        Row::Prompt { text: value } => card.padding(0.0).py(8.0).items_end().child(
             col()
                 .w_frac(0.88)
                 .max_w(540.0)
@@ -205,10 +220,6 @@ fn message(s: &State, i: usize) -> El {
             child,
             cut,
         } => {
-            card = card
-                .fill(t.accent.alpha(0.045))
-                .border(1.0, t.line)
-                .radius(8.0);
             let child_open = s.child.as_ref().filter(|(open, _)| open == id);
             let diff_open = s.diff.as_ref().is_some_and(|(open, _)| open == id);
             let glyph = if child_open.is_some() || diff_open {
@@ -230,7 +241,7 @@ fn message(s: &State, i: usize) -> El {
             } else {
                 card.child(
                     text(title)
-                        .font(type_::LABEL)
+                        .font(type_::MONO_CAPTION.mono())
                         .wrap_anywhere()
                         .color(t.muted),
                 )
@@ -362,7 +373,6 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
                 .key("rows")
                 .w_full()
                 .max_w(850.0)
-                .gap(8.0)
                 .px(if s.layout == Layout::Narrow {
                     10.0
                 } else {

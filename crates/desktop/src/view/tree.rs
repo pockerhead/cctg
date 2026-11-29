@@ -131,7 +131,15 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                 if !is_fleet || columns == 1 {
                     let section = (rank_label, if is_fleet { "" } else { card.host });
                     if last_section != Some(section) {
-                        let title = if is_fleet { section.0 } else { section.1 };
+                        let title = if is_fleet {
+                            match status {
+                                Status::Waiting => "Ждут ответа",
+                                Status::Working => "Работают",
+                                _ => section.0,
+                            }
+                        } else {
+                            section.1
+                        };
                         groups.push((
                             true,
                             text(title)
@@ -148,6 +156,32 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                     && s.open.as_ref().is_none_or(|k| {
                         k.agent.is_none() && slot.session.as_ref() == Some(&k.session)
                     });
+                let session = slot
+                    .session
+                    .as_ref()
+                    .and_then(|id| s.client.fleet().sessions.get(id));
+                let title = session
+                    .and_then(|session| session.title.as_deref())
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or(card.folder);
+                let location = if slot.ordinal > 1 {
+                    format!("{} · {} #{}", card.host, card.folder, slot.ordinal)
+                } else {
+                    format!("{} · {}", card.host, card.folder)
+                };
+                let mut metadata = vec![status.label().to_owned()];
+                if let Some(session) = session {
+                    if let Some(metrics) = &session.metrics {
+                        metadata.extend(metrics.model.iter().cloned());
+                        metadata.extend(metrics.effort.iter().cloned());
+                        if let Some(context) = metrics.context {
+                            metadata.push(format!("Контекст {context}%"));
+                        }
+                    }
+                    if let Some(tool) = session.running.first() {
+                        metadata.push(tool.line.clone());
+                    }
+                }
                 let item = row()
                     .key(key)
                     .role("treeitem")
@@ -157,44 +191,45 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                     .focus_ring(2.0, -1.0, t.accent)
                     .w_full()
                     .min_h(match (is_fleet, columns) {
-                        (true, 1) => 54.0,
-                        (true, _) => 82.0,
-                        _ => 42.0,
+                        (true, 1) => 66.0,
+                        (true, _) => 92.0,
+                        _ => 60.0,
                     })
                     .px(if is_fleet { 12.0 } else { 8.0 })
+                    .py(8.0)
                     .gap(8.0)
-                    .center_y()
+                    .items_start()
                     .radius(8.0)
                     .fill(if active {
                         t.accent.alpha(0.12)
                     } else {
                         t.panel.alpha(0.0)
                     })
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(state_color))
+                    .child(el().size(6.0, 6.0).mt(6.0).radius(3.0).fill(state_color))
                     .child(
                         col()
                             .grow(1.0)
                             .min_w(0.0)
+                            .gap(3.0)
                             .child(
-                                text(
-                                    slot.title
-                                        .split_once("] ")
-                                        .map_or(slot.title.as_str(), |(_, title)| title),
-                                )
-                                .font(type_::BODY)
-                                .wrap_anywhere()
-                                .max_lines(2)
-                                .color(t.text),
+                                text(title)
+                                    .font(type_::TITLE)
+                                    .wrap_anywhere()
+                                    .max_lines(2)
+                                    .color(t.text),
                             )
                             .child(
-                                text(if is_fleet {
-                                    format!("{} · {}", card.host, status.label())
-                                } else {
-                                    status.label().to_owned()
-                                })
-                                .font(type_::LABEL)
-                                .max_lines(1)
-                                .color(state_color),
+                                text(location)
+                                    .font(type_::LABEL)
+                                    .max_lines(1)
+                                    .color(t.muted),
+                            )
+                            .child(
+                                text(metadata.join(" · "))
+                                    .font(type_::LABEL)
+                                    .wrap_anywhere()
+                                    .max_lines(2)
+                                    .color(state_color),
                             ),
                     )
                     .on_press_tx(move |s: &mut State, tx| keys::open_slot(s, id, tx));
@@ -224,15 +259,17 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                     );
                 }
                 let group_el = col().w_full().gap(2.0).min_w(0.0);
-                group = Some(if is_fleet {
-                    group_el
-                        .fill(t.panel)
-                        .border(1.0, if active { t.accent.alpha(0.5) } else { t.line })
-                        .radius(10.0)
-                        .child(line)
-                } else {
-                    group_el.child(line)
-                });
+                group = Some(
+                    if is_fleet && (columns > 1 || status == Status::Waiting || active) {
+                        group_el
+                            .fill(t.panel)
+                            .border(1.0, if active { t.accent.alpha(0.5) } else { t.line })
+                            .radius(10.0)
+                            .child(line)
+                    } else {
+                        group_el.child(line)
+                    },
+                );
             }
             Entry::Child(slot, child) => {
                 let id = slot.slot;
