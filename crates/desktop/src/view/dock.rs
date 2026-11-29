@@ -4,13 +4,26 @@ use cctg_client_core::protocol_fleet::{Body, ChildKind, InteractionView};
 use rune::{El, ScrollSpec, col, row, text, tok::type_};
 use rune_kit::ScrollBar;
 
+// Leave room for the conversation when a narrow window is also short.
+pub(super) fn spacious_questions(s: &State, narrow: bool) -> bool {
+    narrow && s.height >= 600.0
+}
+
 pub(super) fn footer(s: &State, t: &Tokens, narrow: bool) -> El {
+    let cards: Vec<_> = super::fleet::dock_requests(s).collect();
+    let spacious = spacious_questions(s, narrow);
+    let narrow_question = spacious && cards.iter().any(|request| is_question(request));
     let footer = col()
         .key("read-only-footer")
         .w_full()
-        .px(if narrow { 10.0 } else { 20.0 })
-        .pb(12.0);
-    let cards: Vec<_> = super::fleet::dock_requests(s).collect();
+        .px(if narrow_question {
+            12.0
+        } else if narrow {
+            10.0
+        } else {
+            20.0
+        })
+        .pb(if narrow_question { 30.0 } else { 12.0 });
     let accent = cards
         .first()
         .map_or(t.line, |request| request_color(t, request).alpha(0.42));
@@ -29,7 +42,7 @@ pub(super) fn footer(s: &State, t: &Tokens, narrow: bool) -> El {
             .focus_group()
             .on_key(keys::dock);
         for request in cards {
-            list = list.child(card(s, t, request));
+            list = list.child(card(s, t, request, spacious && is_question(request)));
         }
         surface = surface.child(
             col()
@@ -71,7 +84,11 @@ fn request_color(t: &Tokens, request: &InteractionView) -> rune::color::Color {
     }
 }
 
-fn card(s: &State, t: &Tokens, request: &InteractionView) -> El {
+pub(super) fn is_question(request: &InteractionView) -> bool {
+    matches!(&request.body, Body::Question { .. })
+}
+
+fn card(s: &State, t: &Tokens, request: &InteractionView, spacious: bool) -> El {
     let (kind, context) = match &request.body {
         Body::Permission { tool, .. } => ("Запрос разрешения", tool.as_str()),
         Body::Question {
@@ -96,7 +113,7 @@ fn card(s: &State, t: &Tokens, request: &InteractionView) -> El {
         .focus_ring(2.0, -1.0, t.accent)
         .w_full()
         .padding(12.0)
-        .gap(6.0)
+        .gap(if spacious { 8.0 } else { 6.0 })
         .fill(accent.alpha(0.055))
         .child(
             row()
@@ -157,7 +174,7 @@ fn card(s: &State, t: &Tokens, request: &InteractionView) -> El {
                 for option in &q.options {
                     let mut choice = col()
                         .w_full()
-                        .padding(6.0)
+                        .padding(if spacious { 10.0 } else { 6.0 })
                         .gap(2.0)
                         .radius(6.0)
                         .fill(t.raised)

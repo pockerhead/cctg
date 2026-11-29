@@ -1,4 +1,4 @@
-use super::{Layout, Tokens, button, dashboard, detail, dock, list, panel, tree};
+use super::{Layout, Tokens, button, dashboard, detail, dock, fleet, list, panel, tree};
 use crate::{
     keys,
     state::{Region, Route, State},
@@ -32,12 +32,40 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
     if s.route == Route::Fleet {
         let mut content = col().grow(1.0).shrink().min_h(0.0).min_w(0.0);
         let mut bar = row()
+            .key("fleet-header")
             .w_full()
+            .wrap()
             .gap(8.0)
             .center_y()
-            .px(14.0)
-            .py(7.0)
-            .child(connection(s, t).grow(1.0));
+            .px(if narrow { 14.0 } else { 20.0 })
+            .py(if narrow { 12.0 } else { 14.0 })
+            .child(
+                text("Fleet")
+                    .font(if narrow {
+                        rune::TextStyle::new(22.0, 600.0)
+                    } else {
+                        type_::TITLE
+                    })
+                    .color(t.text)
+                    .grow(1.0),
+            );
+        if !narrow {
+            let hosts = fleet::cards(s)
+                .iter()
+                .map(|card| card.host)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            bar = bar.child(
+                text(format!("Хосты с сессиями: {hosts}"))
+                    .font(type_::LABEL)
+                    .color(t.muted)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(10.0)
+                    .fill(t.raised),
+            );
+        }
+        bar = bar.child(connection(s, t).max_lines(2));
         if narrow {
             if keys::session_available(s) {
                 bar = bar.child(session_button(t));

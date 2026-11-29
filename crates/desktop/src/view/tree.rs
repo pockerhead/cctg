@@ -114,7 +114,6 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
     for entry in entries(s) {
         count += 1;
         let key = entry.key(s.route);
-        let focused = s.tree_cursor.as_ref() == Some(&key);
         match entry {
             Entry::Slot(slot, status) => {
                 if let Some(group) = group.take() {
@@ -187,7 +186,7 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                     .role("treeitem")
                     .label(&slot.title)
                     .focusable(true)
-                    .focus_selected(focused)
+                    .focus_selected(active)
                     .focus_ring(2.0, -1.0, t.accent)
                     .w_full()
                     .min_h(match (is_fleet, columns) {
@@ -286,7 +285,7 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                             .px(18.0)
                             .center_y()
                             .focusable(true)
-                            .focus_selected(focused)
+                            .focus_selected(active)
                             .focus_ring(2.0, -1.0, t.accent)
                             .fill(if active {
                                 t.accent.alpha(0.12)
@@ -372,7 +371,7 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
             }
         })
         .on_input_change(|s: &mut State, tx| keys::reconcile_entries(s, tx, None));
-    let mut filters = row().w_full().wrap().gap(4.0);
+    let mut filters = row().wrap().gap(4.0);
     for (filter, id, label) in [
         (Filter::Waiting, "filter-waiting", "Ждут"),
         (Filter::Working, "filter-working", "Работают"),
@@ -394,11 +393,6 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                 }),
         );
     }
-    let hosts = cards
-        .iter()
-        .map(|c| c.host)
-        .collect::<std::collections::HashSet<_>>()
-        .len();
     let mut section = col()
         .key("sessions")
         .w_full()
@@ -406,22 +400,28 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
         .shrink()
         .min_h(0.0)
         .fill(if is_fleet { t.bg.alpha(0.0) } else { t.panel })
-        .padding(if columns > 1 { 24.0 } else { 14.0 })
-        .gap(10.0)
-        .child(
-            text(if is_fleet { "Fleet" } else { "Сессии" })
-                .font(rune::TextStyle::new(
-                    if is_fleet { 22.0 } else { 16.0 },
-                    600.0,
-                ))
+        .padding(if columns > 1 { 20.0 } else { 14.0 })
+        .gap(10.0);
+    if !is_fleet {
+        section = section.child(
+            text("Сессии")
+                .font(rune::TextStyle::new(16.0, 600.0))
                 .color(t.accent),
         );
-    if is_fleet {
-        section = section.child(
-            text(format!("Хосты с сессиями: {hosts}"))
-                .font(type_::LABEL)
-                .color(t.muted),
-        );
+    } else {
+        section = section.pt(if columns > 1 { 4.0 } else { 0.0 });
     }
-    section.child(search).child(filters).child(scroll)
+    if columns > 1 {
+        section = section.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(search.max_w(320.0).shrink())
+                .child(filters),
+        );
+    } else {
+        section = section.child(search).child(filters.w_full());
+    }
+    section.child(scroll)
 }

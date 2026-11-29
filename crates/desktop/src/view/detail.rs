@@ -1,7 +1,7 @@
 use super::Tokens;
 use crate::{keys, state::State};
 use cctg_client_core::{Down, JoinError, LinkFailure, Phase, proto::Bye};
-use rune::{El, ScrollSpec, col, text, tok::type_};
+use rune::{El, ScrollSpec, col, row, text, tok::type_};
 use rune_kit::ScrollBar;
 
 pub(super) fn title(s: &State, t: &Tokens) -> El {
@@ -55,6 +55,15 @@ pub(super) fn title(s: &State, t: &Tokens) -> El {
 
 pub(super) fn activity(s: &State, t: &Tokens, narrow: bool) -> Option<El> {
     let session = s.client.fleet().sessions.get(&s.open.as_ref()?.session)?;
+    let status = if super::dock::spacious_questions(s, narrow)
+        && super::fleet::dock_requests(s).any(super::dock::is_question)
+    {
+        s.selected
+            .and_then(|id| s.slot(id))
+            .map(|slot| super::fleet::status(s, slot).label())
+    } else {
+        None
+    };
     let mut labels = Vec::new();
     if session.compacting.is_some() {
         labels.push("Компакция".into());
@@ -73,41 +82,64 @@ pub(super) fn activity(s: &State, t: &Tokens, narrow: bool) -> Option<El> {
         }
     }
     labels.extend(session.running.iter().map(|tool| tool.line.clone()));
-    (!labels.is_empty()).then(|| {
-        col()
-            .key("session-activity")
+    (status.is_some() || !labels.is_empty()).then(|| {
+        let mut surface = col()
             .w_full()
-            .px(if narrow { 10.0 } else { 20.0 })
-            .pb(6.0)
-            .child(
+            .gap(6.0)
+            .padding(if status.is_some() { 11.0 } else { 8.0 })
+            .radius(8.0)
+            .fill(t.panel)
+            .border(1.0, t.line);
+        if let Some(status) = status {
+            surface = surface.child(text(status).font(type_::BODY).color(t.text));
+        }
+        if !labels.is_empty() {
+            surface = surface.child(
                 text(labels.join(" · "))
                     .font(type_::LABEL)
                     .color(t.muted)
                     .wrap_anywhere()
-                    .max_lines(2)
-                    .padding(8.0)
-                    .radius(8.0)
-                    .fill(t.panel)
-                    .border(1.0, t.line),
-            )
+                    .max_lines(2),
+            );
+        }
+        col()
+            .key("session-activity")
+            .w_full()
+            .px(if narrow { 12.0 } else { 20.0 })
+            .pb(if status.is_some() { 12.0 } else { 6.0 })
+            .child(surface)
     })
 }
 
 pub(super) fn panel(s: &State, t: &Tokens, compact: bool) -> El {
     let field = |name: &str, value: &str| {
-        col()
-            .w_full()
-            .gap(4.0)
-            .child(text(name).font(type_::MONO_CAPTION.mono()).color(t.muted))
-            .child(
-                text(value)
-                    .font(type_::BODY)
-                    .color(t.text)
-                    .wrap_anywhere()
-                    .w_full(),
-            )
+        let label = text(name)
+            .font(if compact {
+                type_::MONO_CAPTION.mono()
+            } else {
+                type_::LABEL
+            })
+            .color(t.muted);
+        let value = text(value)
+            .font(if compact {
+                type_::BODY
+            } else {
+                type_::MONO_CAPTION.mono()
+            })
+            .color(t.text)
+            .wrap_anywhere();
+        if compact {
+            col().w_full().gap(4.0).child(label).child(value.w_full())
+        } else {
+            row()
+                .w_full()
+                .items_start()
+                .gap(8.0)
+                .child(label.w(66.0))
+                .child(value.w(0.0).grow(1.0).min_w(0.0))
+        }
     };
-    let mut body = col().w_full().gap(14.0);
+    let mut body = col().w_full().gap(if compact { 14.0 } else { 6.0 });
     if let Some(card) = super::fleet::cards(s)
         .into_iter()
         .find(|c| Some(c.slot.slot) == s.selected)
@@ -162,7 +194,7 @@ pub(super) fn panel(s: &State, t: &Tokens, compact: bool) -> El {
         .key("details-panel")
         .h_full()
         .padding(16.0)
-        .gap(12.0)
+        .gap(if compact { 12.0 } else { 8.0 })
         .fill(if compact {
             super::rgb("#0d1320")
         } else {

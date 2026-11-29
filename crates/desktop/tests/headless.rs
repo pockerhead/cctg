@@ -292,6 +292,73 @@ fn open(rt: &mut Ui, slot: u32) {
 }
 
 #[test]
+fn tree_focus_does_not_change_the_open_feed_or_accesskit_selection() {
+    const ROOT: &str = "sidebar-slot-1";
+    const CHILD: &str = "sidebar-child-1-Subagent-a0000000000000002";
+    const NESTED: &str = "sidebar-child-1-Nested-nested-fixture";
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    open(&mut rt, 1);
+    let req = request(&wire, PARENT, None);
+    items(&mut rt, req, vec![answer(0, "Root feed marker".into())], 10);
+    rt.update(|_, tx| tx.focus(ROOT, true));
+    settle(&mut rt);
+    key(&mut rt, Key::Right);
+    let accesskit_state = |rt: &Ui, label: &str| {
+        let tree = rt.accessibility_tree();
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.is_selected().is_some())
+            .map(|(id, node)| (node.is_selected(), *id == tree.focus))
+    };
+    let root_label = find(&rt, ROOT).unwrap().label.unwrap();
+    let open_feed = rt.state.open.clone();
+    wire.drain();
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, CHILD));
+    assert_eq!(rt.state.open, open_feed);
+    assert!(has(&rt, "Root feed marker"));
+    assert!(wire.drain().is_empty());
+    assert_eq!(accesskit_state(&rt, &root_label), Some((Some(true), false)));
+    assert_eq!(
+        accesskit_state(&rt, "↳ Explore crate"),
+        Some((Some(false), true))
+    );
+
+    key(&mut rt, Key::Enter);
+    assert!(focused(&rt, "conversation"));
+    let req = request(&wire, PARENT, Some(AGENT));
+    items(
+        &mut rt,
+        req,
+        vec![answer(0, "Child feed marker".into())],
+        10,
+    );
+    let open_feed = rt.state.open.clone();
+    rt.update(|_, tx| tx.focus(CHILD, true));
+    settle(&mut rt);
+    wire.drain();
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, NESTED));
+    assert_eq!(rt.state.open, open_feed);
+    assert!(has(&rt, "Child feed marker"));
+    assert!(wire.drain().is_empty());
+    assert_eq!(
+        accesskit_state(&rt, &root_label),
+        Some((Some(false), false))
+    );
+    assert_eq!(
+        accesskit_state(&rt, "↳ Explore crate"),
+        Some((Some(true), false))
+    );
+    assert_eq!(
+        accesskit_state(&rt, "⇣ nested nested-f"),
+        Some((Some(false), true))
+    );
+}
+
+#[test]
 fn entirely_by_keyboard() {
     let (mut rt, wire) = runtime((1280.0, 880.0));
     join(&mut rt, &wire);
