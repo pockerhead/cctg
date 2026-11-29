@@ -1,6 +1,6 @@
 use crate::{driver, keys};
 use cctg_client_core::{
-    Client, ClientConfig, Command, Detail, FeedKey, Host, LinkError, LinkEvent, Phase, Row,
+    Client, ClientConfig, Command, Detail, FeedKey, Host, LinkError, LinkEvent, Phase, Row, RowId,
     SlotNode, Store, Transport, parse_link,
 };
 use rune::{Live, Tx, edit::TextEdit, prefs::Prefs, time};
@@ -8,8 +8,7 @@ use rune_kit::{
     ComboboxState, Kit,
     diff::{DiffMode, DiffState, FileDiff},
 };
-use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -419,34 +418,42 @@ impl State {
     }
 
     fn refresh_rows(&mut self, tx: &mut Tx) {
-        let rows = self
+        let feed = self
             .open
             .as_ref()
-            .and_then(|k| self.client.feeds().rows(k, self.detail))
-            .unwrap_or_else(|| Arc::from([]));
-        if !Arc::ptr_eq(&rows, &self.rows) {
-            self.rows = rows;
-            let mut seen = HashMap::new();
-            self.row_keys = self
-                .rows
-                .iter()
-                .map(|row| {
-                    let mut hasher = DefaultHasher::new();
-                    std::mem::discriminant(row).hash(&mut hasher);
-                    match row {
-                        Row::Prompt { text }
-                        | Row::Service { text }
-                        | Row::Answer { text }
-                        | Row::Text { text } => text.hash(&mut hasher),
-                        Row::Call { id, .. } | Row::Result { id, .. } => id.hash(&mut hasher),
-                        Row::InProgress => {}
-                    }
-                    let hash = hasher.finish();
-                    let n = seen.entry(hash).or_insert(0);
-                    *n += 1;
-                    format!("msg-{hash:x}-{n}")
-                })
-                .collect();
+            .and_then(|key| self.client.feeds().get(key).map(|feed| (key, feed)));
+        if let Some((key, feed)) = feed {
+            let projection = feed.projected_rows(self.detail);
+            if !Arc::ptr_eq(&projection.rows, &self.rows) {
+                let session = row_key_segment(&key.session);
+                let agent = key.agent.as_deref().map(row_key_segment);
+                let generation = feed.generation();
+                let scope = if let Some(agent) = agent {
+                    format!("msg-{generation}:{session}:agent:{agent}")
+                } else {
+                    format!("msg-{generation}:{session}:root")
+                };
+                self.row_keys = projection
+                    .ids
+                    .iter()
+                    .map(|id| match id {
+                        RowId::Item { offset, index } => format!("{scope}:{offset}:{index}"),
+                        RowId::InProgress => format!("{scope}:pending"),
+                    })
+                    .collect();
+                self.rows = projection.rows;
+                if self
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|key| !self.row_keys.contains(key))
+                {
+                    self.cursor = None;
+                }
+            }
+        } else if !self.rows.is_empty() {
+            self.rows = Arc::from([]);
+            self.row_keys.clear();
+            self.cursor = None;
         }
         if !self.rows.is_empty()
             && let Some(y) = self.restore_offset.take()
@@ -454,6 +461,14 @@ impl State {
             tx.scroll_to(keys::FEED, 0.0, y);
         }
     }
+}
+
+// Row keys also serve as path selectors for Rune, so escape separators.
+fn row_key_segment(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('/', "%2F")
+        .replace(':', "%3A")
 }
 
 pub(crate) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {

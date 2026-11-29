@@ -9,6 +9,8 @@ use rune::{El, GrowthSpec, ScrollSpec, col, el, text, tok::type_};
 use rune_kit::{Markdown, ScrollBar, diff::DiffView};
 
 const LONG_HEIGHT: f32 = 260.0;
+// Reveal a strip of content, not a point that could just touch the viewport edge.
+const ANSWER_EDGE: f32 = 40.0;
 
 pub(crate) fn is_long(text: &str) -> bool {
     text.len() > 1800 || text.lines().take(20).count() >= 20
@@ -136,21 +138,36 @@ fn message(s: &State, i: usize) -> El {
     }
     let message_key = format!("body-{key}");
     match row {
-        Row::Prompt { text: value } | Row::Answer { text: value } | Row::Text { text: value } => {
-            if matches!(row, Row::Prompt { .. }) {
-                card = card
-                    .fill(t.raised)
-                    .radius(8.0)
-                    .child(text("Вы").font(type_::LABEL).color(t.accent));
-            }
-            card.child(text_block(
+        Row::Answer { text: value } | Row::Text { text: value } => card.child(
+            col()
+                .w_full()
+                .child(
+                    el().key(keys::ANSWER_START)
+                        .w(0.0)
+                        .h_full()
+                        .max_h(ANSWER_EDGE)
+                        .absolute(0.0, 0.0),
+                )
+                .child(markdown(s, value))
+                .child(
+                    el().key(keys::ANSWER_END)
+                        .w(0.0)
+                        .h_full()
+                        .max_h(ANSWER_EDGE)
+                        .pin(Some(0.0), None, None, Some(0.0)),
+                ),
+        ),
+        Row::Prompt { text: value } => card
+            .fill(t.raised)
+            .radius(8.0)
+            .child(text("Вы").font(type_::LABEL).color(t.accent))
+            .child(text_block(
                 s,
                 message_key,
                 markdown(s, value),
                 is_long(value),
                 &t,
-            ))
-        }
+            )),
         Row::Service { text: value } => card.child(text_block(
             s,
             message_key,
@@ -314,7 +331,7 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
                 .virtual_rows(
                     s.rows.len(),
                     80.0,
-                    |s: &State, i| s.row_keys[i].clone().into(),
+                    |s: &State, i| s.row_keys[i].as_str().into(),
                     message,
                 ),
         );

@@ -18,14 +18,14 @@ mod tree;
 
 pub use cctg_front::{fleet as protocol_fleet, item, proto};
 pub use client::{Client, ClientConfig, Command, LinkFailure, Phase, Status};
-pub use feeds::{Feed, FeedKey, Feeds};
+pub use feeds::{Feed, FeedKey, Feeds, ProjectedRows};
 pub use fleet::Fleet;
 pub use join::{
     JoinError, JoinLink, LinkError, Saved, Target, TcpTarget, check_ws, host_of, is_loopback_addr,
     parse_link,
 };
 pub use link::{Down, Endpoint, LinkEvent, Store, Transport};
-pub use transcript::{ChildBody, Detail, Row, child_body};
+pub use transcript::{ChildBody, Detail, Row, RowId, child_body};
 pub use tree::{Folder, Host, SlotNode};
 
 #[cfg(any(test, feature = "test-support"))]

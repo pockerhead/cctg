@@ -2,8 +2,8 @@ use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 use transcript::{
-    ChildBody, Detail, ItemBody, Row, Subagent, SubagentInput, child_body, claude::items,
-    item_rows, parse, render_brief, render_full, rows_text,
+    ChildBody, Detail, ItemBody, Row, RowId, Subagent, SubagentInput, child_body, claude::items,
+    item_rows, item_rows_with_ids, parse, render_brief, render_full, rows_text,
 };
 
 fn user_and_assistant(jsonl: &str, without_console: bool) -> String {
@@ -65,6 +65,37 @@ fn every_shared_fixture_matches_brief_and_full() {
             render_full(&parse(&full)),
             "{path:?}"
         );
+    }
+}
+
+#[test]
+fn source_id_survives_a_window_boundary_changing_answer_to_text() {
+    let mut window = items(include_str!("fixtures/final_answer.jsonl"));
+    let at = window
+        .iter()
+        .position(|item| matches!(item.body, ItemBody::AgentText { .. }))
+        .unwrap();
+    let item = &mut window[at];
+    let id = RowId::Item {
+        offset: item.offset,
+        index: item.index,
+    };
+    let ItemBody::AgentText { answer, .. } = &mut item.body else {
+        unreachable!()
+    };
+    *answer = None;
+
+    let short = item_rows_with_ids(&window[..=at], Detail::Full);
+    assert!(matches!(short.last(), Some((Row::Answer { .. }, source)) if *source == id));
+    let full = item_rows_with_ids(&window, Detail::Full);
+    assert!(
+        full.iter()
+            .any(|(row, source)| *source == id && matches!(row, Row::Text { .. }))
+    );
+    let brief = item_rows_with_ids(&window, Detail::Brief);
+    assert!(brief.iter().all(|(_, source)| *source != id));
+    for (row, source) in full {
+        assert_eq!(matches!(row, Row::InProgress), source == RowId::InProgress);
     }
 }
 

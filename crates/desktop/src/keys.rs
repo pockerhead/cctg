@@ -11,6 +11,8 @@ use rune_kit::{ComboboxEvent, ComboboxOption};
 
 pub const TREE: &str = "tree";
 pub const FEED: &str = "conversation";
+pub const ANSWER_START: &str = "answer-start";
+pub const ANSWER_END: &str = "answer-end";
 pub const DOCK: &str = "dock";
 pub const JOIN: &str = "join-link";
 
@@ -233,6 +235,16 @@ pub fn feed(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if tx.focused() == Some(FEED) {
+        if is(ev, tx, "pageup") {
+            tx.scroll_page(FEED, -1);
+            return true;
+        }
+        if is(ev, tx, "pagedown") {
+            tx.scroll_page(FEED, 1);
+            return true;
+        }
+    }
     if let Some(last) = s.rows.len().checked_sub(1) {
         let at = s
             .cursor
@@ -242,9 +254,18 @@ pub fn feed(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             && !s.g_pending
         {
             let index = at.map_or(last, |i| i.saturating_add_signed(delta).min(last));
-            let key = s.row_keys[index].clone();
-            s.cursor = Some(key.clone());
-            tx.scroll_into_view(key);
+            if at != Some(index) {
+                let key = s.row_keys[index].clone();
+                s.cursor = Some(key.clone());
+                let target = match &s.rows[index] {
+                    Row::Answer { .. } | Row::Text { .. } => {
+                        let edge = if delta > 0 { ANSWER_START } else { ANSWER_END };
+                        format!("{key}/{edge}")
+                    }
+                    _ => key,
+                };
+                tx.scroll_into_view_in(FEED, target);
+            }
             return true;
         }
         if is(ev, tx, "enter") {
@@ -252,10 +273,7 @@ pub fn feed(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let key = s.row_keys[i].clone();
             s.cursor = Some(key.clone());
             let long = match &s.rows[i] {
-                Row::Prompt { text }
-                | Row::Answer { text }
-                | Row::Text { text }
-                | Row::Service { text } => list::is_long(text),
+                Row::Prompt { text } | Row::Service { text } => list::is_long(text),
                 Row::Result { line, .. } => list::is_long(line),
                 Row::Call {
                     input,

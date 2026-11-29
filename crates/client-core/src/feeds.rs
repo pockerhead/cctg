@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    Detail, Fleet, Row,
+    Detail, Fleet, Row, RowId,
     item::{Item, ItemBody, ItemPage, PageAt},
     proto::{FrontMsg, ReadError},
     protocol_fleet::ChildKind,
@@ -39,7 +39,13 @@ enum Retry {
     Scheduled,
 }
 
-type RowsCache = RefCell<[Option<(u64, Arc<[Row]>)>; 2]>;
+#[derive(Clone)]
+pub struct ProjectedRows {
+    pub rows: Arc<[Row]>,
+    pub ids: Arc<[RowId]>,
+}
+
+type RowsCache = RefCell<[Option<(u64, ProjectedRows)>; 2]>;
 
 #[derive(Default)]
 pub struct Feed {
@@ -53,6 +59,7 @@ pub struct Feed {
     pub bytes: usize,
     pub rev: u64,
     pub removed: bool,
+    generation: u64,
     loaded: bool,
     follow_after_initial: bool,
     trimmed: bool,
@@ -92,20 +99,35 @@ impl Feed {
     }
 
     pub fn rows(&self, detail: Detail) -> Arc<[Row]> {
-        let index = usize::from(detail == Detail::Full);
-        let mut cache = self.rows.borrow_mut();
-        if let Some((rev, rows)) = &cache[index]
-            && *rev == self.rev
-        {
-            return Arc::clone(rows);
-        }
-        let items: Vec<_> = self.items.values().cloned().collect();
-        let rows: Arc<[Row]> = transcript::item_rows(&items, detail).into();
-        cache[index] = Some((self.rev, Arc::clone(&rows)));
-        rows
+        self.projected_rows(detail).rows
     }
 
-    fn clear(&mut self) {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn projected_rows(&self, detail: Detail) -> ProjectedRows {
+        let index = usize::from(detail == Detail::Full);
+        let mut cache = self.rows.borrow_mut();
+        if let Some((rev, projection)) = &cache[index]
+            && *rev == self.rev
+        {
+            return projection.clone();
+        }
+        let items: Vec<_> = self.items.values().cloned().collect();
+        let (rows, ids): (Vec<_>, Vec<_>) = transcript::item_rows_with_ids(&items, detail)
+            .into_iter()
+            .unzip();
+        let projection = ProjectedRows {
+            rows: rows.into(),
+            ids: ids.into(),
+        };
+        cache[index] = Some((self.rev, projection.clone()));
+        projection
+    }
+
+    fn clear(&mut self, generation: u64) {
+        self.generation = generation;
         self.items.clear();
         self.line_bytes.clear();
         *self.rows.get_mut() = Default::default();
@@ -229,12 +251,14 @@ pub struct Feeds {
     lru: VecDeque<FeedKey>,
     reads: BTreeMap<u64, Option<Read>>,
     next_req: u64,
+    next_generation: u64,
 }
 
 impl Feeds {
     pub(crate) fn empty_account(&self) -> Self {
         Self {
             next_req: self.next_req,
+            next_generation: self.next_generation,
             ..Self::default()
         }
     }
@@ -255,7 +279,10 @@ impl Feeds {
         };
         self.lru.push_back(key.clone());
         self.entries.entry(key).or_insert_with(|| {
-            let mut feed = Feed::default();
+            let mut feed = Feed {
+                generation: new_generation(&mut self.next_generation),
+                ..Feed::default()
+            };
             feed.queue(Work::Initial);
             feed
         });
@@ -516,7 +543,7 @@ impl Feeds {
                 session: key.session,
             });
             feed.watching = false;
-            feed.clear();
+            feed.clear(new_generation(&mut self.next_generation));
             feed.queued.clear();
             feed.queue(Work::Initial);
             return unwatch.into_iter().collect();
@@ -567,7 +594,7 @@ impl Feeds {
             return;
         }
         if page.reset {
-            feed.clear();
+            feed.clear(new_generation(&mut self.next_generation));
             feed.loaded = true;
             feed.queued.retain(|work| *work != Work::Older);
             if let Some(req) = feed.pending.take()
@@ -621,6 +648,12 @@ impl Feeds {
             fail(feed, Work::Watch, why, feed.watch_fleet_rev, wake);
         }
     }
+}
+
+// Evicting and reopening a feed must not reuse its old row identities either.
+fn new_generation(counter: &mut u64) -> u64 {
+    *counter += 1;
+    *counter
 }
 
 fn resume(key: &FeedKey, feed: &mut Feed, fleet: &Fleet) {

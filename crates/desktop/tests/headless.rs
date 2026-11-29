@@ -1,6 +1,6 @@
 use cctg_client_core::{
     Detail, Down, LinkEvent, Phase,
-    item::{Diff, Item, ItemBody, ItemPage, ToolKind},
+    item::{Diff, Item, ItemBody, ItemPage, Origin, ToolKind},
     proto::{CAP_FLEET, CAP_ITEMS, FrontMsg, HubFrontMsg, decode_up, encode},
     protocol_fleet::{
         Body, Child, ChildKind, Cursor, Event, InteractionKey, InteractionState, InteractionView,
@@ -535,6 +535,296 @@ fn diff_and_markdown_use_the_kit_renderers() {
     key(&mut rt, Key::Enter);
     assert!(find(&rt, "edit-diff").is_some());
     assert!(has(&rt, "test.rs"));
+}
+
+const START_MARKER: &str = "Start of the tall message";
+const END_MARKER: &str = "End of the tall message";
+
+fn tall_text() -> String {
+    let paragraphs = (0..100)
+        .map(|i| format!("Paragraph {i}: Full content belongs in the conversation.\n\n"))
+        .collect::<String>();
+    format!(
+        "{START_MARKER}\n\n{}\n\n```text\n{}\n```\n\n{paragraphs}{END_MARKER}",
+        "longword".repeat(45),
+        "longcode".repeat(45)
+    )
+}
+
+fn text_element(rt: &Ui, value: &str) -> Option<ElementInfo> {
+    elements(rt)
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(value))
+}
+
+fn fully_visible(rt: &Ui, value: &str) -> bool {
+    text_element(rt, value).is_some_and(|e| {
+        e.rect[3] > 0.0 && e.visible[3] >= e.rect[3] - 0.5 && e.visible[2] >= e.rect[2] - 0.5
+    })
+}
+
+fn assert_outer_scroll(rt: &Ui, marker: &str) {
+    let all = rt.elements();
+    let mut i = all
+        .iter()
+        .position(|e| !e.exiting && e.text.as_deref() == Some(marker))
+        .unwrap();
+    assert!(!all[i].text_cut);
+    let mut row_seen = false;
+    loop {
+        let e = &all[i];
+        if e.key.as_deref() == Some("conversation") {
+            assert!(e.clips && e.scroll_axes == [false, true] && row_seen);
+            break;
+        }
+        assert!(!e.scroll_axes[1], "inner vertical scroll at {}", e.path);
+        if e.key.as_ref().is_some_and(|k| k.starts_with("msg-")) {
+            row_seen = true;
+        }
+        i = e.parent.expect("marker descends from the conversation");
+    }
+}
+
+#[test]
+fn tall_agent_markdown_pages_in_the_conversation_and_keeps_cursor() {
+    for (detail, final_answer) in [
+        (Detail::Brief, true),
+        (Detail::Full, true),
+        (Detail::Full, false),
+    ] {
+        let (mut rt, wire) = runtime((390.0, 844.0));
+        join(&mut rt, &wire);
+        fleet(&mut rt, false);
+        key(&mut rt, Key::Tab);
+        key(&mut rt, Key::Enter);
+        assert!(focused(&rt, "conversation"));
+        let req = request(&wire, PARENT, None);
+        if detail == Detail::Full {
+            command(&mut rt, "brief");
+        }
+        assert_eq!(rt.state.detail, detail);
+        let value = tall_text();
+        assert!(value.len() < transcript::TEXT_LIMIT);
+        let message = Item {
+            body: ItemBody::AgentText {
+                text: value,
+                answer: Some(final_answer),
+            },
+            ..answer(20, String::new())
+        };
+        items(
+            &mut rt,
+            req,
+            vec![
+                answer(0, "Before tall message".into()),
+                message,
+                answer(40, "After tall message".into()),
+            ],
+            60,
+        );
+
+        key(&mut rt, Key::Up); // cursor on the last row
+        typed(&mut rt, "k");
+        assert!(fully_visible(&rt, END_MARKER) && !fully_visible(&rt, START_MARKER));
+        assert_outer_scroll(&rt, END_MARKER);
+        key(&mut rt, Key::Up);
+        for _ in 0..40 {
+            rt.frame(DT);
+        }
+        assert!(
+            fully_visible(&rt, "Before tall message"),
+            "{detail:?} final={final_answer}"
+        );
+        typed(&mut rt, "j");
+        assert!(fully_visible(&rt, START_MARKER) && !fully_visible(&rt, END_MARKER));
+        assert_outer_scroll(&rt, START_MARKER);
+        for token in ["longword".repeat(45), "longcode".repeat(45)] {
+            let element = text_element(&rt, &token).expect("long token is rendered");
+            assert!(element.wrap && !element.text_cut);
+            assert!(element.text_size.unwrap()[1] > element.text_style.unwrap().line_height * 2.0);
+            assert!(element.rect[0] + element.rect[2] <= 390.5);
+        }
+        let viewport = find(&rt, "conversation").unwrap();
+        assert!(viewport.rect[0] + viewport.rect[2] <= 390.5);
+        key(&mut rt, Key::Enter);
+        assert!(focused(&rt, "conversation") && fully_visible(&rt, START_MARKER));
+        let [x, y, w, h] = viewport.rect;
+        let before = text_element(&rt, START_MARKER).unwrap().scrolled[1];
+        rt.wheel_xy(x + w / 2.0, y + h / 2.0, 0.0, -120.0);
+        for _ in 0..40 {
+            rt.frame(DT);
+        }
+        let after = text_element(&rt, START_MARKER).unwrap().scrolled[1];
+        assert!(after > before);
+        frame(
+            &mut rt,
+            HubFrontMsg::Live {
+                session: PARENT.into(),
+                page: ItemPage {
+                    from: 60,
+                    to: 80,
+                    items: vec![answer(60, "Appended while reading".into())],
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(text_element(&rt, START_MARKER).unwrap().scrolled[1], after);
+        assert!(!fully_visible(&rt, END_MARKER));
+        key(&mut rt, Key::PageUp);
+        assert!(fully_visible(&rt, START_MARKER));
+        for _ in 0..12 {
+            if fully_visible(&rt, END_MARKER) {
+                break;
+            }
+            key(&mut rt, Key::PageDown);
+        }
+        assert!(fully_visible(&rt, END_MARKER));
+        assert!(focused(&rt, "conversation"));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        let path = text_element(&rt, END_MARKER).unwrap().path;
+        rt.update(move |_, tx| tx.select_text(path, 0..END_MARKER.len()));
+        press(
+            &mut rt,
+            Key::Command('c'),
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(END_MARKER)
+        );
+        key(&mut rt, Key::Down); // PageDown did not move the row cursor
+        assert!(fully_visible(&rt, "After tall message"));
+    }
+}
+
+#[test]
+fn keyboard_reveals_an_unmounted_tall_row_without_mounting_the_history() {
+    for (direction, visible, hidden) in [
+        (Key::Down, START_MARKER, END_MARKER),
+        (Key::Up, END_MARKER, START_MARKER),
+    ] {
+        let (mut rt, wire) = runtime((390.0, 844.0));
+        join(&mut rt, &wire);
+        fleet(&mut rt, false);
+        key(&mut rt, Key::Tab);
+        key(&mut rt, Key::Enter);
+        let mut history: Vec<_> = (0..240)
+            .map(|i| answer(i * 20, format!("Earlier line {i}")))
+            .collect();
+        history.push(answer(4_800, tall_text()));
+        items(&mut rt, request(&wire, PARENT, None), history, 4_820);
+        key(&mut rt, Key::Home);
+        assert!(text_element(&rt, START_MARKER).is_none());
+        assert!(
+            elements(&rt)
+                .iter()
+                .filter(|e| e.key.as_ref().is_some_and(|k| k.starts_with("msg-")))
+                .count()
+                < 100
+        );
+        key(&mut rt, direction.clone());
+        assert!(
+            fully_visible(&rt, visible) && !fully_visible(&rt, hidden),
+            "{direction:?}"
+        );
+        key(&mut rt, Key::PageDown);
+        for _ in 0..60 {
+            rt.frame(DT);
+        }
+        let before = text_element(&rt, START_MARKER).unwrap().scrolled[1];
+        key(&mut rt, Key::Down); // at the last row: no reveal back to its beginning
+        let after = text_element(&rt, START_MARKER).unwrap().scrolled[1];
+        assert_eq!(before, after);
+    }
+}
+
+#[test]
+fn a_tall_prompt_retains_its_own_keyboard_scroll() {
+    let (mut rt, wire) = runtime((390.0, 844.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    key(&mut rt, Key::Tab);
+    key(&mut rt, Key::Enter);
+    let prompt = Item {
+        body: ItemBody::UserMessage {
+            text: tall_text(),
+            origin: Origin::Terminal,
+        },
+        ..answer(0, String::new())
+    };
+    items(&mut rt, request(&wire, PARENT, None), vec![prompt], 20);
+    key(&mut rt, Key::Up); // InProgress
+    key(&mut rt, Key::Up); // Prompt
+    key(&mut rt, Key::Enter);
+    let body = elements(&rt)
+        .into_iter()
+        .find(|e| e.scroll_axes[1] && e.key.as_ref().is_some_and(|k| k.starts_with("body-msg-")))
+        .unwrap();
+    assert!(body.focused && body.scroll_axes == [false, true]);
+    let before = text_element(&rt, START_MARKER).unwrap().scrolled[1];
+    key(&mut rt, Key::Down);
+    assert!(text_element(&rt, START_MARKER).unwrap().scrolled[1] > before);
+    key(&mut rt, Key::Escape);
+    assert!(focused(&rt, "conversation"));
+}
+
+#[test]
+fn prepending_identical_text_keeps_the_cursor_and_reset_drops_its_key() {
+    let (mut rt, wire) = runtime((1280.0, 880.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    key(&mut rt, Key::Tab);
+    key(&mut rt, Key::Enter);
+    let req = request(&wire, PARENT, None);
+    let page = |from, to, more, reset| ItemPage {
+        from,
+        to,
+        more,
+        reset,
+        items: vec![answer(from, "Repeated text".into())],
+        ..Default::default()
+    };
+    frame(
+        &mut rt,
+        HubFrontMsg::Items {
+            req,
+            page: page(20, 40, true, false),
+        },
+    );
+    key(&mut rt, Key::Up);
+    let cursor_path = find(&rt, "cursor").unwrap().path;
+    key(&mut rt, Key::Home);
+    let req = request(&wire, PARENT, None);
+    frame(
+        &mut rt,
+        HubFrontMsg::Items {
+            req,
+            page: page(0, 20, false, false),
+        },
+    );
+    assert_eq!(find(&rt, "cursor").unwrap().path, cursor_path);
+    assert_eq!(
+        elements(&rt)
+            .iter()
+            .filter(|e| e.text.as_deref() == Some("Repeated text"))
+            .count(),
+        2
+    );
+    frame(
+        &mut rt,
+        HubFrontMsg::Live {
+            session: PARENT.into(),
+            page: page(20, 40, false, true),
+        },
+    );
+    assert!(fully_visible(&rt, "Repeated text"));
+    assert!(find(&rt, "cursor").is_none());
+    key(&mut rt, Key::Up);
+    assert_ne!(find(&rt, "cursor").unwrap().path, cursor_path);
 }
 
 #[test]
