@@ -1,23 +1,41 @@
-use super::{Tokens, panel};
-use crate::{keys, state::State};
+use super::{
+    Tokens, button,
+    fleet::{self, Filter, Status},
+};
+use crate::{
+    keys,
+    state::{Route, State},
+};
 use cctg_client_core::{
     FeedKey, SlotNode,
-    protocol_fleet::{Child, ChildKind, SlotPhase},
+    protocol_fleet::{Child, ChildKind},
 };
-use rune::{El, ScrollSpec, col, el, row, text, tok::type_};
+use rune::{El, ScrollSpec, col, el, row, text, text_input, tok::type_};
 use rune_kit::ScrollBar;
 
 pub(crate) enum Entry<'a> {
-    Slot(&'a SlotNode),
+    Slot(&'a SlotNode, Status),
     Child(&'a SlotNode, &'a Child),
 }
+
 impl Entry<'_> {
-    pub fn key(&self) -> String {
-        match self {
-            Self::Slot(slot) => keys::slot_key(slot.slot),
+    pub fn key(&self, route: Route) -> String {
+        let key = match self {
+            Self::Slot(slot, _) => keys::slot_key(slot.slot),
             Self::Child(slot, child) => {
                 format!("child-{}-{:?}-{}", slot.slot, child.kind, child.id)
             }
+        };
+        if route == Route::Fleet {
+            key
+        } else {
+            format!("sidebar-{key}")
+        }
+    }
+
+    pub fn parent(&self) -> u32 {
+        match self {
+            Self::Slot(slot, _) | Self::Child(slot, _) => slot.slot,
         }
     }
 }
@@ -35,79 +53,183 @@ pub fn child_key(slot: &SlotNode, child: &Child) -> Option<FeedKey> {
     })
 }
 
-pub fn entries(s: &State) -> impl Iterator<Item = Entry<'_>> {
-    s.tree
-        .iter()
-        .flat_map(|h| &h.folders)
-        .flat_map(|f| &f.slots)
-        .flat_map(|slot| {
-            std::iter::once(Entry::Slot(slot)).chain(
-                slot.children
-                    .iter()
-                    .filter(|_| s.expanded.contains(&slot.slot))
-                    .map(move |child| Entry::Child(slot, child)),
-            )
-        })
+fn child_label(child: &Child) -> String {
+    match child.kind {
+        ChildKind::Subagent => format!("↳ {}", child.label),
+        ChildKind::Nested => format!("⇣ nested {}", child.id.chars().take(8).collect::<String>()),
+    }
 }
 
-pub(super) fn tree(s: &State, t: &Tokens) -> El {
-    let selected = s
-        .tree_cursor
-        .clone()
-        .or_else(|| s.selected.map(keys::slot_key));
+pub fn entries(s: &State) -> impl Iterator<Item = Entry<'_>> {
+    let query = fleet::normalized(&s.search.text);
+    let mut entries = Vec::new();
+    for card in fleet::cards(s)
+        .into_iter()
+        .filter(|card| s.filter.includes(card.status))
+    {
+        let slot = card.slot;
+        let root_matches = query.is_empty()
+            || [
+                slot.title.as_str(),
+                card.host,
+                card.folder,
+                &slot.ordinal.to_string(),
+                &format!("#{}", slot.ordinal),
+            ]
+            .into_iter()
+            .any(|label| fleet::normalized(label).contains(&query));
+        let matches_child = |c: &Child| {
+            !query.is_empty()
+                && (fleet::normalized(&c.label).contains(&query)
+                    || fleet::normalized(&child_label(c)).contains(&query))
+        };
+        if !root_matches && !slot.children.iter().any(matches_child) {
+            continue;
+        }
+        entries.push(Entry::Slot(slot, card.status));
+        entries.extend(
+            slot.children
+                .iter()
+                .filter(|c| matches_child(c) || root_matches && s.expanded.contains(&slot.slot))
+                .map(|child| Entry::Child(slot, child)),
+        );
+    }
+    entries.into_iter()
+}
+
+pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) -> El {
+    let is_fleet = s.route == Route::Fleet;
     let mut list = col()
         .key(keys::TREE)
         .role("tree")
         .w_full()
-        .gap(4.0)
+        .gap(if is_fleet { 10.0 } else { 4.0 })
         .focus_group()
         .on_key(keys::tree);
-    for host in &s.tree {
-        list = list.child(text(&host.name).font(type_::TITLE).color(t.text).pt(8.0));
-        for folder in &host.folders {
-            list = list.child(text(&folder.name).font(type_::LABEL).color(t.muted).pt(4.0));
-            for slot in &folder.slots {
-                let key = keys::slot_key(slot.slot);
-                let selected = selected.as_ref() == Some(&key);
-                let (glyph, state_color) = if slot.waiting || slot.state == SlotPhase::Waiting {
-                    ("!", t.warning)
-                } else if slot.busy {
-                    ("›", t.accent)
-                } else if slot.state == SlotPhase::Alive {
-                    ("•", t.live)
-                } else if slot.state == SlotPhase::NoChannel {
-                    ("○", t.warning)
-                } else {
-                    ("·", t.muted)
+    let mut count = 0;
+    let mut groups = Vec::new();
+    let mut group: Option<El> = None;
+    let cards = fleet::cards(s);
+    let mut last_section = None;
+    for entry in entries(s) {
+        count += 1;
+        let key = entry.key(s.route);
+        match entry {
+            Entry::Slot(slot, status) => {
+                if let Some(group) = group.take() {
+                    groups.push((false, group));
+                }
+                let card = cards
+                    .iter()
+                    .find(|c| c.slot.slot == slot.slot)
+                    .expect("visible card");
+                let rank_label = match status {
+                    Status::Ended | Status::Offline => "Завершены / нет канала",
+                    _ => status.label(),
                 };
+                if !is_fleet || columns == 1 {
+                    let section = (rank_label, if is_fleet { "" } else { card.host });
+                    if last_section != Some(section) {
+                        let title = if is_fleet {
+                            match status {
+                                Status::Waiting => "Ждут ответа",
+                                Status::Working => "Работают",
+                                _ => section.0,
+                            }
+                        } else {
+                            section.1
+                        };
+                        groups.push((
+                            true,
+                            text(title)
+                                .font(type_::MONO_CAPTION.mono())
+                                .color(t.muted)
+                                .pt(6.0),
+                        ));
+                        last_section = Some(section);
+                    }
+                }
+                let state_color = t.status(status);
                 let id = slot.slot;
+                let active = s.selected == Some(id)
+                    && s.open.as_ref().is_none_or(|k| {
+                        k.agent.is_none() && slot.session.as_ref() == Some(&k.session)
+                    });
+                let session = slot
+                    .session
+                    .as_ref()
+                    .and_then(|id| s.client.fleet().sessions.get(id));
+                let title = session
+                    .and_then(|session| session.title.as_deref())
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or(card.folder);
+                let location = if slot.ordinal > 1 {
+                    format!("{} · {} #{}", card.host, card.folder, slot.ordinal)
+                } else {
+                    format!("{} · {}", card.host, card.folder)
+                };
+                let mut metadata = vec![status.label().to_owned()];
+                if let Some(session) = session {
+                    if let Some(metrics) = &session.metrics {
+                        metadata.extend(metrics.model.iter().cloned());
+                        metadata.extend(metrics.effort.iter().cloned());
+                        if let Some(context) = metrics.context {
+                            metadata.push(format!("Контекст {context}%"));
+                        }
+                    }
+                    if let Some(tool) = session.running.first() {
+                        metadata.push(tool.line.clone());
+                    }
+                }
                 let item = row()
                     .key(key)
                     .role("treeitem")
                     .label(&slot.title)
                     .focusable(true)
-                    .focus_selected(selected)
+                    .focus_selected(active)
                     .focus_ring(2.0, -1.0, t.accent)
                     .w_full()
-                    .min_h(34.0)
-                    .px(8.0)
+                    .min_h(match (is_fleet, columns) {
+                        (true, 1) => 66.0,
+                        (true, _) => 92.0,
+                        _ => 60.0,
+                    })
+                    .px(if is_fleet { 12.0 } else { 8.0 })
+                    .py(8.0)
                     .gap(8.0)
-                    .center_y()
+                    .items_start()
                     .radius(8.0)
-                    .fill(if s.selected == Some(id) {
-                        t.raised
+                    .fill(if active {
+                        t.accent.alpha(0.12)
                     } else {
                         t.panel.alpha(0.0)
                     })
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(state_color))
-                    .child(text(glyph).font(type_::LABEL).color(state_color))
+                    .child(el().size(6.0, 6.0).mt(6.0).radius(3.0).fill(state_color))
                     .child(
-                        text(&slot.title)
-                            .font(type_::BODY)
-                            .wrap_anywhere()
-                            .color(t.text)
+                        col()
                             .grow(1.0)
-                            .min_w(0.0),
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(
+                                text(title)
+                                    .font(type_::TITLE)
+                                    .wrap_anywhere()
+                                    .max_lines(2)
+                                    .color(t.text),
+                            )
+                            .child(
+                                text(location)
+                                    .font(type_::LABEL)
+                                    .max_lines(1)
+                                    .color(t.muted),
+                            )
+                            .child(
+                                text(metadata.join(" · "))
+                                    .font(type_::LABEL)
+                                    .wrap_anywhere()
+                                    .max_lines(2)
+                                    .color(state_color),
+                            ),
                     )
                     .on_press_tx(move |s: &mut State, tx| keys::open_slot(s, id, tx));
                 let mut line = row()
@@ -116,7 +238,7 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
                     .child(item.grow(1.0).shrink().min_w(0.0));
                 if !slot.children.is_empty() {
                     line = line.child(
-                        super::button(
+                        button(
                             &format!("expand-{id}"),
                             if s.expanded.contains(&id) {
                                 "⌄"
@@ -126,58 +248,90 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
                             t,
                         )
                         .tab_index(-1)
-                        .on_press(move |s: &mut State| {
-                            if !s.expanded.remove(&id) {
-                                s.expanded.insert(id);
-                            }
+                        .on_press_tx(move |s: &mut State, tx| {
+                            keys::change_entries(s, tx, |s| {
+                                if !s.expanded.remove(&id) {
+                                    s.expanded.insert(id);
+                                }
+                            });
                         }),
                     );
                 }
-                list = list.child(line);
-                if s.expanded.contains(&id) {
-                    for child in &slot.children {
-                        let key = Entry::Child(slot, child).key();
-                        let active = s.tree_cursor.as_ref() == Some(&key);
-                        let feed = child_key(slot, child);
-                        let label = match child.kind {
-                            ChildKind::Subagent => format!("↳ {}", child.label),
-                            ChildKind::Nested => {
-                                format!("⇣ nested {}", child.id.chars().take(8).collect::<String>())
-                            }
-                        };
-                        let capture = key.clone();
-                        list = list.child(
-                            row()
-                                .key(key)
-                                .role("treeitem")
-                                .min_h(30.0)
-                                .w_full()
-                                .px(18.0)
-                                .center_y()
-                                .focusable(true)
-                                .focus_selected(active)
-                                .focus_ring(2.0, -1.0, t.accent)
-                                .child(
-                                    text(label)
-                                        .font(type_::LABEL)
-                                        .wrap_anywhere()
-                                        .color(if child.running { t.accent } else { t.muted }),
-                                )
-                                .on_press_tx(move |s: &mut State, tx| {
-                                    s.tree_cursor = Some(capture.clone());
-                                    s.open_feed(id, feed.clone(), tx);
-                                    tx.focus(keys::FEED, true);
-                                }),
-                        );
-                    }
-                }
+                let group_el = col().w_full().gap(2.0).min_w(0.0);
+                group = Some(
+                    if is_fleet && (columns > 1 || status == Status::Waiting || active) {
+                        group_el
+                            .fill(t.panel)
+                            .border(1.0, if active { t.accent.alpha(0.5) } else { t.line })
+                            .radius(10.0)
+                            .child(line)
+                    } else {
+                        group_el.child(line)
+                    },
+                );
+            }
+            Entry::Child(slot, child) => {
+                let id = slot.slot;
+                let feed = child_key(slot, child);
+                let active = s.selected == Some(id) && feed.is_some() && s.open == feed;
+                let capture = key.clone();
+                group = group.take().map(|group| {
+                    group.child(
+                        row()
+                            .key(key)
+                            .role("treeitem")
+                            .min_h(30.0)
+                            .w_full()
+                            .px(18.0)
+                            .center_y()
+                            .focusable(true)
+                            .focus_selected(active)
+                            .focus_ring(2.0, -1.0, t.accent)
+                            .fill(if active {
+                                t.accent.alpha(0.12)
+                            } else {
+                                t.panel.alpha(0.0)
+                            })
+                            .child(
+                                text(child_label(child))
+                                    .font(type_::LABEL)
+                                    .wrap_anywhere()
+                                    .color(if child.running { t.accent } else { t.muted }),
+                            )
+                            .on_press_tx(move |s: &mut State, tx| {
+                                s.tree_cursor = Some(capture.clone());
+                                s.open_feed(id, feed.clone(), tx);
+                                keys::focus(s, crate::state::Region::Feed, tx);
+                            }),
+                    )
+                });
             }
         }
     }
-    if s.tree.is_empty() {
-        list = list
-            .child(text("Нет видимых сессий").font(type_::BODY).color(t.muted))
-            .focusable(true);
+    if let Some(group) = group {
+        groups.push((false, group));
+    }
+    let mut tiles = Vec::new();
+    for (heading, item) in groups {
+        if heading || columns == 1 {
+            list = list.child(item);
+        } else {
+            tiles.push(item);
+        }
+    }
+    if !tiles.is_empty() {
+        list = list.child(super::dashboard::grid(tiles, columns));
+    }
+    if count == 0 {
+        list = list.child(
+            text(if s.tree.is_empty() {
+                "Нет видимых сессий"
+            } else {
+                "Нет совпадений"
+            })
+            .font(type_::BODY)
+            .color(t.muted),
+        );
     }
     let scroll = col()
         .key("tree-scroll")
@@ -188,15 +342,86 @@ pub(super) fn tree(s: &State, t: &Tokens) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(list)
+        .child(if let Some(priority) = priority {
+            col()
+                .w_full()
+                .gap(18.0)
+                .child(priority)
+                .child(text("Сессии").font(type_::BODY).color(t.muted))
+                .child(list)
+        } else {
+            list
+        })
         .scroll_bar(&s.kit);
-    panel(t)
+    let search = text_input(&s.search, type_::BODY)
+        .single_line()
+        .key(keys::SEARCH)
+        .label("Поиск сессий")
+        .placeholder("Поиск сессий", t.muted)
+        .radius(8.0)
+        .w_full()
+        .padding(8.0)
+        .fill(t.raised)
+        .color(t.text)
+        .focus_ring(2.0, 1.0, t.accent)
+        .on_edit(|s: &mut State| &mut s.search)
+        .on_focus_change(|s: &mut State, focused, _| {
+            if focused {
+                s.g_pending = false;
+            }
+        })
+        .on_input_change(|s: &mut State, tx| keys::reconcile_entries(s, tx, None));
+    let mut filters = row().wrap().gap(4.0);
+    for (filter, id, label) in [
+        (Filter::Waiting, "filter-waiting", "Ждут"),
+        (Filter::Working, "filter-working", "Работают"),
+        (Filter::All, "filter-all", "Все"),
+    ] {
+        let count = cards.iter().filter(|c| filter.includes(c.status)).count();
+        filters = filters.child(
+            button(id, format!("{label} {count}"), t)
+                .border(1.0, if s.filter == filter { t.accent } else { t.line })
+                .on_key(move |s: &mut State, ev, tx| {
+                    if !keys::activate(ev, tx) {
+                        return false;
+                    }
+                    keys::change_entries(s, tx, |s| s.filter = filter);
+                    true
+                })
+                .on_press_tx(move |s: &mut State, tx| {
+                    keys::change_entries(s, tx, |s| s.filter = filter)
+                }),
+        );
+    }
+    let mut section = col()
         .key("sessions")
+        .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .padding(12.0)
-        .gap(6.0)
-        .child(text("Сессии").font(type_::TITLE).color(t.text))
-        .child(scroll)
+        .fill(if is_fleet { t.bg.alpha(0.0) } else { t.panel })
+        .padding(if columns > 1 { 20.0 } else { 14.0 })
+        .gap(10.0);
+    if !is_fleet {
+        section = section.child(
+            text("Сессии")
+                .font(rune::TextStyle::new(16.0, 600.0))
+                .color(t.accent),
+        );
+    } else {
+        section = section.pt(if columns > 1 { 4.0 } else { 0.0 });
+    }
+    if columns > 1 {
+        section = section.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(search.max_w(320.0).shrink())
+                .child(filters),
+        );
+    } else {
+        section = section.child(search).child(filters.w_full());
+    }
+    section.child(scroll)
 }

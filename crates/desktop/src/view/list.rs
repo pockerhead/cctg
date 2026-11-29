@@ -1,4 +1,4 @@
-use super::{Tokens, button, panel, tokens};
+use super::{Layout, Tokens, button, tokens};
 use crate::{keys, state::State};
 use cctg_client_core::{
     ChildBody, FeedKey, Phase, Row, child_body,
@@ -9,6 +9,8 @@ use rune::{El, GrowthSpec, ScrollSpec, col, el, text, tok::type_};
 use rune_kit::{Markdown, ScrollBar, diff::DiffView};
 
 const LONG_HEIGHT: f32 = 260.0;
+// Reveal a strip of content, not a point that could just touch the viewport edge.
+const ANSWER_EDGE: f32 = 40.0;
 
 pub(crate) fn is_long(text: &str) -> bool {
     text.len() > 1800 || text.lines().take(20).count() >= 20
@@ -26,7 +28,7 @@ fn text_block(s: &State, key: String, content: El, long: bool, t: &Tokens) -> El
         return content;
     }
     col()
-        .key(key)
+        .key(key.clone())
         .w_full()
         .h(LONG_HEIGHT)
         .scroll(ScrollSpec {
@@ -35,7 +37,7 @@ fn text_block(s: &State, key: String, content: El, long: bool, t: &Tokens) -> El
         .focusable(true)
         .tab_index(-1)
         .focus_ring(2.0, -1.0, t.accent)
-        .on_key(keys::message)
+        .on_key(move |s: &mut State, ev, tx| keys::message(s, ev, tx, &key))
         .child(content)
         .scroll_bar(&s.kit)
 }
@@ -119,11 +121,39 @@ fn child_panel(s: &State, key: &FeedKey, t: &Tokens) -> El {
     block
 }
 
+fn tool_row(row: &Row) -> bool {
+    matches!(row, Row::Call { .. } | Row::Result { .. })
+}
+
 fn message(s: &State, i: usize) -> El {
     let t = tokens();
     let row = &s.rows[i];
     let key = &s.row_keys[i];
-    let mut card = col().w_full().padding(10.0).gap(5.0);
+    let mount = s.scroll.mount;
+    let measured = key.clone();
+    let mut card =
+        col()
+            .w_full()
+            .padding(10.0)
+            .gap(5.0)
+            .on_layout_tx(move |s: &mut State, rect, tx| {
+                if s.scroll.mount == mount {
+                    s.scroll.rects.insert(measured.clone(), rect);
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+                tx.live_only();
+            });
+    if tool_row(row) {
+        card = card.py(4.0).fill(t.panel).child(
+            el().absolute(0.0, 0.0)
+                .w(1.0)
+                .h_full()
+                .fill(t.accent.alpha(0.35)),
+        );
+        if i == 0 || !tool_row(&s.rows[i - 1]) {
+            card = card.child(text("Инструменты").font(type_::LABEL).color(t.muted));
+        }
+    }
     if s.cursor.as_ref() == Some(key) {
         card = card.border(1.0, t.line).radius(8.0).child(
             el().key("cursor")
@@ -136,21 +166,43 @@ fn message(s: &State, i: usize) -> El {
     }
     let message_key = format!("body-{key}");
     match row {
-        Row::Prompt { text: value } | Row::Answer { text: value } | Row::Text { text: value } => {
-            if matches!(row, Row::Prompt { .. }) {
-                card = card
-                    .fill(t.raised)
-                    .radius(8.0)
-                    .child(text("Вы").font(type_::LABEL).color(t.accent));
-            }
-            card.child(text_block(
-                s,
-                message_key,
-                markdown(s, value),
-                is_long(value),
-                &t,
-            ))
-        }
+        Row::Answer { text: value } | Row::Text { text: value } => card.child(
+            col()
+                .w_full()
+                .child(
+                    el().key(keys::ANSWER_START)
+                        .w(0.0)
+                        .h_full()
+                        .max_h(ANSWER_EDGE)
+                        .absolute(0.0, 0.0),
+                )
+                .child(markdown(s, value))
+                .child(
+                    el().key(keys::ANSWER_END)
+                        .w(0.0)
+                        .h_full()
+                        .max_h(ANSWER_EDGE)
+                        .pin(Some(0.0), None, None, Some(0.0)),
+                ),
+        ),
+        Row::Prompt { text: value } => card.padding(0.0).py(8.0).items_end().child(
+            col()
+                .w_frac(0.88)
+                .max_w(540.0)
+                .padding(10.0)
+                .gap(5.0)
+                .fill(t.accent.alpha(0.10))
+                .border(1.0, t.accent.alpha(0.24))
+                .radius(10.0)
+                .child(text("Вы").font(type_::LABEL).color(t.accent))
+                .child(text_block(
+                    s,
+                    message_key,
+                    markdown(s, value),
+                    is_long(value),
+                    &t,
+                )),
+        ),
         Row::Service { text: value } => card.child(text_block(
             s,
             message_key,
@@ -189,7 +241,7 @@ fn message(s: &State, i: usize) -> El {
             } else {
                 card.child(
                     text(title)
-                        .font(type_::LABEL)
+                        .font(type_::MONO_CAPTION.mono())
                         .wrap_anywhere()
                         .color(t.muted),
                 )
@@ -225,7 +277,9 @@ fn message(s: &State, i: usize) -> El {
                         .focusable(true)
                         .tab_index(-1)
                         .focus_ring(2.0, -1.0, t.accent)
-                        .on_key(keys::message)
+                        .on_key(|s: &mut State, ev, tx| {
+                            keys::message(s, ev, tx, "edit-diff/scroll-scroll-area/scroll")
+                        })
                         .child(diff),
                 );
             }
@@ -262,20 +316,28 @@ fn read_error(why: ReadError) -> &'static str {
 }
 
 pub(super) fn conversation(s: &State, t: &Tokens) -> El {
-    let scroll_y = s.scroll_y.clone();
+    let mount = s.scroll.mount;
+    let scroll = s.scroll.pos.clone();
     let mut viewport = col()
         .key(keys::FEED)
         .w_full()
+        .h_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
         .scroll_anchor()
+        .child(el().key("feed-tail-space").grow(1.0).min_h(0.0))
         .focusable(true)
         .focus_ring(2.0, -2.0, t.accent)
         .on_key(keys::feed)
-        .on_scroll_offset(move |p| {
-            scroll_y.set(p.offset[1]);
+        .on_scroll_offset(move |p| scroll.set(Some(p)))
+        .on_layout_tx(move |s: &mut State, rect, tx| {
+            if s.scroll.mount == mount {
+                s.viewport_measured(rect);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+            tx.live_only();
         });
     let old_hub = matches!(s.client.phase(), Phase::Attached { caps } if !caps.iter().any(|cap| cap == CAP_ITEMS));
     let feed = s.open.as_ref().and_then(|key| s.client.feeds().get(key));
@@ -310,23 +372,35 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
             col()
                 .key("rows")
                 .w_full()
+                .max_w(850.0)
+                .px(if s.layout == Layout::Narrow {
+                    10.0
+                } else {
+                    20.0
+                })
                 .growth(GrowthSpec::default())
                 .virtual_rows(
                     s.rows.len(),
                     80.0,
-                    |s: &State, i| s.row_keys[i].clone().into(),
+                    |s: &State, i| s.row_keys[i].as_str().into(),
                     message,
-                ),
+                )
+                .on_visible_rows(move |s: &mut State, range| {
+                    if s.scroll.mount == mount {
+                        s.scroll.visible = range;
+                    }
+                    false
+                }),
         );
     }
     let viewport = viewport.scroll_bar(&s.kit);
-    let mut feed_panel = panel(t)
+    let mut feed_panel = col()
         .key("main")
+        .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .min_w(0.0)
-        .child(super::detail::title(s, t));
+        .min_w(0.0);
     if let Some(caption) = caption {
         feed_panel = feed_panel.child(
             text(caption)
@@ -349,5 +423,13 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
                 .py(4.0),
         );
     }
-    feed_panel.child(viewport)
+    feed_panel.child(
+        col()
+            .key(format!("feed-mount-{mount}"))
+            .grow(1.0)
+            .min_h(0.0)
+            .shrink()
+            .w_full()
+            .child(viewport),
+    )
 }

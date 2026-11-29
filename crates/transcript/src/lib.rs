@@ -27,7 +27,9 @@ pub use render::{
     call_line, last_prompts, render_brief, render_brief_with_subagents, render_full,
     render_full_with_subagents,
 };
-pub use rows::{ChildBody, Detail, Row, child_body, item_rows, rows_text};
+pub use rows::{
+    ChildBody, Detail, Row, RowId, child_body, item_rows, item_rows_with_ids, rows_text,
+};
 pub use split::{
     SplitOptions, SplitResult, TELEGRAM_RICH_LIMIT, TELEGRAM_TEXT_LIMIT, split_for_telegram,
     telegram_len,

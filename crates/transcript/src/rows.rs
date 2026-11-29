@@ -46,8 +46,24 @@ pub enum Row {
     InProgress,
 }
 
+/// The source identity of a projected row, independent of its presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowId {
+    Item { offset: u64, index: u32 },
+    InProgress,
+}
+
 /// Projects the supplied transcript window, in `(offset, index)` order.
 pub fn item_rows(items: &[Item], detail: Detail) -> Vec<Row> {
+    project_rows(items, detail, |row, _| row)
+}
+
+/// The same projection with source identities for transcript clients.
+pub fn item_rows_with_ids(items: &[Item], detail: Detail) -> Vec<(Row, RowId)> {
+    project_rows(items, detail, |row, id| (row, id))
+}
+
+fn project_rows<T>(items: &[Item], detail: Detail, wrap: impl Fn(Row, RowId) -> T) -> Vec<T> {
     let full = detail == Detail::Full;
     let mut calls = HashMap::new();
     let mut children = HashMap::new();
@@ -156,10 +172,18 @@ pub fn item_rows(items: &[Item], detail: Detail) -> Vec<Row> {
             }
             ItemBody::Thought { .. } | ItemBody::Other => None,
         };
-        rows.extend(row);
+        if let Some(row) = row {
+            rows.push(wrap(
+                row,
+                RowId::Item {
+                    offset: item.offset,
+                    index: item.index,
+                },
+            ));
+        }
     }
     if !rows.is_empty() && !finished {
-        rows.push(Row::InProgress);
+        rows.push(wrap(Row::InProgress, RowId::InProgress));
     }
     rows
 }

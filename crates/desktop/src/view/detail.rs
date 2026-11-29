@@ -1,9 +1,8 @@
 use super::Tokens;
-use crate::state::State;
-use cctg_client_core::{
-    Down, JoinError, LinkFailure, Phase, proto::Bye, protocol_fleet::SlotPhase,
-};
-use rune::{El, col, text, tok::type_};
+use crate::{keys, state::State};
+use cctg_client_core::{Down, JoinError, LinkFailure, Phase, proto::Bye};
+use rune::{El, ScrollSpec, col, row, text, tok::type_};
+use rune_kit::ScrollBar;
 
 pub(super) fn title(s: &State, t: &Tokens) -> El {
     let slot = s.selected.and_then(|id| s.slot(id));
@@ -15,22 +14,20 @@ pub(super) fn title(s: &State, t: &Tokens) -> El {
         },
         |slot| slot.title.as_str(),
     );
-    let mut header = col()
-        .key("header")
-        .w_full()
-        .padding(12.0)
-        .gap(4.0)
-        .child(text(title).font(type_::TITLE).wrap_anywhere().color(t.text));
+    let mut header = col().key("header").w_full().gap(4.0).child(
+        text(title)
+            .font(type_::TITLE)
+            .max_lines(2)
+            .wrap_anywhere()
+            .color(t.text),
+    );
     if let Some(slot) = slot {
         let child = s.open.as_ref().and_then(|key| {
             slot.children
                 .iter()
                 .find(|c| super::tree::child_key(slot, c).as_ref() == Some(key))
         });
-        let session = s
-            .open
-            .as_ref()
-            .and_then(|key| s.client.fleet().sessions.get(&key.session));
+        let rank = super::fleet::status(s, slot);
         let status = if let Some(child) = child {
             format!(
                 "{} · {}",
@@ -41,70 +38,196 @@ pub(super) fn title(s: &State, t: &Tokens) -> El {
                     "завершена"
                 }
             )
-        } else if slot.waiting || slot.state == SlotPhase::Waiting {
-            "Ждёт ответа".into()
-        } else if slot.busy {
-            "Работает".into()
         } else {
-            match slot.state {
-                SlotPhase::Alive => "На связи",
-                SlotPhase::Dead => "Завершена",
-                SlotPhase::NoChannel => "Нет канала",
-                SlotPhase::Waiting => "Ждёт ответа",
-            }
-            .into()
+            rank.label().into()
         };
         header = header.child(
             text(status)
                 .key("session-status")
                 .font(type_::LABEL)
                 .wrap_anywhere()
-                .color(t.muted),
+                .max_lines(1)
+                .color(t.status(rank)),
         );
-        if let Some(session) = session {
-            let mut labels = Vec::new();
-            if session.compacting.is_some() {
-                labels.push("Компакция".into());
+    }
+    header
+}
+
+pub(super) fn activity(s: &State, t: &Tokens, narrow: bool) -> Option<El> {
+    let session = s.client.fleet().sessions.get(&s.open.as_ref()?.session)?;
+    let status = if super::dock::spacious_questions(s, narrow)
+        && super::fleet::dock_requests(s).any(super::dock::is_question)
+    {
+        s.selected
+            .and_then(|id| s.slot(id))
+            .map(|slot| super::fleet::status(s, slot).label())
+    } else {
+        None
+    };
+    let mut labels = Vec::new();
+    if session.compacting.is_some() {
+        labels.push("Компакция".into());
+    }
+    if let Some(metrics) = &session.metrics {
+        labels.extend(metrics.model.iter().cloned());
+        labels.extend(metrics.effort.iter().cloned());
+        for (label, percent) in [
+            ("Контекст", metrics.context),
+            ("5ч", metrics.five_hour),
+            ("7д", metrics.seven_day),
+        ] {
+            if let Some(percent) = percent {
+                labels.push(format!("{label} {percent}%"));
             }
-            if let Some(m) = &session.metrics {
-                labels.extend(m.model.iter().cloned());
-                labels.extend(m.effort.iter().cloned());
-                for (name, percent) in [
-                    ("контекст", m.context),
-                    ("5ч", m.five_hour),
-                    ("7д", m.seven_day),
-                ] {
-                    if let Some(percent) = percent {
-                        labels.push(format!("{name} {percent}%"));
-                    }
-                }
-            }
-            if !labels.is_empty() {
-                header = header.child(
-                    text(labels.join(" · "))
-                        .font(type_::LABEL)
+        }
+    }
+    labels.extend(session.running.iter().map(|tool| tool.line.clone()));
+    (status.is_some() || !labels.is_empty()).then(|| {
+        let mut surface = col()
+            .w_full()
+            .gap(6.0)
+            .padding(if status.is_some() { 11.0 } else { 8.0 })
+            .radius(8.0)
+            .fill(t.panel)
+            .border(1.0, t.line);
+        if let Some(status) = status {
+            surface = surface.child(text(status).font(type_::BODY).color(t.text));
+        }
+        if !labels.is_empty() {
+            surface = surface.child(
+                text(labels.join(" · "))
+                    .font(type_::LABEL)
+                    .color(t.muted)
+                    .wrap_anywhere()
+                    .max_lines(2),
+            );
+        }
+        col()
+            .key("session-activity")
+            .w_full()
+            .px(if narrow { 12.0 } else { 20.0 })
+            .pb(if status.is_some() { 12.0 } else { 6.0 })
+            .child(surface)
+    })
+}
+
+pub(super) fn panel(s: &State, t: &Tokens, compact: bool) -> El {
+    let field = |name: &str, value: &str| {
+        let label = text(name)
+            .font(if compact {
+                type_::MONO_CAPTION.mono()
+            } else {
+                type_::LABEL
+            })
+            .color(t.muted);
+        let value = text(value)
+            .font(if compact {
+                type_::BODY
+            } else {
+                type_::MONO_CAPTION.mono()
+            })
+            .color(t.text)
+            .wrap_anywhere();
+        if compact {
+            col().w_full().gap(4.0).child(label).child(value.w_full())
+        } else {
+            row()
+                .w_full()
+                .items_start()
+                .gap(8.0)
+                .child(label.w(66.0))
+                .child(value.w(0.0).grow(1.0).min_w(0.0))
+        }
+    };
+    let mut body = col().w_full().gap(if compact { 14.0 } else { 6.0 });
+    if let Some(card) = super::fleet::cards(s)
+        .into_iter()
+        .find(|c| Some(c.slot.slot) == s.selected)
+    {
+        body = body
+            .child(field("Папка", card.folder))
+            .child(field("Хост", card.host));
+        if !card.slot.children.is_empty() {
+            body = body.child(
+                text("Дочерние сессии")
+                    .font(type_::MONO_CAPTION.mono())
+                    .color(t.muted),
+            );
+            for child in &card.slot.children {
+                let color = if child.running { t.accent } else { t.ended };
+                body = body.child(
+                    text(&child.label)
+                        .font(type_::BODY)
+                        .color(color)
                         .wrap_anywhere()
-                        .color(t.muted),
-                );
-            }
-            if !session.running.is_empty() {
-                let running = session
-                    .running
-                    .iter()
-                    .map(|tool| tool.line.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                header = header.child(
-                    text(running)
-                        .font(type_::LABEL)
-                        .max_lines(2)
-                        .wrap_anywhere()
-                        .color(t.accent),
+                        .w_full(),
                 );
             }
         }
     }
-    header
+    if let Some(key) = &s.open {
+        body = body.child(field("Сессия", &key.session));
+        if let Some(agent) = &key.agent {
+            body = body.child(field("Агент", agent));
+        }
+        if let Some(session) = s.client.fleet().sessions.get(&key.session) {
+            if let Some(metrics) = &session.metrics {
+                if let Some(model) = &metrics.model {
+                    body = body.child(field("Модель", model));
+                }
+                if let Some(effort) = &metrics.effort {
+                    body = body.child(field("Effort", effort));
+                }
+                if let Some(context) = metrics.context {
+                    body = body.child(field("Контекст", &format!("{context}%")));
+                }
+            }
+            if session.compacting.is_some() {
+                body = body.child(text("Компакция").font(type_::BODY).color(t.accent));
+            }
+            for tool in &session.running {
+                body = body.child(field("В работе", &tool.line));
+            }
+        }
+    }
+    let mut panel = col()
+        .key("details-panel")
+        .h_full()
+        .padding(16.0)
+        .gap(if compact { 12.0 } else { 8.0 })
+        .fill(if compact {
+            super::rgb("#0d1320")
+        } else {
+            t.panel
+        })
+        .border(1.0, t.line)
+        .child(text("Детали сессии").font(type_::TITLE).color(t.text));
+    if compact {
+        panel = panel
+            .label("Детали сессии")
+            .modal_tx(false, keys::close_details)
+            .child(super::shell::action(
+                "details-close",
+                "Закрыть детали",
+                t,
+                keys::close_details,
+            ));
+    } else {
+        panel = panel.on_key(keys::global);
+    }
+    panel.child(
+        col()
+            .key("details-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .shrink()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(body)
+            .scroll_bar(&s.kit),
+    )
 }
 
 pub(super) fn connection(s: &State) -> String {

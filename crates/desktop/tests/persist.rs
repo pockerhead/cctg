@@ -28,7 +28,7 @@ fn restores_view_preferences_without_a_saved_link() {
         })
         .headless_runtime((800.0, 500.0), Env::new(true, 1.0));
     assert_eq!(rt.state.detail, Detail::Full);
-    assert_eq!(rt.state.selected, Some(9));
+    assert_eq!(rt.state.selected, None);
     assert!(rt.state.open.is_none());
     rt.update(|s, tx| s.command(Command::Forget, tx));
     rt.frame(0.0);

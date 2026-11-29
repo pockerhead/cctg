@@ -1,5 +1,7 @@
+pub(crate) mod dashboard;
 mod detail;
 mod dock;
+pub(crate) mod fleet;
 pub(crate) mod list;
 mod shell;
 pub(crate) mod tree;
@@ -9,7 +11,25 @@ use rune::color::{Color, hex};
 use rune::tok::type_;
 use rune::{Cx, El, PointerButton, PointerEvent, Tx, WindowBackdrop, col, effect, el, text};
 
-pub const NARROW: f32 = 600.0;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Layout {
+    #[default]
+    Narrow,
+    Medium,
+    Wide,
+}
+
+impl Layout {
+    fn at(width: f32) -> Self {
+        if width < 760.0 {
+            Self::Narrow
+        } else if width < 1200.0 {
+            Self::Medium
+        } else {
+            Self::Wide
+        }
+    }
+}
 
 pub(super) struct Tokens {
     bg: Color,
@@ -21,6 +41,20 @@ pub(super) struct Tokens {
     accent: Color,
     live: Color,
     warning: Color,
+    offline: Color,
+    ended: Color,
+}
+
+impl Tokens {
+    fn status(&self, status: fleet::Status) -> Color {
+        match status {
+            fleet::Status::Waiting => self.warning,
+            fleet::Status::Working => self.accent,
+            fleet::Status::Idle => self.live,
+            fleet::Status::Offline => self.offline,
+            fleet::Status::Ended => self.ended,
+        }
+    }
 }
 
 fn rgb(s: &str) -> Color {
@@ -37,7 +71,9 @@ fn tokens() -> Tokens {
         muted: rgb("#a1b3ca"),
         accent: rgb("#78f5ff"),
         live: rgb("#5cf2b4"),
-        warning: rgb("#ffd395"),
+        warning: rgb("#ffcb5c"),
+        offline: rgb("#b49cff"),
+        ended: rgb("#8794a8"),
     }
 }
 
@@ -64,7 +100,7 @@ fn button(key: &str, label: impl Into<String>, t: &Tokens) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tokens();
-    let narrow = cx.layout_with("root", |r| r[2] < NARROW).unwrap_or(false);
+    let layout = s.layout;
     let backdrop = cx.window_backdrop();
     let live = s.system_material || backdrop.is_active();
     let fill = match backdrop {
@@ -89,10 +125,40 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 tx.live_only();
             },
         );
-    let root = col().key("root").w_full().h_full().fill(fill);
+    let root =
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(fill)
+            .on_layout_tx(|s: &mut State, rect, tx| {
+                let layout = Layout::at(rect[2]);
+                let height_changed = rect[3] != s.height;
+                s.height = rect[3];
+                if layout != s.layout {
+                    s.layout = layout;
+                    if layout == Layout::Narrow
+                        && tx.focused().is_some_and(|key| key.starts_with("priority-"))
+                    {
+                        crate::keys::focus(s, crate::state::Region::Tree, tx);
+                    } else if layout == Layout::Narrow
+                        && s.route == crate::state::Route::Session
+                        && s.region == crate::state::Region::Tree
+                    {
+                        crate::keys::focus(s, crate::state::Region::Feed, tx);
+                    } else if layout == Layout::Wide {
+                        s.details_open = false;
+                        if matches!(tx.focused(), Some("details-close" | "details-trigger")) {
+                            crate::keys::focus(s, crate::state::Region::Feed, tx);
+                        }
+                    }
+                } else if !height_changed {
+                    tx.live_only();
+                }
+            });
     #[cfg(target_os = "macos")]
     let root = root.system_material(rune::SystemMaterial::Sidebar);
     let mut layer = Vec::new();
-    let shell = shell::shell(s, &t, narrow, &mut layer);
+    let shell = shell::shell(s, &t, layout, &mut layer);
     rune_kit::root(root.child(stage).child(shell), layer)
 }

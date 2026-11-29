@@ -6,8 +6,7 @@
 // Two bases (TASK_FINAL resolved items 11 and 12):
 // - FLAG_TRANSLUCENT (an OS backdrop is live behind the window): no base at all, the hologram is
 //   drawn as premultiplied light over whatever the OS shows.
-// - otherwise: a placeholder "desktop" (blurred wallpaper blobs and a faint grid of rounded icon
-//   shapes) under a matte dark base, then the hologram.
+// - otherwise: soft ambient colour under a matte dark base, then the hologram.
 //
 // Coordinates: WGSL's @builtin(position) has its origin at the top left, GLSL's gl_FragCoord at the
 // bottom left. `fc` below is flipped to the GLSL convention so the prototype's formulas stay as
@@ -67,14 +66,7 @@ fn irid(x: f32) -> vec3f {
     return 0.55 + 0.45 * cos(6.2831 * (x + vec3f(0.0, 0.33, 0.67)));
 }
 
-fn sd_round_box(p: vec2f, b: vec2f, r: f32) -> f32 {
-    let q = abs(p) - b + r;
-    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
-}
-
-// The stand-in for a desktop or springboard behind the glass: wide soft colour blobs (already
-// "blurred": they are smooth by construction) and a faint grid of rounded icon tiles.
-fn placeholder(fc: vec2f) -> vec3f {
+fn ambient(fc: vec2f) -> vec3f {
     let uv = fc / u.res;
     let asp = u.res.x / u.res.y;
     let p = vec2f(uv.x * asp, uv.y);
@@ -88,17 +80,8 @@ fn placeholder(fc: vec2f) -> vec3f {
     for (var k = 0; k < 4; k++) {
         let b = blobs[k];
         let d = length(p - vec2f(b.x * asp / 1.6, b.y)) / b.z;
-        col += irid(b.w) * 0.55 * exp(-d * d * 2.2);
+        col += irid(b.w) * 0.28 * exp(-d * d * 2.2);
     }
-    // icon grid: 72 px cells in device pixels scaled to the window height, tiles 44 px.
-    let cell = u.res.y / 11.0;
-    let g = fc / cell;
-    let local = (fract(g) - 0.5) * cell;
-    let id = floor(g);
-    let tile = sd_round_box(local, vec2f(cell * 0.3), cell * 0.09);
-    let tint = irid(h21(id) * 0.8 + 0.1);
-    let shape = 1.0 - smoothstep(-cell * 0.06, cell * 0.06, tile);
-    col = mix(col, col * 0.6 + tint * 0.35, shape * 0.55);
     return col;
 }
 
@@ -133,9 +116,10 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         let w = 0.03 * z + 0.012;
         let ln = max(smoothstep(0.5 - w, 0.5, fr.x), smoothstep(0.5 - w, 0.5, fr.y));
         let fade = smoothstep(0.0, 0.25, d) * exp(-z * 0.06);
-        light += mix(vec3f(0.43, 0.95, 1.0), vec3f(0.62, 0.55, 1.0), uv.x) * ln * fade * 0.32;
-        light += vec3f(0.2, 0.8, 1.0) * exp(-d * 28.0) * 0.35;
+        light += mix(vec3f(0.43, 0.95, 1.0), vec3f(0.62, 0.55, 1.0), uv.x) * ln * fade * 0.18;
     }
+    let horizon = (uv.y - hz) * 24.0;
+    light += vec3f(0.2, 0.8, 1.0) * exp(-horizon * horizon) * 0.055;
 
     // pointer glow and the click ring (the ring is centred where the click was)
     if ((u.flags & FLAG_LIGHT) != 0u) {
@@ -171,9 +155,8 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         col = clamp(light * scan * vig, vec3f(0.0), vec3f(1.0));
         a = max(col.r, max(col.g, col.b));
     } else {
-        // placeholder desktop under a matte dark base (the prototype's base colour at 60%, so the stand-in stays visible)
-        let base = mix(placeholder(fc), vec3f(0.012, 0.018, 0.035), 0.6);
-        col = (base + light) * scan * vig;
+        let base = mix(ambient(fc), vec3f(0.012, 0.018, 0.035), 0.6);
+        col = (base + light * scan) * vig;
         a = 1.0;
     }
     if ((u.flags & FLAG_SRGB) == 0u) {
