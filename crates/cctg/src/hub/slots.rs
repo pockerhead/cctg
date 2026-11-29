@@ -50,6 +50,21 @@
 //! does not go to the session. The channel's `permission_request` and the
 //! `PermissionRequest` hook of `AskUserQuestion` get no Allow/Deny buttons.
 //!
+//! Frontend actions (TASK-107, see [`Slots::action_asks`]): a desktop or
+//! browser client sends a prompt or a harness `/`/`!` command (`submit`), a
+//! permission decision (`decide`) or a question answer (`answer`) through
+//! the frontend link. The actor classifies a `submit` like a topic message
+//! (hub commands are refused, never typed, never a prompt) and runs it
+//! through the same gates as the topic's paths ([`Slots::console_gate`],
+//! [`Slots::decide_prompt`], [`questions::Ask::answer_all`]), so
+//! first-answer-wins across clients and Telegram is the one policy. A
+//! client prompt reaches only the session it names, never a successor that
+//! reused the slot; the hub never posts it to the topic itself (the
+//! transcript stream mirrors it). A book keyed by (frontend record, op)
+//! dedups retries: a repeated op replays the recorded outcome, never a
+//! second effect; a console command's ack waits for the agent's answer and
+//! is `Unknown` when the ask expires unanswered.
+//!
 //! Subagents and nested runs get no topic: each gets one collapsed block
 //! message in the topic of its parent's slot (see [`subagents`]). A typed
 //! subagent hook opens a block only once the parent's transcript shows the
@@ -382,7 +397,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
-use cctg_front::proto::ReadError;
+use cctg_front::proto::{ActionOutcome, QuestionReply, ReadError, RefusalKind};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
@@ -432,6 +447,7 @@ use super::updates::{
 use super::voice::{self, Hear, Heard};
 use crate::channel::is_request_id;
 use crate::files;
+use crate::fleet::{InteractionKey, Via};
 use crate::wire::{
     AgentMsg, Answered, Behavior, Client, CommandOutcome, ConsoleKey, FileChunk, FileKind,
     FileOutcome, FilePart, HookEvent, HookPost, HubMsg, MAX_ALBUM, PermissionPost,
@@ -1436,16 +1452,169 @@ struct KeyAsk {
     until: Instant,
 }
 
-/// A command an agent was asked to type, like [`KeyAsk`], plus the topic
-/// message it came from.
+/// Where the answer to a typed command goes (TASK-107): the topic message
+/// it came from, or a frontend's `submit` op.
+#[derive(Debug, Clone)]
+enum CommandAnswer {
+    /// The topic message of the command: 👀, the panel, a notice.
+    Topic { place: Place, message_id: i64 },
+    /// The ack of this op of a frontend record.
+    Front { frontend: String, op: u64 },
+}
+
+/// A command an agent was asked to type, like [`KeyAsk`], plus where its
+/// outcome goes.
 struct CommandAsk {
     slot: SlotId,
     session: String,
     conn: u64,
-    /// The topic message of the command.
-    place: Place,
-    message_id: i64,
+    answer: CommandAnswer,
     until: Instant,
+}
+
+/// A frontend action for the slots actor (TASK-107): the frontend link
+/// ([`super::front`]) sends it and waits for the outcome on `reply`. The
+/// actor dedups by (frontend, op): a repeated op gets the recorded outcome,
+/// never a second effect.
+pub struct ActionAsk {
+    /// The frontend record id: the dedup key's first half, `Via::Frontend`.
+    pub frontend: String,
+    /// The sender's display name; `Some` only in a team hub (the link
+    /// decides, like `from_name` of a topic message, TASK-036).
+    pub by: Option<String>,
+    pub op: u64,
+    pub action: Action,
+    pub reply: oneshot::Sender<ActionOutcome>,
+}
+
+/// What a frontend asks the hub to do (TASK-107). `Debug` would print the
+/// text of a prompt: none here.
+pub enum Action {
+    /// A prompt or a harness `/`/`!` command for the session; the actor
+    /// classifies, like a topic message.
+    Submit { session: String, text: String },
+    /// Allow or deny a permission prompt.
+    Decide {
+        key: InteractionKey,
+        behavior: crate::fleet::Behavior,
+    },
+    /// Answer an `AskUserQuestion`, or pass it to the terminal dialog.
+    Answer {
+        key: InteractionKey,
+        reply: QuestionReply,
+    },
+}
+
+/// What the dedup book records of an action: its kind and target, not the
+/// text (a repeated op with another text is the same action retried, a
+/// repeated op with another target is a client bug).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActionShape {
+    Submit { session: String },
+    Decide { key: InteractionKey },
+    Answer { key: InteractionKey },
+}
+
+impl ActionShape {
+    fn of(action: &Action) -> Self {
+        match action {
+            Action::Submit { session, .. } => Self::Submit {
+                session: session.clone(),
+            },
+            Action::Decide { key, .. } => Self::Decide { key: key.clone() },
+            Action::Answer { key, .. } => Self::Answer { key: key.clone() },
+        }
+    }
+}
+
+/// A booked action: done (its outcome replays to a repeated op) or being
+/// executed (a console command waits for the agent; repeated ops wait with
+/// it).
+enum Booked {
+    Done {
+        shape: ActionShape,
+        outcome: ActionOutcome,
+        /// Numbers the entry for the eviction of the oldest `Done`.
+        at: u64,
+    },
+    Pending {
+        shape: ActionShape,
+        waiters: Vec<oneshot::Sender<ActionOutcome>>,
+    },
+}
+
+/// What executing an action gave: its outcome now, or a console command
+/// whose outcome comes with the agent's answer (the book entry stays
+/// [`Booked::Pending`]).
+enum Exec {
+    Done(ActionOutcome),
+    Pending,
+}
+
+/// What fixing a permission prompt's answer did ([`Slots::decide_prompt`],
+/// shared by the Telegram press and a frontend `decide`); each carries the
+/// exact notice the topic would get.
+enum Decision {
+    /// The first answer: the verdict is on its way (or waits for the
+    /// agent's reconnect).
+    Accepted(&'static str),
+    /// Somebody answered first.
+    Already(&'static str),
+    /// The prompt is gone: expired, closed or never known.
+    Gone(&'static str),
+}
+
+/// A console gate refusal ([`Slots::console_gate`]): why, and the exact
+/// notice the topic would get.
+struct GateRefusal {
+    kind: RefusalKind,
+    notice: String,
+}
+
+impl GateRefusal {
+    fn new(kind: RefusalKind, notice: impl Into<String>) -> Self {
+        Self {
+            kind,
+            notice: notice.into(),
+        }
+    }
+}
+
+/// Actions in the dedup book, done and pending together.
+const MAX_ACTIONS: usize = 1024;
+/// The longest `submit` text in bytes.
+pub const MAX_SUBMIT_TEXT: usize = 16 << 10;
+
+/// A `submit` whose text is blank or over [`MAX_SUBMIT_TEXT`].
+const SUBMIT_INVALID_NOTICE: &str = "Сообщение не отправлено: пустой текст или больше 16 КиБ.";
+/// A `submit` of a hub command (`/brief`, `/share`, ...): never typed,
+/// never a prompt.
+const HUB_COMMAND_NOTICE: &str =
+    "Это команда бота: в клиенте она не работает, отправьте её в Telegram.";
+/// A `submit` for a session with no live agent.
+const ACTION_OFFLINE_NOTICE: &str = "Сессия не на связи: сообщение не отправлено.";
+/// A `submit` for a session a successor replaced in its slot.
+const ACTION_STALE_NOTICE: &str = "В теме этой сессии уже работает новая: сообщение не отправлено.";
+/// A `submit` whose slot buffer did not drain (the agent link queue had no
+/// room): refused, never overtaken.
+const ACTION_BUSY_NOTICE: &str =
+    "Сообщение не отправлено: очередь к сессии полна, повторите через минуту.";
+/// A `submit` the agent link queue did not take.
+const ACTION_FAILED_NOTICE: &str = "Сообщение не отправлено: сессия его не приняла, повторите.";
+/// A `decide`/`answer` key that is no interaction key of this hub.
+const INVALID_KEY_NOTICE: &str = "Ответ не принят: такого запроса нет, обновите данные.";
+/// A `decide`/`answer` key of a previous hub run.
+const STALE_KEY_NOTICE: &str = "Ответ не принят: данные устарели, обновите список.";
+/// A repeated op with another action: a client bug, never replayed.
+const REUSED_OP_NOTICE: &str = "Действие не принято: повтор с другим содержимым.";
+/// The dedup book is full of actions still executing.
+const ACTIONS_BUSY_NOTICE: &str = "Слишком много незавершённых действий, повторите позже.";
+
+fn refused(kind: RefusalKind, notice: impl Into<String>) -> ActionOutcome {
+    ActionOutcome::Refused {
+        kind,
+        notice: notice.into(),
+    }
 }
 
 /// The fields of one `transcript_chunk`.
@@ -2054,6 +2223,13 @@ pub struct Slots {
     pulses_on: bool,
     /// TASK-102: frontend item reads, see [`Slots::item_asks`].
     item_asks: Option<mpsc::Receiver<ItemsAsk>>,
+    /// TASK-107: frontend actions, see [`Slots::action_asks`].
+    action_asks: Option<mpsc::Receiver<ActionAsk>>,
+    /// The action dedup book by (frontend record id, op): a repeated op
+    /// replays the recorded outcome, never a second effect.
+    actions: HashMap<(String, u64), Booked>,
+    /// Numbers [`Booked::Done`] entries for the eviction of the oldest.
+    action_seq: u64,
     /// Sessions some frontend link watches.
     watches: Watches,
     /// Pulse pages of watched sessions, for the links.
@@ -2390,6 +2566,9 @@ impl Slots {
             pulses: HashMap::new(),
             pulses_on: false,
             item_asks: None,
+            action_asks: None,
+            actions: HashMap::new(),
+            action_seq: 0,
             watches: Watches::default(),
             live: broadcast::channel(items::LIVE_PAGES).0,
             item_reads: HashMap::new(),
@@ -2651,6 +2830,15 @@ impl Slots {
         asks
     }
 
+    /// TASK-107: the channel frontend links send actions through
+    /// ([`ActionAsk`]); call before [`Self::run`]. Every ask is answered
+    /// once: at once, or with the agent's answer for a console command.
+    pub fn action_asks(&mut self) -> mpsc::Sender<ActionAsk> {
+        let (asks, asks_rx) = mpsc::channel(64);
+        self.action_asks = Some(asks_rx);
+        asks
+    }
+
     /// TASK-102: the sessions frontend links watch; a watched session is
     /// read by its pulse also when idle.
     pub fn watches(&self) -> Watches {
@@ -2730,6 +2918,7 @@ impl Slots {
         let mut transcript_asks = self.transcript_asks.take();
         let mut fleet_asks = self.fleet_asks.take();
         let mut item_asks = self.item_asks.take();
+        let mut action_asks = self.action_asks.take();
         self.pump();
         self.publish_fleet();
         loop {
@@ -2764,6 +2953,12 @@ impl Slots {
                     None => std::future::pending().await,
                 }
             };
+            let action_ask = async {
+                match action_asks.as_mut() {
+                    Some(asks) => asks.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 Some(event) = agents.recv() => self.on_agent(event),
                 Some(post) = hooks.recv() => self.on_hook(&post),
@@ -2772,6 +2967,7 @@ impl Slots {
                 Some(ask) = transcript_ask => self.on_transcript_ask(ask),
                 Some(ask) = fleet_ask => self.on_fleet_ask(ask),
                 Some(ask) = item_ask => self.on_items_ask(ask),
+                Some(ask) = action_ask => self.on_action_ask(ask),
                 Some(control) = control.recv() => {
                     if control == Control::Stop {
                         break;
@@ -2798,6 +2994,9 @@ impl Slots {
         // their prompts lose the buttons if Telegram still takes the edit.
         drop(asks);
         drop(question_asks);
+        // Waiting actions get `Unknown` from their dropped replies.
+        drop(action_asks);
+        self.actions.clear();
         self.hook_asks.clear();
         for key in self.hook_waiters.keys().copied().collect::<Vec<_>>() {
             self.finish(key, State::Expired);
@@ -8615,29 +8814,6 @@ impl Slots {
         );
     }
 
-    /// The first press on an open hook prompt decides it; the answer goes to
-    /// the hook on the next pump. A hook that already left gets nothing and
-    /// the prompt expires.
-    fn press_hook(&mut self, key: u64, behavior: Behavior) -> &'static str {
-        let listening = self
-            .hook_waiters
-            .get(&key)
-            .is_some_and(|waiter| !waiter.answer.is_closed());
-        if !listening {
-            self.finish(key, State::Expired);
-            return permissions::ANSWER_EXPIRED;
-        }
-        if let Some(prompt) = self.prompts.get(key) {
-            info!(
-                session = short(&prompt.session),
-                ?behavior,
-                "permission answer chosen in Telegram for a hook"
-            );
-        }
-        self.finish(key, State::Decided(behavior));
-        permissions::answer(behavior)
-    }
-
     /// An open prompt the full book let go: its buttons go away. One try: a
     /// press on buttons that stayed only answers "expired".
     fn expire(&mut self, gone: Prompt) {
@@ -9728,44 +9904,94 @@ impl Slots {
             debug!("button of a prompt this hub does not know");
             return expired;
         };
-        let Some(prompt) = self
+        if self
             .prompts
-            .get_mut(key)
-            .filter(|prompt| prompt.request_id == request_id)
-        else {
+            .get(key)
+            .is_none_or(|prompt| prompt.request_id != request_id)
+        {
             return expired;
+        }
+        match self.decide_prompt(key, behavior, input.from_name.clone(), Via::Telegram) {
+            Decision::Accepted(text) | Decision::Already(text) | Decision::Gone(text) => Some(text),
+        }
+    }
+
+    /// The decision core of a permission prompt, minus the Telegram message
+    /// lookup (TASK-107: the press above and a frontend `decide` share it,
+    /// so the two paths cannot drift). The first answer fixes the prompt and
+    /// signs it (`by`, `via`); a later one only re-sends the verdict. A hook
+    /// prompt whose hook left expires.
+    fn decide_prompt(
+        &mut self,
+        key: u64,
+        behavior: Behavior,
+        by: Option<String>,
+        via: Via,
+    ) -> Decision {
+        let source = match &via {
+            Via::Telegram => "in Telegram",
+            Via::Frontend { .. } => "from a frontend",
         };
-        if prompt.state == State::Open {
-            // The press that fixes the answer signs it (TASK-036).
-            prompt.decided_by = input.from_name.clone();
-        }
-        if prompt.hook && prompt.state == State::Open {
-            return Some(self.press_hook(key, behavior));
-        }
-        match prompt.state {
-            State::Closed | State::Expired => expired,
-            State::Selected { .. } | State::Decided(_) => {
-                debug!(
-                    session = short(&prompt.session),
-                    "prompt already answered; no second verdict"
-                );
-                self.push_verdict(key);
-                Some(permissions::ANSWER_DECIDED)
+        let Some((state, hook)) = self.prompts.get_mut(key).map(|prompt| {
+            if prompt.state == State::Open {
+                // The press that fixes the answer signs it (TASK-036).
+                prompt.decided_by = by;
+                prompt.decided_via = via;
             }
-            State::Open => {
-                prompt.state = State::Selected {
-                    behavior,
-                    verdict_id: crate::wire::random_u64(),
-                };
+            (prompt.state, prompt.hook)
+        }) else {
+            return Decision::Gone(permissions::ANSWER_EXPIRED);
+        };
+        if hook && state == State::Open {
+            // The first press on an open hook prompt decides it; the answer
+            // goes to the hook on the next pump. A hook that already left
+            // gets nothing and the prompt expires.
+            let listening = self
+                .hook_waiters
+                .get(&key)
+                .is_some_and(|waiter| !waiter.answer.is_closed());
+            if !listening {
+                self.finish(key, State::Expired);
+                return Decision::Gone(permissions::ANSWER_EXPIRED);
+            }
+            if let Some(prompt) = self.prompts.get(key) {
                 info!(
                     session = short(&prompt.session),
                     ?behavior,
-                    "permission answer chosen in Telegram"
+                    "permission answer chosen {source} for a hook"
                 );
+            }
+            self.finish(key, State::Decided(behavior));
+            return Decision::Accepted(permissions::answer(behavior));
+        }
+        match state {
+            State::Closed | State::Expired => Decision::Gone(permissions::ANSWER_EXPIRED),
+            State::Selected { .. } | State::Decided(_) => {
+                if let Some(prompt) = self.prompts.get(key) {
+                    debug!(
+                        session = short(&prompt.session),
+                        "prompt already answered; no second verdict"
+                    );
+                }
+                self.push_verdict(key);
+                Decision::Already(permissions::ANSWER_DECIDED)
+            }
+            State::Open => {
+                if let Some(prompt) = self.prompts.get_mut(key) {
+                    prompt.state = State::Selected {
+                        behavior,
+                        verdict_id: crate::wire::random_u64(),
+                    };
+                    info!(
+                        session = short(&prompt.session),
+                        ?behavior,
+                        "permission answer chosen {source}"
+                    );
+                }
                 if self.push_verdict(key) {
-                    Some(permissions::answer(behavior))
+                    Decision::Accepted(permissions::answer(behavior))
                 } else {
-                    Some(permissions::ANSWER_OFFLINE)
+                    Decision::Accepted(permissions::ANSWER_OFFLINE)
                 }
             }
         }
@@ -10814,6 +11040,57 @@ impl Slots {
         }
     }
 
+    /// Why a console command may not be typed now, or what to type into
+    /// which session (TASK-107: shared by the topic path and a frontend's
+    /// `submit`, so the two gates cannot drift). The caller runs
+    /// `end_gather` + `flush` first: the burst gathered before the command
+    /// goes before it.
+    fn console_gate(
+        &mut self,
+        slot: SlotId,
+        command: Result<String, console::Invalid>,
+    ) -> Result<(String, u64, String), GateRefusal> {
+        let line_chars = |conn: &u64| self.conns.get(conn).map_or(0, |bound| bound.line_chars);
+        match (command, self.live_agent(slot)) {
+            (Err(console::Invalid(why)), _) => Err(GateRefusal::new(
+                RefusalKind::Invalid,
+                console::invalid_notice(why),
+            )),
+            (Ok(_), None) => Err(GateRefusal::new(
+                RefusalKind::Offline,
+                console::OFFLINE_NOTICE,
+            )),
+            (Ok(_), Some((_, conn)))
+                if !self.conns.get(&conn).is_some_and(|bound| bound.commands) =>
+            {
+                Err(GateRefusal::new(
+                    RefusalKind::NoConsole,
+                    console::NO_CONSOLE_NOTICE,
+                ))
+            }
+            // An agent older than the hub would answer a longer line as
+            // failed without typing it: say why instead.
+            (Ok(text), Some((_, conn))) if text.chars().count() > line_chars(&conn) => {
+                Err(GateRefusal::new(
+                    RefusalKind::Unsupported,
+                    console::old_agent_notice(text.chars().count(), line_chars(&conn)),
+                ))
+            }
+            (Ok(_), Some((session, _))) if self.waiting(&session) => Err(GateRefusal::new(
+                RefusalKind::Waiting,
+                console::WAITING_NOTICE,
+            )),
+            // Topic messages still in the slot, or texts that went a moment
+            // ago, come before the command: the session is as good as busy.
+            (Ok(_), Some((session, _)))
+                if self.busy(&session) || self.kept(slot) || self.settling(&session) =>
+            {
+                Err(GateRefusal::new(RefusalKind::Busy, console::BUSY_NOTICE))
+            }
+            (Ok(text), Some((session, conn))) => Ok((session, conn, text)),
+        }
+    }
+
     /// A console command from topic message `message_id`: asks the agent of
     /// the slot's live session to type it, or answers why not.
     fn on_console_command(
@@ -10824,31 +11101,9 @@ impl Slots {
         command: Result<String, console::Invalid>,
     ) {
         let ordinal = self.ordinal(slot);
-        let line_chars = |conn: &u64| self.conns.get(conn).map_or(0, |bound| bound.line_chars);
-        let refusal = match (command, self.live_agent(slot)) {
-            (Err(console::Invalid(why)), _) => console::invalid_notice(why),
-            (Ok(_), None) => console::OFFLINE_NOTICE.to_owned(),
-            (Ok(_), Some((_, conn)))
-                if !self.conns.get(&conn).is_some_and(|bound| bound.commands) =>
-            {
-                console::NO_CONSOLE_NOTICE.to_owned()
-            }
-            // An agent older than the hub would answer a longer line as
-            // failed without typing it: say why instead.
-            (Ok(text), Some((_, conn))) if text.chars().count() > line_chars(&conn) => {
-                console::old_agent_notice(text.chars().count(), line_chars(&conn))
-            }
-            (Ok(_), Some((session, _))) if self.waiting(&session) => {
-                console::WAITING_NOTICE.to_owned()
-            }
-            // Topic messages still in the slot, or texts that went a moment
-            // ago, come before the command: the session is as good as busy.
-            (Ok(_), Some((session, _)))
-                if self.busy(&session) || self.kept(slot) || self.settling(&session) =>
-            {
-                console::BUSY_NOTICE.to_owned()
-            }
-            (Ok(text), Some((session, conn))) => {
+        let refusal = match self.console_gate(slot, command) {
+            Err(refusal) => refusal.notice,
+            Ok((session, conn, text)) => {
                 let command_id = crate::wire::random_u64();
                 let asked = self.conns.get(&conn).is_some_and(|bound| {
                     bound
@@ -10863,8 +11118,7 @@ impl Slots {
                             slot,
                             session: session.clone(),
                             conn,
-                            place,
-                            message_id,
+                            answer: CommandAnswer::Topic { place, message_id },
                             until: Instant::now() + console::COMMAND_WAIT,
                         },
                     );
@@ -10886,17 +11140,43 @@ impl Slots {
 
     fn remember_command(&mut self, command_id: u64, ask: CommandAsk) {
         let now = Instant::now();
-        self.command_asks.retain(|_, ask| ask.until > now);
+        self.prune_command_asks(now);
         if self.command_asks.len() >= console::MAX_COMMAND_ASKS
             && let Some(oldest) = self
                 .command_asks
                 .iter()
                 .min_by_key(|(_, ask)| ask.until)
                 .map(|(id, _)| *id)
+            && let Some(evicted) = self.command_asks.remove(&oldest)
         {
-            self.command_asks.remove(&oldest);
+            self.drop_command_answers(vec![evicted.answer]);
         }
         self.command_asks.insert(command_id, ask);
+    }
+
+    /// Forgets command asks whose time is out; a frontend ask dropped
+    /// unanswered completes with `Unknown` (TASK-107: the client shows it).
+    fn prune_command_asks(&mut self, now: Instant) {
+        let mut dropped = Vec::new();
+        self.command_asks.retain(|_, ask| {
+            let keep = ask.until > now;
+            if !keep {
+                dropped.push(ask.answer.clone());
+            }
+            keep
+        });
+        self.drop_command_answers(dropped);
+    }
+
+    /// Completes the frontend asks among dropped command asks with
+    /// `Unknown`; the two drop sites ([`Self::remember_command`],
+    /// [`Self::on_tick`]) share this so they cannot drift.
+    fn drop_command_answers(&mut self, dropped: Vec<CommandAnswer>) {
+        for answer in dropped {
+            if let CommandAnswer::Front { frontend, op } = answer {
+                self.complete_action(&frontend, op, ActionOutcome::Unknown);
+            }
+        }
     }
 
     /// An answer to the topic message `message_id` of a console command.
@@ -10936,7 +11216,8 @@ impl Slots {
     /// message; the output comes with the stream, or as the text of the panel
     /// the command opened, sent monospace in reply. Like
     /// [`Self::on_key_written`], an answer for a slot, session or connection
-    /// that moved on changes nothing.
+    /// that moved on changes nothing — but a frontend ask still gets its
+    /// outcome (`Unknown`: the client shows it, TASK-107).
     fn on_command_typed(
         &mut self,
         conn: u64,
@@ -10957,6 +11238,9 @@ impl Slots {
                 conn,
                 "console command answer for a session that moved on; ignored"
             );
+            if let CommandAnswer::Front { frontend, op } = ask.answer {
+                self.complete_action(&frontend, op, ActionOutcome::Unknown);
+            }
             return;
         }
         info!(
@@ -10965,27 +11249,438 @@ impl Slots {
             ?outcome,
             "console command answered"
         );
-        match outcome {
-            CommandOutcome::Sent => {
-                self.react(
-                    MessageKey::new(ask.place.chat, ask.message_id),
-                    stream::ACCEPTED,
-                );
-                if let Some(panel) = panel.filter(|panel| !panel.trim().is_empty()) {
-                    self.answer_panel(ask.place, ask.message_id, &panel);
+        match ask.answer {
+            CommandAnswer::Topic { place, message_id } => match outcome {
+                CommandOutcome::Sent => {
+                    self.react(MessageKey::new(place.chat, message_id), stream::ACCEPTED);
+                    if let Some(panel) = panel.filter(|panel| !panel.trim().is_empty()) {
+                        self.answer_panel(place, message_id, &panel);
+                    }
+                }
+                CommandOutcome::Draft => {
+                    self.answer_command(place, message_id, console::DRAFT_NOTICE);
+                }
+                CommandOutcome::AgentsRunning => {
+                    self.answer_command(place, message_id, console::AGENTS_NOTICE);
+                }
+                CommandOutcome::Refused => {
+                    self.answer_command(place, message_id, console::REFUSED_NOTICE);
+                }
+                CommandOutcome::Failed | CommandOutcome::Other => {
+                    self.answer_command(place, message_id, console::FAILED_NOTICE);
+                }
+            },
+            // The same outcomes as the topic gets, as the ack of the op
+            // (TASK-107); the panel rides the ack instead of a message.
+            CommandAnswer::Front { frontend, op } => {
+                let outcome = match outcome {
+                    CommandOutcome::Sent => ActionOutcome::Typed {
+                        panel: panel.filter(|panel| !panel.trim().is_empty()),
+                    },
+                    CommandOutcome::Draft => refused(RefusalKind::Invalid, console::DRAFT_NOTICE),
+                    CommandOutcome::AgentsRunning => {
+                        refused(RefusalKind::Busy, console::AGENTS_NOTICE)
+                    }
+                    CommandOutcome::Refused => {
+                        refused(RefusalKind::Failed, console::REFUSED_NOTICE)
+                    }
+                    CommandOutcome::Failed | CommandOutcome::Other => {
+                        refused(RefusalKind::Failed, console::FAILED_NOTICE)
+                    }
+                };
+                self.complete_action(&frontend, op, outcome);
+            }
+        }
+    }
+
+    /// A frontend action (TASK-107). The book dedups by (frontend, op): a
+    /// repeated op gets the recorded outcome (or joins the waiters of one
+    /// still executing), never a second effect; a repeated op with another
+    /// action is a client bug and gets `Invalid`. Handled inline: no IO, no
+    /// waiting on Telegram.
+    fn on_action_ask(&mut self, ask: ActionAsk) {
+        let ActionAsk {
+            frontend,
+            by,
+            op,
+            action,
+            reply,
+        } = ask;
+        let key = (frontend, op);
+        let shape = ActionShape::of(&action);
+        match self.actions.get_mut(&key) {
+            Some(Booked::Done {
+                shape: recorded,
+                outcome,
+                ..
+            }) => {
+                let outcome = if *recorded == shape {
+                    outcome.clone()
+                } else {
+                    refused(RefusalKind::Invalid, REUSED_OP_NOTICE)
+                };
+                let _ = reply.send(outcome);
+                return;
+            }
+            Some(Booked::Pending {
+                shape: recorded,
+                waiters,
+            }) => {
+                if *recorded == shape {
+                    waiters.push(reply);
+                } else {
+                    let _ = reply.send(refused(RefusalKind::Invalid, REUSED_OP_NOTICE));
+                }
+                return;
+            }
+            None => {}
+        }
+        if self.actions.len() >= MAX_ACTIONS {
+            // Evict the oldest done entry; a book of only pending ones
+            // refuses (pending entries are never evicted).
+            let oldest = self
+                .actions
+                .iter()
+                .filter_map(|(key, booked)| match booked {
+                    Booked::Done { at, .. } => Some((*at, key.clone())),
+                    Booked::Pending { .. } => None,
+                })
+                .min_by_key(|(at, _)| *at)
+                .map(|(_, key)| key);
+            match oldest {
+                Some(oldest) => {
+                    self.actions.remove(&oldest);
+                }
+                None => {
+                    let _ = reply.send(refused(RefusalKind::Busy, ACTIONS_BUSY_NOTICE));
+                    return;
                 }
             }
-            CommandOutcome::Draft => {
-                self.answer_command(ask.place, ask.message_id, console::DRAFT_NOTICE);
+        }
+        match self.execute_action(&key.0, by, op, &action) {
+            Exec::Done(outcome) => {
+                let _ = reply.send(outcome.clone());
+                self.action_seq += 1;
+                let at = self.action_seq;
+                self.actions
+                    .insert(key, Booked::Done { shape, outcome, at });
             }
-            CommandOutcome::AgentsRunning => {
-                self.answer_command(ask.place, ask.message_id, console::AGENTS_NOTICE);
+            Exec::Pending => {
+                self.actions.insert(
+                    key,
+                    Booked::Pending {
+                        shape,
+                        waiters: vec![reply],
+                    },
+                );
             }
-            CommandOutcome::Refused => {
-                self.answer_command(ask.place, ask.message_id, console::REFUSED_NOTICE);
+        }
+    }
+
+    fn execute_action(
+        &mut self,
+        frontend: &str,
+        by: Option<String>,
+        op: u64,
+        action: &Action,
+    ) -> Exec {
+        match action {
+            Action::Submit { session, text } => self.action_submit(frontend, by, op, session, text),
+            Action::Decide { key, behavior } => self.action_decide(frontend, by, key, *behavior),
+            Action::Answer { key, reply } => self.action_answer(key, reply),
+        }
+    }
+
+    /// The outcome of a pending action: every waiter gets it and the book
+    /// records it, so a repeated op replays it.
+    fn complete_action(&mut self, frontend: &str, op: u64, outcome: ActionOutcome) {
+        let key = (frontend.to_owned(), op);
+        let Some(booked) = self.actions.remove(&key) else {
+            debug!(op, "action outcome for an op the book forgot");
+            return;
+        };
+        let Booked::Pending { shape, waiters } = booked else {
+            // Already recorded (never for a command: its ask is removed
+            // once); put it back, change nothing.
+            self.actions.insert(key, booked);
+            return;
+        };
+        for waiter in waiters {
+            let _ = waiter.send(outcome.clone());
+        }
+        self.action_seq += 1;
+        let at = self.action_seq;
+        self.actions
+            .insert(key, Booked::Done { shape, outcome, at });
+    }
+
+    /// A `submit`: a hub command is refused (never typed, never a prompt —
+    /// no silent fallback), a console command goes through the same gate as
+    /// the topic's, plain text becomes a prompt of the session.
+    fn action_submit(
+        &mut self,
+        frontend: &str,
+        by: Option<String>,
+        op: u64,
+        session: &str,
+        text: &str,
+    ) -> Exec {
+        if !items::plain_session_id(session)
+            || text.trim().is_empty()
+            || text.len() > MAX_SUBMIT_TEXT
+        {
+            return Exec::Done(refused(RefusalKind::Invalid, SUBMIT_INVALID_NOTICE));
+        }
+        // Hub commands first: `classify` would type `/brief`.
+        if matches!(
+            commands::parse(text, None),
+            commands::Parsed::Command(_) | commands::Parsed::Usage
+        ) || share_command(Some(text)).is_some()
+        {
+            return Exec::Done(refused(RefusalKind::HubCommand, HUB_COMMAND_NOTICE));
+        }
+        match console::classify(text) {
+            Some(Err(console::Invalid(why))) => {
+                Exec::Done(refused(RefusalKind::Invalid, console::invalid_notice(why)))
             }
-            CommandOutcome::Failed | CommandOutcome::Other => {
-                self.answer_command(ask.place, ask.message_id, console::FAILED_NOTICE);
+            Some(Ok(line)) => self.action_console(frontend, op, session, line),
+            None => self.action_prompt(frontend, by, session, text),
+        }
+    }
+
+    /// The slot of `session` when it is the live current session of it;
+    /// `Offline` when it is dead or its agent is gone, `Stale` when a
+    /// successor took the slot (TASK-107: a prompt reaches the selected
+    /// session, never a successor that reused the slot).
+    fn action_target(&self, session: &str) -> Result<SlotId, ActionOutcome> {
+        let offline = || refused(RefusalKind::Offline, ACTION_OFFLINE_NOTICE);
+        let Some(slot) = self
+            .registry
+            .sessions
+            .get(session)
+            .and_then(|entry| entry.slot)
+        else {
+            return Err(offline());
+        };
+        if self
+            .live_agent(slot)
+            .is_some_and(|(current, _)| current == session)
+        {
+            return Ok(slot);
+        }
+        let replaced = self
+            .registry
+            .slot(slot)
+            .and_then(|entry| entry.current_session.as_deref())
+            .is_some_and(|current| current != session);
+        if replaced {
+            Err(refused(RefusalKind::Stale, ACTION_STALE_NOTICE))
+        } else {
+            Err(offline())
+        }
+    }
+
+    /// A plain-text `submit`: the session's prompt, mirrored to the topic
+    /// by the transcript stream (the hub never posts it itself).
+    fn action_prompt(
+        &mut self,
+        frontend: &str,
+        by: Option<String>,
+        session: &str,
+        text: &str,
+    ) -> Exec {
+        let slot = match self.action_target(session) {
+            Ok(slot) => slot,
+            Err(outcome) => return Exec::Done(outcome),
+        };
+        let Some((session, conn)) = self.live_agent(slot) else {
+            // `action_target` checked; never panic on a race-free actor.
+            return Exec::Done(refused(RefusalKind::Offline, ACTION_OFFLINE_NOTICE));
+        };
+        // The burst gathered before goes first; a buffer that still has
+        // messages means the link queue had no room: refuse, never overtake.
+        self.end_gather(slot);
+        self.flush(slot);
+        if self.kept(slot) {
+            return Exec::Done(refused(RefusalKind::Busy, ACTION_BUSY_NOTICE));
+        }
+        // Like the topic's burst: the author's name in a team (TASK-036).
+        let content = match &by {
+            Some(name) => format!("{name}: {text}"),
+            None => text.to_owned(),
+        };
+        let mut meta = BTreeMap::from([
+            ("origin".to_owned(), "frontend".to_owned()),
+            ("frontend".to_owned(), frontend.to_owned()),
+        ]);
+        if let Some(name) = &by {
+            meta.insert("from_name".to_owned(), name.clone());
+        }
+        let sent = self.conns.get(&conn).is_some_and(|bound| {
+            bound
+                .to_agent
+                .try_send(HubMsg::Inbound { content, meta })
+                .is_ok()
+        });
+        if !sent {
+            warn!(conn, "agent queue full or closed; frontend prompt not sent");
+            return Exec::Done(refused(RefusalKind::Failed, ACTION_FAILED_NOTICE));
+        }
+        // The same safety net as the topic's path (TASK-052): the session
+        // must show a sign it took the texts.
+        self.mark_handed(&session);
+        self.expect_taken(&session);
+        info!(
+            conn,
+            session = short(&session),
+            "frontend prompt handed to the session agent"
+        );
+        Exec::Done(ActionOutcome::Accepted)
+    }
+
+    /// A console-command `submit`: the same gate as the topic's command;
+    /// the ack stays pending until the agent's answer (or its expiry).
+    fn action_console(&mut self, frontend: &str, op: u64, session: &str, line: String) -> Exec {
+        let slot = match self.action_target(session) {
+            Ok(slot) => slot,
+            Err(outcome) => return Exec::Done(outcome),
+        };
+        // The burst gathered before the command goes first.
+        self.end_gather(slot);
+        self.flush(slot);
+        let (session, conn, text) = match self.console_gate(slot, Ok(line)) {
+            Err(refusal) => {
+                return Exec::Done(refused(refusal.kind, refusal.notice));
+            }
+            Ok(gated) => gated,
+        };
+        let command_id = crate::wire::random_u64();
+        let asked = self.conns.get(&conn).is_some_and(|bound| {
+            bound
+                .to_agent
+                .try_send(HubMsg::ConsoleCommand { command_id, text })
+                .is_ok()
+        });
+        if !asked {
+            warn!(conn, "agent queue full or closed; console command not sent");
+            return Exec::Done(refused(RefusalKind::Failed, console::FAILED_NOTICE));
+        }
+        self.remember_command(
+            command_id,
+            CommandAsk {
+                slot,
+                session: session.clone(),
+                conn,
+                answer: CommandAnswer::Front {
+                    frontend: frontend.to_owned(),
+                    op,
+                },
+                until: Instant::now() + console::COMMAND_WAIT,
+            },
+        );
+        info!(
+            conn,
+            session = short(&session),
+            "console command sent to the session agent"
+        );
+        Exec::Pending
+    }
+
+    /// A `decide`: the same decision core as the topic's press, signed
+    /// `Via::Frontend`.
+    fn action_decide(
+        &mut self,
+        frontend: &str,
+        by: Option<String>,
+        key: &InteractionKey,
+        behavior: crate::fleet::Behavior,
+    ) -> Exec {
+        let Some((fleet::InteractionKind::Prompt, n, epoch)) = fleet::parse_key(key) else {
+            return Exec::Done(refused(RefusalKind::Invalid, INVALID_KEY_NOTICE));
+        };
+        if self.fleet.as_ref().map(fleet::Bus::epoch) != Some(epoch) {
+            return Exec::Done(refused(RefusalKind::Stale, STALE_KEY_NOTICE));
+        }
+        let behavior = match behavior {
+            crate::fleet::Behavior::Allow => Behavior::Allow,
+            crate::fleet::Behavior::Deny => Behavior::Deny,
+        };
+        let via = Via::Frontend {
+            frontend: frontend.to_owned(),
+        };
+        match self.decide_prompt(n, behavior, by, via) {
+            Decision::Accepted(_) => Exec::Done(ActionOutcome::Accepted),
+            Decision::Already(notice) => Exec::Done(refused(RefusalKind::Decided, notice)),
+            Decision::Gone(notice) => Exec::Done(refused(RefusalKind::Expired, notice)),
+        }
+    }
+
+    /// An `answer`: every question at once, or "to the terminal". The same
+    /// book and waiter checks as the topic's press.
+    fn action_answer(&mut self, key: &InteractionKey, reply: &QuestionReply) -> Exec {
+        let Some((fleet::InteractionKind::Question, n, epoch)) = fleet::parse_key(key) else {
+            return Exec::Done(refused(RefusalKind::Invalid, INVALID_KEY_NOTICE));
+        };
+        if self.fleet.as_ref().map(fleet::Bus::epoch) != Some(epoch) {
+            return Exec::Done(refused(RefusalKind::Stale, STALE_KEY_NOTICE));
+        }
+        if self.questions.get(n).is_none() {
+            return Exec::Done(refused(RefusalKind::Stale, questions::ANSWER_STALE));
+        }
+        let listening = self
+            .question_waiters
+            .get(&n)
+            .is_some_and(|waiter| !waiter.answer.is_closed());
+        let Some(ask) = self.questions.get_mut(n) else {
+            return Exec::Done(refused(RefusalKind::Stale, questions::ANSWER_STALE));
+        };
+        if ask.is_open() && !listening {
+            self.end_question(n, questions::State::Gone);
+            return Exec::Done(refused(RefusalKind::Expired, questions::ANSWER_STALE));
+        }
+        if !ask.is_open() {
+            let kind = match ask.state {
+                questions::State::Answered | questions::State::Terminal => RefusalKind::Decided,
+                questions::State::Open
+                | questions::State::Expired
+                | questions::State::Gone
+                | questions::State::Closed => RefusalKind::Expired,
+            };
+            return Exec::Done(refused(kind, questions::ANSWER_STALE));
+        }
+        // Somebody answered the first questions in Telegram meanwhile: the
+        // rest is never appended to a partial answer set.
+        if ask.step != 0 {
+            return Exec::Done(refused(RefusalKind::Decided, permissions::ANSWER_DECIDED));
+        }
+        match reply {
+            QuestionReply::Terminal => {
+                self.end_question(n, questions::State::Terminal);
+                Exec::Done(ActionOutcome::Accepted)
+            }
+            QuestionReply::Answers(answers) => {
+                let answers = answers
+                    .iter()
+                    .map(|answer| Answered {
+                        options: answer.options.clone(),
+                        text: answer.text.clone(),
+                    })
+                    .collect();
+                let Some(ask) = self.questions.get_mut(n) else {
+                    return Exec::Done(refused(RefusalKind::Stale, questions::ANSWER_STALE));
+                };
+                match ask.answer_all(answers) {
+                    Ok(()) => {
+                        let session = ask.session.clone();
+                        info!(
+                            session = short(&session),
+                            "question answered from a frontend"
+                        );
+                        self.sync_waiting(&session);
+                        Exec::Done(ActionOutcome::Accepted)
+                    }
+                    Err(notice) => Exec::Done(refused(RefusalKind::Invalid, notice)),
+                }
             }
         }
     }
@@ -15605,7 +16300,7 @@ impl Slots {
     fn on_tick(&mut self) {
         let now = Instant::now();
         self.key_asks.retain(|_, ask| ask.until > now);
-        self.command_asks.retain(|_, ask| ask.until > now);
+        self.prune_command_asks(now);
         self.prune_sandbox_asks(now);
         self.sandbox_notes
             .retain(|_, (_, since)| now.saturating_duration_since(*since) < SANDBOX_NOTE_FOR);
@@ -17185,6 +17880,7 @@ mod tests {
         asks: mpsc::Sender<PermissionAsk>,
         questions: mpsc::Sender<QuestionAsk>,
         fleet: mpsc::Sender<fleet::FleetAsk>,
+        actions: mpsc::Sender<ActionAsk>,
     }
 
     fn options() -> Options {
@@ -17213,6 +17909,7 @@ mod tests {
         let asks = slots.permission_asks();
         let questions = slots.question_asks();
         let fleet = slots.fleet_asks();
+        let actions = slots.action_asks();
         let (agents, agents_rx) = mpsc::channel(16);
         let (hooks, hooks_rx) = mpsc::channel(16);
         let (control, control_rx) = mpsc::unbounded_channel();
@@ -17227,6 +17924,7 @@ mod tests {
             asks,
             questions,
             fleet,
+            actions,
         }
     }
 
@@ -23565,6 +24263,7 @@ again"
         let asks = slots.permission_asks();
         let questions = slots.question_asks();
         let fleet = slots.fleet_asks();
+        let actions = slots.action_asks();
         let (agents, agents_rx) = mpsc::channel(16);
         let (hooks, hooks_rx) = mpsc::channel(16);
         let (control, control_rx) = mpsc::unbounded_channel();
@@ -23579,6 +24278,7 @@ again"
             asks,
             questions,
             fleet,
+            actions,
         }
     }
 
@@ -27923,6 +28623,727 @@ again"
         );
         // Not kept for a later session either.
         assert!(slots.registry.slots[0].buffer.messages.is_empty());
+    }
+
+    // ---- TASK-107: the frontend action plane ----
+
+    /// An action of frontend `desk`; the receiver gets its outcome.
+    fn act(
+        slots: &mut Slots,
+        by: Option<&str>,
+        op: u64,
+        action: Action,
+    ) -> oneshot::Receiver<ActionOutcome> {
+        let (reply, outcome) = oneshot::channel();
+        slots.on_action_ask(ActionAsk {
+            frontend: "desk".into(),
+            by: by.map(str::to_owned),
+            op,
+            action,
+            reply,
+        });
+        outcome
+    }
+
+    fn submit(session: &str, text: &str) -> Action {
+        Action::Submit {
+            session: session.into(),
+            text: text.into(),
+        }
+    }
+
+    async fn outcome(rx: oneshot::Receiver<ActionOutcome>) -> ActionOutcome {
+        tokio::time::timeout(WAIT, rx)
+            .await
+            .expect("an outcome in time")
+            .expect("the actor answers")
+    }
+
+    fn refusal(outcome: &ActionOutcome) -> (RefusalKind, &str) {
+        match outcome {
+            ActionOutcome::Refused { kind, notice } => (*kind, notice),
+            other => panic!("a refusal, not {other:?}"),
+        }
+    }
+
+    /// The epoch of the actor's fleet bus (started once): interaction keys
+    /// of this run carry it.
+    fn fleet_epoch(slots: &mut Slots) -> u64 {
+        slots.fleet_asks();
+        slots.fleet.as_ref().unwrap().epoch()
+    }
+
+    fn prompt_key(slots: &Slots, epoch: u64) -> InteractionKey {
+        let (n, _) = slots.prompts.iter().next().expect("a prompt");
+        InteractionKey(format!("p{n}.{epoch:016x}"))
+    }
+
+    fn allow() -> crate::fleet::Behavior {
+        crate::fleet::Behavior::Allow
+    }
+
+    impl Rig {
+        /// An action of frontend `desk` through the actor's channel; the
+        /// receiver gets its outcome.
+        async fn act(
+            &self,
+            by: Option<&str>,
+            op: u64,
+            action: Action,
+        ) -> oneshot::Receiver<ActionOutcome> {
+            let (reply, outcome) = oneshot::channel();
+            self.actions
+                .send(ActionAsk {
+                    frontend: "desk".into(),
+                    by: by.map(str::to_owned),
+                    op,
+                    action,
+                    reply,
+                })
+                .await
+                .unwrap();
+            outcome
+        }
+    }
+
+    /// The interaction views the fleet bus shows now.
+    async fn interaction_views(rig: &Rig) -> Vec<crate::fleet::InteractionView> {
+        let attached = rig.attach(None).await;
+        let fleet::Start::Snapshot(projection) = attached.start else {
+            panic!("a snapshot");
+        };
+        projection
+            .snapshot_for(fleet::Viewer::Owner, attached.cursor)
+            .interactions
+    }
+
+    /// The fleet key of the permission prompt whose preview is `preview`,
+    /// once the bus shows it.
+    async fn prompt_fleet_key(rig: &Rig, preview: &str) -> InteractionKey {
+        let find = async {
+            loop {
+                if let Some(view) = interaction_views(rig).await.into_iter().find(|view| {
+                    matches!(&view.body, crate::fleet::Body::Permission { input_preview, .. } if input_preview == preview)
+                }) {
+                    return view.key;
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, find)
+            .await
+            .expect("the prompt appears")
+    }
+
+    /// The fleet key of the one question the bus shows.
+    async fn question_fleet_key(rig: &Rig) -> InteractionKey {
+        let find = async {
+            loop {
+                if let Some(view) = interaction_views(rig)
+                    .await
+                    .into_iter()
+                    .find(|view| matches!(view.body, crate::fleet::Body::Question { .. }))
+                {
+                    return view.key;
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, find)
+            .await
+            .expect("the question appears")
+    }
+
+    /// The fleet view of the interaction `key`.
+    async fn interaction_view(rig: &Rig, key: &InteractionKey) -> crate::fleet::InteractionView {
+        interaction_views(rig)
+            .await
+            .into_iter()
+            .find(|view| &view.key == key)
+            .expect("the interaction")
+    }
+
+    #[tokio::test]
+    async fn a_frontend_prompt_reaches_the_session_with_its_origin() {
+        let dir = TempDir::new("slots-action-prompt");
+        let options = Options {
+            inbound_settle: Duration::from_secs(60),
+            ..message_options()
+        };
+        let (_fake, mut slots, mut from_hub) = console_slots_with(&dir, true, options);
+        let rx = act(&mut slots, None, 1, submit(A, "привет"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let Some(HubMsg::Inbound { content, meta }) = from_hub.try_recv().ok() else {
+            panic!("no inbound");
+        };
+        assert_eq!(content, "привет");
+        assert_eq!(meta.get("origin").map(String::as_str), Some("frontend"));
+        assert_eq!(meta.get("frontend").map(String::as_str), Some("desk"));
+        assert!(
+            !meta.contains_key("message_id") && !meta.contains_key("thread_id"),
+            "no Telegram message: {meta:?}"
+        );
+        // The same pre-hand-off as the topic's path (TASK-052): the text
+        // counts as settling, so a console command right after waits.
+        let rx = act(&mut slots, None, 2, submit(A, "/compact"));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Busy, console::BUSY_NOTICE)
+        );
+        // A team member's name prefixes the text and rides the meta.
+        let rx = act(&mut slots, Some("Анна"), 3, submit(A, "с именем"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let Some(HubMsg::Inbound { content, meta }) = from_hub.try_recv().ok() else {
+            panic!("no inbound");
+        };
+        assert_eq!(content, "Анна: с именем");
+        assert_eq!(meta.get("from_name").map(String::as_str), Some("Анна"));
+    }
+
+    #[tokio::test]
+    async fn a_frontend_prompt_never_reaches_a_successor_or_a_dead_session() {
+        let dir = TempDir::new("slots-action-stale");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        // A session the hub never saw.
+        let rx = act(&mut slots, None, 1, submit(B, "hi"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Offline);
+        // A's agent is gone.
+        slots.on_agent(AgentEvent::Disconnected { conn: 1 });
+        let rx = act(&mut slots, None, 2, submit(A, "hi"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Offline);
+        assert!(from_hub.try_recv().is_err(), "nothing sent");
+        // B takes A's slot: A is stale, B is the one to write to.
+        slots.on_hook(&hook(
+            A,
+            HookEvent::SessionEnd {
+                reason: None,
+                claude_pid: Some(10),
+            },
+        ));
+        slots.on_hook(&start(B, 11));
+        slots
+            .registry
+            .topic_created(SlotId(0), Chat::GROUP, 100, "b", None);
+        let (to_agent, mut b_hub) = mpsc::channel(8);
+        slots.on_agent(AgentEvent::Registered {
+            conn: 2,
+            register: Register {
+                session_id: B.into(),
+                host: "box".into(),
+                cwd: CWD.into(),
+                claude_pid: Some(11),
+                verdict_ack: false,
+                transcript_reads: false,
+                console_keys: true,
+                console_commands: true,
+                console_line_chars: crate::keys::MAX_LINE_CHARS,
+                client: None,
+                files: false,
+                session_reads: false,
+                status_lines: false,
+                private_place: false,
+                enrolled: None,
+                heartbeat: false,
+                sandbox: None,
+            },
+            to_agent,
+        });
+        let rx = act(&mut slots, None, 3, submit(A, "hi"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Stale);
+        let rx = act(&mut slots, None, 4, submit(B, "hi B"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let Some(HubMsg::Inbound { content, .. }) = b_hub.try_recv().ok() else {
+            panic!("no inbound");
+        };
+        assert_eq!(content, "hi B");
+        assert!(from_hub.try_recv().is_err(), "the old link got nothing");
+    }
+
+    #[tokio::test]
+    async fn a_frontend_command_meets_the_same_gate_as_the_topics() {
+        // No console capability: NoConsole.
+        let dir = TempDir::new("slots-action-gate-console");
+        let (_fake, mut slots, _from_hub) = console_slots(&dir, false);
+        let rx = act(&mut slots, None, 1, submit(A, "/compact"));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::NoConsole, console::NO_CONSOLE_NOTICE)
+        );
+        // A waiting permission prompt: Waiting.
+        let dir = TempDir::new("slots-action-gate-waiting");
+        let (_fake, mut slots, _from_hub) = console_slots(&dir, true);
+        slots.on_agent(permission(1, "abcde", "p"));
+        let rx = act(&mut slots, None, 1, submit(A, "/compact"));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Waiting, console::WAITING_NOTICE)
+        );
+        // An agent gone: Offline.
+        slots.on_agent(AgentEvent::Disconnected { conn: 1 });
+        let rx = act(&mut slots, None, 2, submit(A, "/compact"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Offline);
+        // A line longer than an old agent types: Unsupported.
+        let dir = TempDir::new("slots-action-gate-old");
+        let (_fake, mut slots, _from_hub) = console_slots_lines(&dir, true, 0, message_options());
+        let long = format!("!echo {}", "x".repeat(console::OLD_AGENT_LINE_CHARS));
+        let rx = act(&mut slots, None, 1, submit(A, &long));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Unsupported);
+        // A line that cannot be typed: Invalid, with the rule.
+        let rx = act(&mut slots, None, 2, submit(A, "!echo a\nb"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+        // A hub command is never typed and never a prompt.
+        let rx = act(&mut slots, None, 3, submit(A, "/brief 3"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::HubCommand);
+        let rx = act(&mut slots, None, 4, submit(A, "/share"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::HubCommand);
+    }
+
+    #[tokio::test]
+    async fn a_frontend_prompt_goes_after_the_gathered_burst() {
+        let dir = TempDir::new("slots-action-gather");
+        let options = Options {
+            gather_quiet: Duration::from_secs(60),
+            gather_max: Duration::from_secs(60),
+            ..message_options()
+        };
+        let (_fake, mut slots, mut from_hub) = console_slots_with(&dir, true, options);
+        slots.on_topic_message(topic_text(11, "first", false));
+        // The burst waits for its quiet window.
+        assert!(from_hub.try_recv().is_err());
+        let rx = act(&mut slots, None, 1, submit(A, "second"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        for want in ["first", "second"] {
+            let Some(HubMsg::Inbound { content, .. }) = from_hub.try_recv().ok() else {
+                panic!("no inbound");
+            };
+            assert_eq!(content, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_op_replays_the_recorded_outcome() {
+        let dir = TempDir::new("slots-action-dedup");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        let rx = act(&mut slots, None, 7, submit(A, "hi"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // The same op again (a lost ack retried): the recorded outcome, no
+        // second effect. Another text of the same session is the same
+        // action retried.
+        for text in ["hi", "hi again"] {
+            let rx = act(&mut slots, None, 7, submit(A, text));
+            assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        }
+        let mut inbounds = 0;
+        while let Ok(HubMsg::Inbound { .. }) = from_hub.try_recv() {
+            inbounds += 1;
+        }
+        assert_eq!(inbounds, 1, "one effect");
+        // Another action under the same op is a client bug: never replayed.
+        let rx = act(&mut slots, None, 7, submit(B, "hi"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_op_of_a_pending_command_waits_with_it() {
+        let dir = TempDir::new("slots-action-pending");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        let first = act(&mut slots, None, 9, submit(A, "/compact"));
+        let second = act(&mut slots, None, 9, submit(A, "/compact"));
+        let (command_id, text) = command_of(from_hub.try_recv().ok());
+        assert_eq!(text, "/compact");
+        assert!(from_hub.try_recv().is_err(), "one command typed");
+        slots.on_command_typed(1, A, command_id, CommandOutcome::Sent, None);
+        assert_eq!(outcome(first).await, ActionOutcome::Typed { panel: None });
+        assert_eq!(outcome(second).await, ActionOutcome::Typed { panel: None });
+    }
+
+    #[tokio::test]
+    async fn a_command_outcome_maps_like_the_topics() {
+        let dir = TempDir::new("slots-action-outcomes");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        let rx = act(&mut slots, None, 1, submit(A, "/compact"));
+        let (command_id, _) = command_of(from_hub.try_recv().ok());
+        slots.on_command_typed(1, A, command_id, CommandOutcome::Draft, None);
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Invalid, console::DRAFT_NOTICE)
+        );
+        // A sandbox refusal is the neutral notice, as in the topic.
+        let rx = act(&mut slots, None, 2, submit(A, "!cat ~/marker"));
+        let (command_id, _) = command_of(from_hub.try_recv().ok());
+        slots.on_command_typed(1, A, command_id, CommandOutcome::Refused, None);
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Failed, console::REFUSED_NOTICE)
+        );
+        // The panel rides the ack instead of a message.
+        let rx = act(&mut slots, None, 3, submit(A, "/cost"));
+        let (command_id, _) = command_of(from_hub.try_recv().ok());
+        slots.on_command_typed(
+            1,
+            A,
+            command_id,
+            CommandOutcome::Sent,
+            Some("Total: $1".into()),
+        );
+        assert_eq!(
+            outcome(rx).await,
+            ActionOutcome::Typed {
+                panel: Some("Total: $1".into())
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_expired_is_unknown_on_both_drop_paths() {
+        let dir = TempDir::new("slots-action-expiry");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        // The tick path: the ask outlives its wait.
+        let rx = act(&mut slots, None, 1, submit(A, "/compact"));
+        let _ = command_of(from_hub.try_recv().ok());
+        slots.command_asks.values_mut().next().unwrap().until = Instant::now();
+        slots.on_tick();
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        // The remember_command path: a full book evicts the oldest.
+        let mut waiting = Vec::new();
+        for op in 0..console::MAX_COMMAND_ASKS as u64 {
+            waiting.push(act(&mut slots, None, 100 + op, submit(A, "/compact")));
+            let _ = command_of(from_hub.try_recv().ok());
+        }
+        let _rx = act(&mut slots, None, 200, submit(A, "/compact"));
+        let _ = command_of(from_hub.try_recv().ok());
+        assert_eq!(outcome(waiting.remove(0)).await, ActionOutcome::Unknown);
+        // The evicted op is still booked: a repeat replays Unknown.
+        let rx = act(&mut slots, None, 100, submit(A, "/compact"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_full_action_book_refuses_new_ops() {
+        let dir = TempDir::new("slots-action-book-full");
+        let (_fake, mut slots, _from_hub) = console_slots(&dir, true);
+        for n in 0..MAX_ACTIONS {
+            slots.actions.insert(
+                (format!("f{n}"), 0),
+                Booked::Pending {
+                    shape: ActionShape::Submit { session: A.into() },
+                    waiters: Vec::new(),
+                },
+            );
+        }
+        let rx = act(&mut slots, None, 1, submit(A, "hi"));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Busy);
+        // A done entry is evicted to make room; a pending one never is.
+        slots.actions.insert(
+            ("f0".to_owned(), 0),
+            Booked::Done {
+                shape: ActionShape::Submit { session: A.into() },
+                outcome: ActionOutcome::Accepted,
+                at: 0,
+            },
+        );
+        let rx = act(&mut slots, None, 2, submit(A, "hi"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    #[tokio::test]
+    async fn a_decide_with_a_stale_or_unknown_key_is_refused() {
+        let dir = TempDir::new("slots-action-keys");
+        let (_fake, mut slots, _from_hub) = console_slots(&dir, true);
+        let epoch = fleet_epoch(&mut slots);
+        slots.on_agent(permission(1, "abcde", "p"));
+        let decide = |key: InteractionKey| Action::Decide {
+            key,
+            behavior: allow(),
+        };
+        // The valid key decides.
+        let key = prompt_key(&slots, epoch);
+        let rx = act(&mut slots, None, 0, decide(key));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // Another epoch: the key is of a previous run.
+        let stale = InteractionKey(format!("p1.{:016x}", epoch ^ 1));
+        let rx = act(&mut slots, None, 1, decide(stale));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Stale);
+        // No such prompt.
+        let rx = act(
+            &mut slots,
+            None,
+            2,
+            decide(InteractionKey(format!("p999.{epoch:016x}"))),
+        );
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Expired);
+        // Malformed, and a question key for a decide.
+        for key in ["nope".to_owned(), format!("q1.{epoch:016x}")] {
+            let rx = act(&mut slots, None, 3, decide(InteractionKey(key)));
+            assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+        }
+        // No such question.
+        let rx = act(
+            &mut slots,
+            None,
+            4,
+            Action::Answer {
+                key: InteractionKey(format!("q999.{epoch:016x}")),
+                reply: QuestionReply::Terminal,
+            },
+        );
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Stale);
+    }
+
+    #[tokio::test]
+    async fn a_decide_from_a_client_and_a_press_race_first_wins() {
+        let mut rig = rig(Fake::default(), message_options());
+        two_live_slots(&mut rig, false).await;
+        // The client first: the press after only re-sends the verdict.
+        rig.agents.send(permission(1, "abcde", "p")).await.unwrap();
+        let ops = settled(&rig, |ops| prompts(ops).len() == 1).await;
+        let (_, _, message_id) = prompts(&ops).remove(0);
+        let key = prompt_fleet_key(&rig, "p").await;
+        let rx = rig
+            .act(
+                Some("Анна"),
+                1,
+                Action::Decide {
+                    key: key.clone(),
+                    behavior: allow(),
+                },
+            )
+            .await;
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        rig.control
+            .send(press("q1", Some(message_id), "deny:abcde"))
+            .unwrap();
+        let ops = settled(&rig, |ops| answers(ops).len() == 1).await;
+        assert_eq!(answers(&ops), [Some(permissions::ANSWER_DECIDED)]);
+        assert_eq!(
+            verdicts(&received(&mut rig, 0).await),
+            [("abcde".to_owned(), Behavior::Allow)]
+        );
+        // The fleet shows who decided and via what (the agent does not
+        // acknowledge verdicts: the hand-off decided it at once).
+        let view = interaction_view(&rig, &key).await;
+        let crate::fleet::InteractionState::Decided { by, via, .. } = view.state else {
+            panic!("decided: {view:?}");
+        };
+        assert_eq!(by.as_deref(), Some("Анна"));
+        assert_eq!(
+            via,
+            Via::Frontend {
+                frontend: "desk".into()
+            }
+        );
+        // The press first: the client's decide is refused.
+        rig.agents.send(permission(1, "fghij", "p2")).await.unwrap();
+        let ops = settled(&rig, |ops| prompts(ops).len() == 2).await;
+        let (_, _, message_id) = prompts(&ops).remove(1);
+        rig.control
+            .send(press("q2", Some(message_id), "allow:fghij"))
+            .unwrap();
+        settled(&rig, |ops| answers(ops).len() == 2).await;
+        let key = prompt_fleet_key(&rig, "p2").await;
+        let rx = rig
+            .act(
+                None,
+                2,
+                Action::Decide {
+                    key,
+                    behavior: crate::fleet::Behavior::Deny,
+                },
+            )
+            .await;
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Decided, permissions::ANSWER_DECIDED)
+        );
+        // Only the press's verdict went out (the earlier drain took the
+        // client's one).
+        assert_eq!(
+            verdicts(&received(&mut rig, 0).await),
+            [("fghij".to_owned(), Behavior::Allow)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decide_on_a_hook_prompt_answers_the_hook() {
+        let mut rig = rig(Fake::default(), message_options());
+        two_live_slots(&mut rig, false).await;
+        let answered = hook_ask(&rig, A, "Bash").await;
+        settled(&rig, |ops| prompts(ops).len() == 1).await;
+        let key = prompt_fleet_key(&rig, "{\"command\":\"rm -rf $X\"}").await;
+        let rx = rig
+            .act(
+                None,
+                1,
+                Action::Decide {
+                    key,
+                    behavior: crate::fleet::Behavior::Deny,
+                },
+            )
+            .await;
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert_eq!(hook_answer(answered).await, Some(Behavior::Deny));
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_a_client_reaches_the_hook() {
+        let mut rig = rig(Fake::default(), message_options());
+        two_live_slots(&mut rig, false).await;
+        let answered = question_ask(&rig, A).await;
+        let key = question_fleet_key(&rig).await;
+        let answer = |options: &[usize], text: Option<&str>| crate::fleet::Answer {
+            options: options.to_vec(),
+            text: text.map(str::to_owned),
+        };
+        let rx = rig
+            .act(
+                None,
+                1,
+                Action::Answer {
+                    key: key.clone(),
+                    reply: QuestionReply::Answers(vec![
+                        answer(&[1], None),
+                        answer(&[0, 2], Some("and a fig")),
+                    ]),
+                },
+            )
+            .await;
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert_eq!(
+            question_answer(answered).await,
+            Some(vec![
+                Answered {
+                    options: vec![1],
+                    text: None
+                },
+                Answered {
+                    options: vec![0, 2],
+                    text: Some("and a fig".into())
+                }
+            ])
+        );
+        // A repeated op replays the recorded outcome (the dedup shape is
+        // the key, not the reply): no second effect, the hook got one
+        // answer.
+        let rx = rig
+            .act(
+                None,
+                1,
+                Action::Answer {
+                    key,
+                    reply: QuestionReply::Terminal,
+                },
+            )
+            .await;
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_the_terminal_and_a_bad_answer() {
+        let mut rig = rig(Fake::default(), message_options());
+        two_live_slots(&mut rig, false).await;
+        // A bad answer (one per question required) is refused, the ask
+        // stays open.
+        let answered = question_ask(&rig, A).await;
+        let key = question_fleet_key(&rig).await;
+        let rx = rig
+            .act(
+                None,
+                1,
+                Action::Answer {
+                    key: key.clone(),
+                    reply: QuestionReply::Answers(vec![crate::fleet::Answer {
+                        options: vec![0],
+                        text: None,
+                    }]),
+                },
+            )
+            .await;
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Invalid, questions::ANSWER_COUNT)
+        );
+        // To the terminal: the hook gets no decision.
+        let rx = rig
+            .act(
+                None,
+                2,
+                Action::Answer {
+                    key,
+                    reply: QuestionReply::Terminal,
+                },
+            )
+            .await;
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert_eq!(question_answer(answered).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_answer_after_a_telegram_press_is_decided() {
+        let mut rig = rig(Fake::default(), message_options());
+        two_live_slots(&mut rig, false).await;
+        let answered = question_ask(&rig, A).await;
+        let ops = settled(&rig, |ops| prompts(ops).len() == 1).await;
+        let (_, _, message_id) = prompts(&ops).remove(0);
+        let id = question_id(&ops, 0);
+        rig.control
+            .send(press_of(
+                "q1",
+                message_id,
+                &questions::callback_data(&id, 0, questions::Press::Option(0)),
+            ))
+            .unwrap();
+        settled(&rig, |ops| answers(ops).len() == 1).await;
+        let key = question_fleet_key(&rig).await;
+        let rx = rig
+            .act(
+                None,
+                1,
+                Action::Answer {
+                    key,
+                    reply: QuestionReply::Answers(vec![
+                        crate::fleet::Answer {
+                            options: vec![1],
+                            text: None,
+                        },
+                        crate::fleet::Answer {
+                            options: vec![0],
+                            text: None,
+                        },
+                    ]),
+                },
+            )
+            .await;
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Decided, permissions::ANSWER_DECIDED)
+        );
+        // The Telegram answer stands: the hook gets it once the second
+        // question is answered there too (a tick, then ✅ Готово).
+        rig.control
+            .send(press_of(
+                "q2",
+                message_id,
+                &questions::callback_data(&id, 1, questions::Press::Option(0)),
+            ))
+            .unwrap();
+        rig.control
+            .send(press_of(
+                "q3",
+                message_id,
+                &questions::callback_data(&id, 1, questions::Press::Done),
+            ))
+            .unwrap();
+        assert_eq!(
+            question_answer(answered).await,
+            Some(vec![
+                Answered {
+                    options: vec![0],
+                    text: None
+                },
+                Answered {
+                    options: vec![0],
+                    text: None
+                }
+            ])
+        );
     }
 
     /// Telegram's files for the download task, by id; `big` is too big for

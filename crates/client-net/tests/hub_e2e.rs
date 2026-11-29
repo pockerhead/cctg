@@ -165,6 +165,7 @@ impl Hub {
             watches: slots.watches(),
             live: slots.live_pages(),
             counters: slots.item_counters(),
+            actions: slots.action_asks(),
         };
         let (agents, agent_rx) = mpsc::channel(64);
         let (hooks, hook_rx) = mpsc::channel(64);

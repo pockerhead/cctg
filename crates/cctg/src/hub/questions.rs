@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use transcript::TELEGRAM_TEXT_LIMIT;
 
 use super::chat::{MessageKey, Place};
-use super::permissions::no_keyboard;
+use super::permissions::{self, no_keyboard};
 use super::registry::cut;
 use crate::channel::is_request_id;
 use crate::wire::{Answered, AskedQuestion};
@@ -48,6 +48,14 @@ pub const ANSWER_PICK_ONE: &str = "Отметьте хотя бы один ва�
 pub const ANSWER_TYPE: &str = "Напишите ответ следующим сообщением в этой теме";
 pub const ANSWER_TERMINAL: &str = "Ответьте в терминале";
 pub const ANSWER_STALE: &str = "Вопрос уже закрыт";
+/// A frontend's answers are not one per question (TASK-107).
+pub const ANSWER_COUNT: &str = "Ответ не принят: ответов должно быть столько же, сколько вопросов.";
+/// A frontend's answer names an option the question does not have, or one
+/// twice (TASK-107).
+pub const ANSWER_OPTION: &str = "Ответ не принят: такого варианта нет.";
+/// A frontend's answer to a single-select question is not exactly one
+/// option or own text (TASK-107).
+pub const ANSWER_ONE: &str = "Ответ не принят: выберите один вариант или напишите свой ответ.";
 const MULTI_HINT: &str = "Отметьте варианты и нажмите ✅ Готово.\n";
 const OTHER_HINT: &str = "Свой ответ: ✏️ Другое или ответ (reply) на это сообщение.";
 const TYPING_HINT: &str = "✏️ Жду ваш ответ следующим сообщением в этой теме.";
@@ -258,6 +266,60 @@ impl Ask {
             text: Some(text[..end].to_owned()),
         });
         true
+    }
+
+    /// Every answer of a frontend in one call (TASK-107): all validated
+    /// before any is taken (own texts cut to [`MAX_OWN_TEXT`] first), then
+    /// each question advances and the ask ends `Answered`. `Err` names the
+    /// rule broken and nothing was taken. An ask already stepped (a
+    /// Telegram answer came first) is [`permissions::ANSWER_DECIDED`]: its
+    /// rest is never appended to a partial answer set.
+    pub fn answer_all(&mut self, answers: Vec<Answered>) -> Result<(), &'static str> {
+        if !self.is_open() {
+            return Err(ANSWER_STALE);
+        }
+        if self.step != 0 {
+            return Err(permissions::ANSWER_DECIDED);
+        }
+        if answers.len() != self.questions.len() {
+            return Err(ANSWER_COUNT);
+        }
+        let answers: Vec<Answered> = answers
+            .into_iter()
+            .map(|mut answer| {
+                if let Some(text) = answer.text.take() {
+                    let mut end = text.len().min(MAX_OWN_TEXT);
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let text = text[..end].to_owned();
+                    answer.text = (!text.trim().is_empty()).then_some(text);
+                }
+                answer
+            })
+            .collect();
+        for (question, answer) in self.questions.iter().zip(&answers) {
+            let known = answer
+                .options
+                .iter()
+                .all(|&index| index < question.options.len());
+            let unique =
+                answer.options.iter().collect::<BTreeSet<_>>().len() == answer.options.len();
+            if !known || !unique {
+                return Err(ANSWER_OPTION);
+            }
+            if question.multi_select {
+                if answer.options.is_empty() && answer.text.is_none() {
+                    return Err(ANSWER_PICK_ONE);
+                }
+            } else if answer.options.len() + usize::from(answer.text.is_some()) != 1 {
+                return Err(ANSWER_ONE);
+            }
+        }
+        for answer in answers {
+            self.advance(answer);
+        }
+        Ok(())
     }
 
     /// How the message shows the answer to question `index`.
@@ -735,6 +797,98 @@ mod tests {
         assert!(long.type_answer(&"й".repeat(MAX_OWN_TEXT)));
         let text = long.answers().unwrap().remove(0).text.unwrap();
         assert_eq!(text, "й".repeat(MAX_OWN_TEXT / 2));
+    }
+
+    #[test]
+    fn answer_all_takes_every_answer_at_once() {
+        let mut ask = ask(vec![
+            question("Color?", false, &["Red", "Blue"]),
+            question("Fruits?", true, &["Apple", "Pear", "Plum"]),
+            question("Note?", false, &["Yes", "No"]),
+        ]);
+        assert_eq!(
+            ask.answer_all(vec![
+                answered(&[1], None),
+                answered(&[0, 2], None),
+                answered(&[], Some("my own words")),
+            ]),
+            Ok(())
+        );
+        assert_eq!(ask.state, State::Answered);
+        assert_eq!(
+            ask.answers(),
+            Some(vec![
+                answered(&[1], None),
+                answered(&[0, 2], None),
+                answered(&[], Some("my own words")),
+            ])
+        );
+        // A multiSelect answer may be own text alone; a single-select own
+        // text too; a long text is cut at a character boundary.
+        let mut ask = self::ask(vec![
+            question("Fruits?", true, &["Apple"]),
+            question("Note?", false, &["Yes"]),
+        ]);
+        assert_eq!(
+            ask.answer_all(vec![
+                answered(&[], Some("a fig")),
+                answered(&[], Some(&"й".repeat(MAX_OWN_TEXT))),
+            ]),
+            Ok(())
+        );
+        let answers = ask.answers().unwrap();
+        assert_eq!(answers[0], answered(&[], Some("a fig")));
+        assert_eq!(
+            answers[1].text.as_deref(),
+            Some("й".repeat(MAX_OWN_TEXT / 2).as_str())
+        );
+    }
+
+    #[test]
+    fn answer_all_validates_before_it_takes_anything() {
+        let questions = || {
+            vec![
+                question("Color?", false, &["Red", "Blue"]),
+                question("Fruits?", true, &["Apple", "Pear"]),
+            ]
+        };
+        // The count must match the questions.
+        let mut first = ask(questions());
+        assert_eq!(
+            first.answer_all(vec![answered(&[0], None)]),
+            Err(ANSWER_COUNT)
+        );
+        // An unknown option, a duplicate, a blank answer, both an option and
+        // own text for a single-select: nothing is taken.
+        for answers in [
+            vec![answered(&[2], None), answered(&[0], None)],
+            vec![answered(&[0, 0], None), answered(&[0], None)],
+            vec![answered(&[0], None), answered(&[], None)],
+            vec![answered(&[0], Some("mine")), answered(&[0], None)],
+            vec![answered(&[0, 1], None), answered(&[0], None)],
+        ] {
+            let mut ask = ask(questions());
+            assert!(ask.answer_all(answers).is_err());
+            assert_eq!(ask.state, State::Open);
+            assert_eq!(ask.step, 0);
+            assert!(ask.answers.is_empty());
+        }
+        // An ask stepped from Telegram is decided: the rest is not appended.
+        let mut stepped = ask(questions());
+        assert_eq!(stepped.press(0, Press::Option(0)), Some(ANSWER_NEXT));
+        assert_eq!(
+            stepped.answer_all(vec![answered(&[1], None), answered(&[0], None)]),
+            Err(permissions::ANSWER_DECIDED)
+        );
+        assert_eq!(stepped.step, 1);
+        assert_eq!(stepped.answers, vec![answered(&[0], None)]);
+        // A closed ask takes nothing.
+        let mut closed = ask(questions());
+        closed.end(State::Terminal);
+        assert_eq!(
+            closed.answer_all(vec![answered(&[0], None), answered(&[0], None)]),
+            Err(ANSWER_STALE)
+        );
     }
 
     #[test]

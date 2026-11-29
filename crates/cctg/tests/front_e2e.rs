@@ -29,7 +29,9 @@ use cctg::hub::slots::{Control, Options, Slots};
 use cctg::tls::{Acceptor, CertPin, HubAddr, Reloadable, Stream};
 use cctg::wire::{self, AgentMsg, Heartbeat, HookEvent, HookPost, HubMsg, Rejection, Role, Secret};
 use cctg_front::fleet::Resync;
-use cctg_front::proto::{self, Bye, ClientInfo, ErrorCode, FrontMsg, HubFrontMsg, ReadError};
+use cctg_front::proto::{
+    self, ActionOutcome, Bye, ClientInfo, ErrorCode, FrontMsg, HubFrontMsg, ReadError,
+};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::pem::PemObject;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -159,6 +161,8 @@ struct Hub {
     /// Agent events, unless the slots actor takes them.
     agents: mpsc::Receiver<AgentEvent>,
     hooks: Option<mpsc::Sender<HookPost>>,
+    /// Question hooks of the slots actor (TASK-107's answer tests).
+    questions: Option<mpsc::Sender<cctg::hub::ingress::QuestionAsk>>,
     fake: Arc<Fake>,
     tasks: Vec<JoinHandle<()>>,
     _control: Option<mpsc::UnboundedSender<Control>>,
@@ -183,6 +187,7 @@ fn front_of(devices: &Devices, fleet: mpsc::Sender<FleetAsk>, allowlist: Allowli
         cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
         heartbeat: Heartbeat::default(),
         items: mpsc::channel(1).0,
+        actions: mpsc::channel(1).0,
         watches: Default::default(),
         live: tokio::sync::broadcast::channel(1).0,
         counters: Default::default(),
@@ -234,6 +239,7 @@ async fn bare_hub(devices: &Devices, change: impl FnOnce(&mut Front)) -> Hub {
         front,
         agents,
         hooks: None,
+        questions: None,
         fake: Arc::default(),
         tasks: vec![task, responder],
         _control: None,
@@ -265,6 +271,8 @@ async fn slots_hub(devices: &Devices, name: &str) -> Hub {
     let links = slots.front_links();
     let (items, watches) = (slots.item_asks(), slots.watches());
     let (live, counters) = (slots.live_pages(), slots.item_counters());
+    let actions = slots.action_asks();
+    let questions = slots.question_asks();
     let (agents_tx, agents_rx) = mpsc::channel(64);
     let (hooks, hooks_rx) = mpsc::channel(64);
     let (control, control_rx) = mpsc::unbounded_channel::<Control>();
@@ -275,6 +283,7 @@ async fn slots_hub(devices: &Devices, name: &str) -> Hub {
     front.watches = watches;
     front.live = live;
     front.counters = counters;
+    front.actions = actions;
     let (agent, addr, pin, task) = listen(devices, front.clone(), agents_tx).await;
     let (_, agents) = mpsc::channel(1);
     Hub {
@@ -284,6 +293,7 @@ async fn slots_hub(devices: &Devices, name: &str) -> Hub {
         front,
         agents,
         hooks: Some(hooks),
+        questions: Some(questions),
         fake,
         tasks: vec![task, actor, sched],
         _control: Some(control),
@@ -446,7 +456,7 @@ async fn snapshot_then_live_events_over_tls() {
             frontend_id,
             display_name,
         } => {
-            assert_eq!(caps, ["fleet", "devices", "pulse", "items"]);
+            assert_eq!(caps, ["fleet", "devices", "pulse", "items", "actions"]);
             assert_eq!(frontend_id, book.first_id);
             assert_eq!(display_name, "Анна");
         }
@@ -1105,6 +1115,365 @@ async fn next_but_events(ws: &mut WsClient) -> HubFrontMsg {
             other => return other,
         }
     }
+}
+
+// ---------------------------------------------------------------- actions (TASK-107)
+
+/// A frame source for the action helpers: the TCP or the WS client.
+trait Frames {
+    fn frame(&mut self) -> impl std::future::Future<Output = HubFrontMsg> + Send;
+}
+
+impl Frames for Client {
+    fn frame(&mut self) -> impl std::future::Future<Output = HubFrontMsg> + Send {
+        Client::frame(self)
+    }
+}
+
+impl Frames for WsClient {
+    fn frame(&mut self) -> impl std::future::Future<Output = HubFrontMsg> + Send {
+        WsClient::frame(self)
+    }
+}
+
+/// The ack of op `op`; fleet events and pongs pass by.
+async fn ack(frames: &mut impl Frames, op: u64) -> ActionOutcome {
+    let find = async {
+        loop {
+            match frames.frame().await {
+                HubFrontMsg::ActionAck { op: got, outcome } if got == op => return outcome,
+                HubFrontMsg::Event { .. } | HubFrontMsg::Pong | HubFrontMsg::Devices { .. } => {}
+                other => panic!("an ack, not {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, find)
+        .await
+        .expect("the ack in time")
+}
+
+/// The session's channel is on (its agent bound): the fleet says so.
+async fn wait_channel(frames: &mut impl Frames, session: &str) {
+    let find = async {
+        loop {
+            if let HubFrontMsg::Event {
+                event: Event::SessionUpsert(view),
+                ..
+            } = frames.frame().await
+                && view.id == session
+                && view.channel
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, find)
+        .await
+        .expect("the session's channel on")
+}
+
+/// The key of the interaction whose key starts with `prefix`.
+async fn interaction(frames: &mut impl Frames, prefix: &str) -> cctg::fleet::InteractionKey {
+    let find = async {
+        loop {
+            if let HubFrontMsg::Event {
+                event: Event::InteractionUpsert(view),
+                ..
+            } = frames.frame().await
+                && view.key.0.starts_with(prefix)
+            {
+                return view.key;
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, find)
+        .await
+        .expect("the interaction")
+}
+
+/// A fake agent of `session` over the TLS listener, console-capable.
+async fn register_agent(hub: &Hub, secret: &Secret, session: &str) -> Client {
+    let mut agent = Client::hello(&hub.agent, secret).await;
+    let register = serde_json::from_value(serde_json::json!({
+        "session_id": session,
+        "host": "box",
+        "cwd": "/w",
+        "console_commands": true,
+        "console_line_chars": 200,
+    }))
+    .unwrap();
+    wire::write_msg(agent.stream.get_mut(), &AgentMsg::Register(register))
+        .await
+        .unwrap();
+    assert!(matches!(
+        agent.hub_frame().await,
+        Some(HubMsg::Registered { .. })
+    ));
+    agent
+}
+
+impl Client {
+    /// The next frame as an agent's hub frame; `None` at the end.
+    async fn hub_frame(&mut self) -> Option<HubMsg> {
+        let read = tokio::time::timeout(
+            WAIT,
+            wire::read_line_max(&mut self.stream, &mut self.line, wire::MAX_LINE),
+        )
+        .await
+        .expect("a frame or the end in time");
+        read.ok()?;
+        let frame = wire::decode::<HubMsg>(&self.line).expect("a hub frame");
+        self.line.clear();
+        Some(frame)
+    }
+
+    /// The next `inbound` the hub sent this agent.
+    async fn inbound(&mut self) -> (String, std::collections::BTreeMap<String, String>) {
+        let find = async {
+            loop {
+                match self.hub_frame().await {
+                    Some(HubMsg::Inbound { content, meta }) => return (content, meta),
+                    Some(_) => {}
+                    None => panic!("the agent link ended"),
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, find)
+            .await
+            .expect("an inbound in time")
+    }
+}
+
+/// A live session `session` of the hub: the hook, the agent, the channel
+/// on for the attached `frames`.
+async fn live_session(hub: &Hub, book: &Book, frames: &mut impl Frames, session: &str) -> Client {
+    hub.hooks
+        .as_ref()
+        .unwrap()
+        .send(start(session, "/w"))
+        .await
+        .unwrap();
+    let agent = register_agent(hub, &book.agent, session).await;
+    wait_channel(frames, session).await;
+    agent
+}
+
+/// TASK-107: a prompt from a client reaches the session's agent with the
+/// frontend origin and no Telegram message id; the ack says accepted.
+#[tokio::test]
+async fn a_submit_reaches_the_agent() {
+    let book = book("act-submit");
+    let hub = slots_hub(&book.devices, "act-submit").await;
+    let session = "aaaaaaaa-0000-4000-8000-0000000000a1";
+    let (mut client, _, _) = Client::attached(&hub.agent, &book.first).await;
+    let mut agent = live_session(&hub, &book, &mut client, session).await;
+    client
+        .send(&FrontMsg::Submit {
+            op: 1,
+            session: session.into(),
+            text: "привет".into(),
+        })
+        .await;
+    let (content, meta) = agent.inbound().await;
+    assert_eq!(content, "привет");
+    assert_eq!(meta.get("origin").map(String::as_str), Some("frontend"));
+    assert_eq!(
+        meta.get("frontend").map(String::as_str),
+        Some(book.first_id.as_str())
+    );
+    assert!(!meta.contains_key("message_id"), "no Telegram message");
+    assert_eq!(ack(&mut client, 1).await, ActionOutcome::Accepted);
+}
+
+/// TASK-107: a decide reaches the agent as a verdict; the ack says
+/// accepted.
+#[tokio::test]
+async fn a_decide_reaches_the_agent_as_a_verdict() {
+    let book = book("act-decide");
+    let hub = slots_hub(&book.devices, "act-decide").await;
+    let session = "aaaaaaaa-0000-4000-8000-0000000000a2";
+    let (mut client, _, _) = Client::attached(&hub.agent, &book.first).await;
+    let mut agent = live_session(&hub, &book, &mut client, session).await;
+    wire::write_msg(
+        agent.stream.get_mut(),
+        &AgentMsg::PermissionRequest(wire::PermissionRequest {
+            request_id: "abcde".into(),
+            tool_name: "Bash".into(),
+            description: "run the tests".into(),
+            input_preview: "cargo test".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let key = interaction(&mut client, "p").await;
+    client
+        .send(&FrontMsg::Decide {
+            op: 2,
+            key,
+            behavior: cctg::fleet::Behavior::Allow,
+        })
+        .await;
+    let verdict = async {
+        loop {
+            match agent.hub_frame().await {
+                Some(HubMsg::PermissionVerdict {
+                    request_id,
+                    behavior,
+                    ..
+                }) => break (request_id, behavior),
+                Some(_) => {}
+                None => panic!("the agent link ended"),
+            }
+        }
+    };
+    let (request_id, behavior) = tokio::time::timeout(WAIT, verdict)
+        .await
+        .expect("the verdict in time");
+    assert_eq!(
+        (request_id.as_str(), behavior),
+        ("abcde", wire::Behavior::Allow)
+    );
+    assert_eq!(ack(&mut client, 2).await, ActionOutcome::Accepted);
+}
+
+/// TASK-107: an answer reaches the question's hook; the ack says accepted.
+#[tokio::test]
+async fn an_answer_reaches_the_hook() {
+    let book = book("act-answer");
+    let hub = slots_hub(&book.devices, "act-answer").await;
+    let session = "aaaaaaaa-0000-4000-8000-0000000000a3";
+    let (mut client, _, _) = Client::attached(&hub.agent, &book.first).await;
+    let _agent = live_session(&hub, &book, &mut client, session).await;
+    let option = |label: &str| wire::AskedOption {
+        label: label.into(),
+        description: String::new(),
+    };
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    hub.questions
+        .as_ref()
+        .unwrap()
+        .send(cctg::hub::ingress::QuestionAsk {
+            post: wire::QuestionPost {
+                v: wire::VERSION,
+                host: "box".into(),
+                session_id: session.into(),
+                questions: vec![wire::AskedQuestion {
+                    question: "Which color?".into(),
+                    header: "Color".into(),
+                    multi_select: false,
+                    options: vec![option("Red"), option("Blue")],
+                }],
+            },
+            answer,
+        })
+        .await
+        .unwrap();
+    let key = interaction(&mut client, "q").await;
+    client
+        .send(&FrontMsg::Answer {
+            op: 3,
+            key,
+            reply: proto::QuestionReply::Answers(vec![cctg::fleet::Answer {
+                options: vec![1],
+                text: None,
+            }]),
+        })
+        .await;
+    assert_eq!(ack(&mut client, 3).await, ActionOutcome::Accepted);
+    let answers = tokio::time::timeout(WAIT, answered)
+        .await
+        .expect("the hook answered in time")
+        .expect("the actor answers")
+        .expect("answers, not a refusal");
+    assert_eq!(
+        answers,
+        [wire::Answered {
+            options: vec![1],
+            text: None
+        }]
+    );
+}
+
+/// TASK-107: a repeated op over a reconnect (a new link of the same
+/// record) is one effect; the ack replays the recorded outcome.
+#[tokio::test]
+async fn a_repeated_op_over_a_reconnect_is_one_effect() {
+    let book = book("act-dedup");
+    let hub = slots_hub(&book.devices, "act-dedup").await;
+    let session = "aaaaaaaa-0000-4000-8000-0000000000a4";
+    let (mut client, _, _) = Client::attached(&hub.agent, &book.first).await;
+    let mut agent = live_session(&hub, &book, &mut client, session).await;
+    client
+        .send(&FrontMsg::Submit {
+            op: 7,
+            session: session.into(),
+            text: "once".into(),
+        })
+        .await;
+    let (content, _) = agent.inbound().await;
+    assert_eq!(content, "once");
+    assert_eq!(ack(&mut client, 7).await, ActionOutcome::Accepted);
+    drop(client);
+    // The ack was lost: the client retries on a new link, same op.
+    let (mut again, _, _) = Client::attached(&hub.agent, &book.first).await;
+    again
+        .send(&FrontMsg::Submit {
+            op: 7,
+            session: session.into(),
+            text: "once".into(),
+        })
+        .await;
+    assert_eq!(ack(&mut again, 7).await, ActionOutcome::Accepted);
+    // No second inbound came.
+    let extra = tokio::time::timeout(Duration::from_millis(500), agent.inbound()).await;
+    assert!(extra.is_err(), "one effect only");
+}
+
+/// TASK-107: a revoked record acts never, even mid-flight.
+#[tokio::test]
+async fn a_revoked_client_cannot_submit() {
+    let book = book("act-revoked");
+    let hub = slots_hub(&book.devices, "act-revoked").await;
+    let session = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    let (mut client, _, _) = Client::attached(&hub.agent, &book.first).await;
+    let mut agent = live_session(&hub, &book, &mut client, session).await;
+    assert!(book.devices.revoke(&book.first_id).is_some());
+    client
+        .send(&FrontMsg::Submit {
+            op: 1,
+            session: session.into(),
+            text: "late".into(),
+        })
+        .await;
+    // The link ends (the revoke watch) or answers `unknown`; the agent
+    // gets nothing.
+    let extra = tokio::time::timeout(Duration::from_millis(500), agent.inbound()).await;
+    assert!(extra.is_err(), "no effect");
+}
+
+/// TASK-107: the action plane works over WebSocket too.
+#[tokio::test]
+async fn a_submit_works_over_websocket() {
+    let book = book("act-ws");
+    let hub = slots_hub(&book.devices, "act-ws").await;
+    let (ws_hub, _cert, task) = ws_listen(hub.front.clone()).await;
+    let session = "aaaaaaaa-0000-4000-8000-0000000000a6";
+    let mut ws = WsClient::hello(&ws_hub, &book.first).await;
+    ws.attach(None).await;
+    assert!(matches!(ws.frame().await, HubFrontMsg::Attached { .. }));
+    assert!(matches!(ws.frame().await, HubFrontMsg::Snapshot { .. }));
+    let mut agent = live_session(&hub, &book, &mut ws, session).await;
+    ws.send(&FrontMsg::Submit {
+        op: 5,
+        session: session.into(),
+        text: "по ws".into(),
+    })
+    .await;
+    let (content, meta) = agent.inbound().await;
+    assert_eq!(content, "по ws");
+    assert_eq!(meta.get("origin").map(String::as_str), Some("frontend"));
+    assert_eq!(ack(&mut ws, 5).await, ActionOutcome::Accepted);
+    task.abort();
 }
 
 #[tokio::test]
