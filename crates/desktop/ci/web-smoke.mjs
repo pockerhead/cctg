@@ -10,11 +10,15 @@ const [root, shots] = process.argv.slice(2).map(p => resolve(p));
 if (!root || !shots) throw new Error('usage: node ci/web-smoke.mjs <web-out dir> <screenshot dir>');
 const snapshot = await readFile(new URL('./web-smoke-snapshot.json', import.meta.url), 'utf8');
 const slots = JSON.parse(snapshot).snapshot.slots;
-const { prompt, tools, initial: initialText, live: liveText } = JSON.parse(
+const { prompt, tools, initial: initialText, live: liveText, long } = JSON.parse(
     await readFile(new URL('./web-smoke-items.json', import.meta.url), 'utf8'),
 );
 const answer = (offset, text) => ({ offset, index: 0, body: { type: 'agent_text', text, answer: true } });
 const initialItems = [{ offset: 0, index: 0, body: { type: 'user_message', text: prompt, origin: 'terminal' } }, ...tools, answer(10, initialText)];
+const longAnswer = answer(15, [long.start,
+    ...Array.from({ length: long.repetitions }, (_, i) => `Абзац ${i + 1}. ${long.paragraph}`),
+    '```text\nnotes/index-v2.md -> notes/reading-position.md\n```', long.end,
+].join('\n\n'));
 const attachedFrames = ['1:redeem', '2:hello', '2:attach_frontend'];
 const sessionFrames = [...attachedFrames, '2:read_items', '2:watch'];
 const scenes = [
@@ -24,6 +28,8 @@ const scenes = [
     { name: 'mob-session', width: 390, height: 844, slot: 1, title: '[atlas] notebook · Навигация в заметках', request: 'Как сохранить место в длинной заметке?' },
     { name: 'mob-perm', width: 390, height: 844, slot: 2, title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок' },
 ];
+const longScene = { ...scenes.find(scene => scene.name === 'mob-session'), name: 'mob-long-answer', longAnswer: true };
+scenes.push(longScene);
 const TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'text/javascript',
@@ -60,6 +66,68 @@ const runs = [
     ] },
     { name: 'cpu', cpu: 'only', args: [] },
 ];
+
+async function capture(page, path, scene) {
+    await page.mouse.move(-10, -10);
+    await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.deepEqual(await page.evaluate(() => {
+        const canvas = document.querySelector('canvas[data-rune-canvas]');
+        return [innerWidth, innerHeight, devicePixelRatio, canvas.width, canvas.height];
+    }), [scene.width, scene.height, 1, scene.width, scene.height]);
+    const image = await page.screenshot({ path });
+    assert.deepEqual([image.readUInt32BE(16), image.readUInt32BE(20)], [scene.width, scene.height]);
+    return image;
+}
+
+async function checkLongAnswer(page, mirror, shot) {
+    await page.keyboard.press('Home');
+    const start = mirror.getByText(long.start, { exact: true });
+    const short = mirror.getByText(initialText, { exact: true });
+    await start.waitFor();
+    await short.waitFor();
+    const startBox = await start.boundingBox();
+    assert.ok(startBox?.width && startBox?.height, 'long answer has no start layout');
+
+    // Rune mirrors each scroll viewport with a clipped parent and a translated content layer.
+    // Use the short row as the outer scroll reference; a tall row must not introduce another one.
+    const selector = '[data-rune-scroll-content]';
+    const outer = await short.evaluateHandle((el, selector) => el.closest(selector), selector);
+    assert.ok(outer.asElement(), 'short answer has no conversation scroller');
+    assert.ok(await start.evaluate((el, { outer, selector }) => {
+        const view = outer.parentElement.getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        return el.closest(selector) === outer && rect.top >= view.top && rect.bottom <= view.bottom;
+    }, { outer, selector }), 'long answer must start fully visible inside the same conversation scroller');
+
+    const end = mirror.getByText(long.end, { exact: true });
+    await end.waitFor({ state: 'attached' });
+    assert.ok(await end.evaluate((el, { outer, selector }) => {
+        const view = outer.parentElement.getBoundingClientRect();
+        return el.closest(selector) === outer && el.getBoundingClientRect().top >= view.bottom;
+    }, { outer, selector }), 'end marker must start below the conversation viewport');
+    const beforeY = await outer.evaluate(el => new DOMMatrixReadOnly(el.style.transform || undefined).m42);
+    const before = await shot('-before');
+
+    await page.mouse.move(startBox.x + startBox.width / 2, startBox.y + startBox.height / 2);
+    await page.mouse.wheel(0, 5000);
+    await page.waitForFunction(({ outer, selector, marker, beforeY }) => {
+        const view = outer.parentElement?.getBoundingClientRect();
+        if (!view || new DOMMatrixReadOnly(outer.style.transform || undefined).m42 >= beforeY) return false;
+        return Array.from(outer.querySelectorAll('p')).some(el => {
+            if (el.textContent !== marker || el.closest(selector) !== outer) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.height > 0 && rect.top >= view.top && rect.bottom <= view.bottom;
+        });
+    }, { outer, selector, marker: long.end, beforeY });
+    // The geometry uses the mirror. The PNG pair is for visual inspection of the rasterized marker.
+    const after = await shot('-after');
+    assert.ok(!before.equals(after), 'canvas did not change after scrolling to the end marker');
+    await outer.dispose();
+    await mirror.getByText(liveText, { exact: true }).waitFor();
+}
 
 try {
     for (const run of runs) for (const scene of scenes) {
@@ -115,7 +183,7 @@ try {
                             assert.ok(msg.agent == null && msg.at.dir === 'before' && msg.at.to == null);
                             assert.ok(Number.isSafeInteger(msg.req) && msg.req > 0);
                             socket.send(JSON.stringify({ v: 1, type: 'items', req: msg.req,
-                                page: { from: 0, to: 20, items: initialItems } }));
+                                page: { from: 0, to: 20, items: scene.longAnswer ? [...initialItems, longAnswer] : initialItems } }));
                         } else if (msg.type === 'watch') {
                             assert.equal(msg.session, session);
                             assert.equal(msg.from, 20);
@@ -159,21 +227,18 @@ try {
             if (scene.slot) {
                 await click(mirror.getByRole('treeitem', { name: scene.title, exact: true }));
                 await footer.waitFor();
-                await mirror.getByText(initialText, { exact: true }).waitFor();
-                await mirror.getByText(liveText, { exact: true }).waitFor();
+                const live = mirror.getByText(liveText, { exact: true });
+                if (scene.longAnswer) {
+                    await mirror.getByText(long.start, { exact: true }).or(live).first().waitFor();
+                } else {
+                    await mirror.getByText(initialText, { exact: true }).waitFor();
+                    await live.waitFor();
+                }
                 await mirror.getByText(scene.request, { exact: true }).waitFor();
             }
-            await page.mouse.move(-10, -10);
-            await page.evaluate(async () => {
-                await document.fonts.ready;
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-            });
-            assert.deepEqual(await page.evaluate(() => {
-                const canvas = document.querySelector('canvas[data-rune-canvas]');
-                return [innerWidth, innerHeight, devicePixelRatio, canvas.width, canvas.height];
-            }), [scene.width, scene.height, 1, scene.width, scene.height]);
-            const image = await page.screenshot({ path: resolve(shots, `${run.name}-${scene.name}.png`) });
-            assert.deepEqual([image.readUInt32BE(16), image.readUInt32BE(20)], [scene.width, scene.height]);
+            const shot = (suffix = '') => capture(page, resolve(shots, `${run.name}-${scene.name}${suffix}.png`), scene);
+            if (scene.longAnswer) await checkLongAnswer(page, mirror, shot);
+            else await shot();
             if (scene.slot) {
                 await click(mirror.getByRole('button', { name: scene.width < 760 ? 'Назад' : 'Fleet', exact: true }));
                 await footer.waitFor({ state: 'detached' });

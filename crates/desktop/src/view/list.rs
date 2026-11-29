@@ -28,7 +28,7 @@ fn text_block(s: &State, key: String, content: El, long: bool, t: &Tokens) -> El
         return content;
     }
     col()
-        .key(key)
+        .key(key.clone())
         .w_full()
         .h(LONG_HEIGHT)
         .scroll(ScrollSpec {
@@ -37,7 +37,7 @@ fn text_block(s: &State, key: String, content: El, long: bool, t: &Tokens) -> El
         .focusable(true)
         .tab_index(-1)
         .focus_ring(2.0, -1.0, t.accent)
-        .on_key(keys::message)
+        .on_key(move |s: &mut State, ev, tx| keys::message(s, ev, tx, &key))
         .child(content)
         .scroll_bar(&s.kit)
 }
@@ -266,7 +266,9 @@ fn message(s: &State, i: usize) -> El {
                         .focusable(true)
                         .tab_index(-1)
                         .focus_ring(2.0, -1.0, t.accent)
-                        .on_key(keys::message)
+                        .on_key(|s: &mut State, ev, tx| {
+                            keys::message(s, ev, tx, "edit-diff/scroll-scroll-area/scroll")
+                        })
                         .child(diff),
                 );
             }

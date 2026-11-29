@@ -169,15 +169,19 @@ pub(super) fn panel(s: &State, t: &Tokens, compact: bool) -> El {
             t.panel
         })
         .border(1.0, t.line)
-        .on_key(keys::details)
         .child(text("Детали сессии").font(type_::TITLE).color(t.text));
     if compact {
-        panel = panel.child(super::shell::action(
-            "details-close",
-            "Закрыть детали",
-            t,
-            keys::close_details,
-        ));
+        panel = panel
+            .label("Детали сессии")
+            .modal_tx(false, keys::close_details)
+            .child(super::shell::action(
+                "details-close",
+                "Закрыть детали",
+                t,
+                keys::close_details,
+            ));
+    } else {
+        panel = panel.on_key(keys::global);
     }
     panel.child(
         col()

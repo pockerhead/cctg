@@ -302,11 +302,25 @@ fn entirely_by_keyboard() {
     assert!(has(&rt, "↳ Explore crate") && has(&rt, "⇣ nested nested-f"));
     key(&mut rt, Key::Enter);
     assert!(focused(&rt, "conversation"));
-    items(
+    let req = request(&wire, PARENT, None);
+    frame(
         &mut rt,
-        request(&wire, PARENT, None),
-        transcript::claude::items(PARENT_LOG),
-        100_000,
+        HubFrontMsg::Items {
+            req,
+            page: ItemPage {
+                from: 20,
+                to: 100_000,
+                more: true,
+                items: transcript::claude::items(PARENT_LOG)
+                    .into_iter()
+                    .map(|item| Item {
+                        offset: item.offset + 20,
+                        ..item
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        },
     );
     assert!(has(&rt, "All 27 tests pass"));
     assert!(find(&rt, "tool-out").is_none());
@@ -319,20 +333,36 @@ fn entirely_by_keyboard() {
     typed(&mut rt, "k");
     typed(&mut rt, "k");
     key(&mut rt, Key::Enter);
-    let child_items = transcript::claude::items(CHILD_LOG);
-    let cctg_client_core::ChildBody::Report(report) = cctg_client_core::child_body(&child_items)
-    else {
-        panic!("expected handback")
-    };
+    let mut child_items = transcript::claude::items(CHILD_LOG);
+    let handback = child_items
+        .iter_mut()
+        .find_map(|item| match &mut item.body {
+            ItemBody::ToolCall { name, input, .. } if name == "SubagentHandback" => {
+                input.get_mut("message")
+            }
+            _ => None,
+        })
+        .expect("fixture has a handback");
+    *handback = json!(format!("{}\n\n{}", handback.as_str().unwrap(), tall_text()));
     items(
         &mut rt,
         request(&wire, PARENT, Some(AGENT)),
         child_items,
         50_000,
     );
-    let first_line = report.lines().find(|l| !l.trim().is_empty()).unwrap();
+    wire.drain();
     assert!(find(&rt, "child-report").is_some());
-    assert!(has(&rt, first_line));
+    assert!(has(&rt, START_MARKER));
+    key(&mut rt, Key::Right);
+    assert!(focused(&rt, "child-report-scroll"));
+    for input in [Key::Home, Key::PageDown, Key::Enter] {
+        key(&mut rt, input);
+        assert!(focused(&rt, "child-report-scroll"));
+        assert!(find(&rt, "child-report").is_some());
+        assert!(wire.drain().is_empty());
+    }
+    key(&mut rt, Key::Escape);
+    assert!(focused(&rt, "conversation"));
     key(&mut rt, Key::Tab);
     assert!(focused(&rt, "dock-test-question"));
     assert!(has(&rt, "Confirm sample change"));
@@ -514,6 +544,17 @@ fn narrow_routes_and_details_are_keyboard_accessible() {
     settle(&mut rt);
     key(&mut rt, Key::Enter);
     assert!(focused(&rt, "details-close") && find(&rt, "details-panel").is_some());
+    key(&mut rt, Key::Tab);
+    assert!(focused(&rt, "details-close"));
+    press(
+        &mut rt,
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert!(focused(&rt, "details-close"));
     key(&mut rt, Key::Escape);
     assert!(focused(&rt, "details-trigger") && find(&rt, "details-panel").is_none());
     rt.update(|_, tx| tx.focus("back-fleet", true));
@@ -663,6 +704,42 @@ fn short_read_only_dock_keeps_feed_and_reconciles_focus() {
 }
 
 #[test]
+fn resnapshot_prefers_the_next_surviving_dock_card() {
+    let (mut rt, wire) = runtime((390.0, 844.0));
+    join(&mut rt, &wire);
+    let original: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../ci/web-smoke-snapshot.json")).unwrap();
+    let install = |rt: &mut Ui, seq: u64, keys: &[&str]| {
+        let mut snapshot = original.clone();
+        snapshot["snapshot"]["cursor"]["seq"] = json!(seq);
+        let template = &original["snapshot"]["interactions"][1];
+        snapshot["snapshot"]["interactions"] = json!(
+            keys.iter()
+                .map(|key| {
+                    let mut card = template.clone();
+                    card["key"] = json!(key);
+                    card
+                })
+                .collect::<Vec<_>>()
+        );
+        event(rt, LinkEvent::Frame(serde_json::to_vec(&snapshot).unwrap()));
+    };
+    install(&mut rt, 1, &["A", "B", "C", "D", "E"]);
+    open(&mut rt, 2);
+    command(&mut rt, "к запросам");
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, "dock-B"));
+    install(&mut rt, 2, &["C", "D", "E"]);
+    assert!(focused(&rt, "dock-C"));
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, "dock-D"));
+    install(&mut rt, 3, &["B", "C"]);
+    assert!(focused(&rt, "dock-C"));
+    install(&mut rt, 4, &["A"]);
+    assert!(focused(&rt, "conversation"));
+}
+
+#[test]
 fn diff_and_markdown_use_the_kit_renderers() {
     let (mut rt, wire) = runtime((1280.0, 880.0));
     join(&mut rt, &wire);
@@ -688,12 +765,24 @@ fn diff_and_markdown_use_the_kit_renderers() {
             cut: false,
         },
     };
-    items(
+    let req = request(&wire, PARENT, None);
+    frame(
         &mut rt,
-        request(&wire, PARENT, None),
-        vec![call, answer(20, format!("```rust\n{code}\n```"))],
-        40,
+        HubFrontMsg::Items {
+            req,
+            page: ItemPage {
+                from: 20,
+                to: 60,
+                more: true,
+                items: vec![
+                    Item { offset: 20, ..call },
+                    answer(40, format!("```rust\n{code}\n```")),
+                ],
+                ..Default::default()
+            },
+        },
     );
+    wire.drain();
     assert!(has(&rt, code));
     assert!(!rune_kit::syntax::highlight(Some("rust"), code).is_empty());
     typed(&mut rt, "k");
@@ -701,6 +790,26 @@ fn diff_and_markdown_use_the_kit_renderers() {
     key(&mut rt, Key::Enter);
     assert!(find(&rt, "edit-diff").is_some());
     assert!(has(&rt, "test.rs"));
+    key(&mut rt, Key::Right);
+    assert!(focused(&rt, "diff-focus"));
+    key(&mut rt, Key::Home);
+    assert!(
+        wire.drain().is_empty(),
+        "nested Home must not load older history"
+    );
+    for input in [Key::PageDown, Key::Enter] {
+        key(&mut rt, input);
+        assert!(focused(&rt, "diff-focus") && find(&rt, "edit-diff").is_some());
+    }
+    key(&mut rt, Key::Left);
+    assert!(focused(&rt, "conversation"));
+    key(&mut rt, Key::Home);
+    assert!(
+        wire.drain()
+            .iter()
+            .any(|sent| matches!(sent, Sent::Frame(bytes)
+        if matches!(decode_up(bytes), Ok(FrontMsg::ReadItems { .. }))))
+    );
 }
 
 const START_MARKER: &str = "Start of the tall message";

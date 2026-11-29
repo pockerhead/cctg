@@ -162,14 +162,6 @@ pub(crate) fn close_details(s: &mut State, tx: &mut Tx) {
     tx.focus("details-trigger", true);
 }
 
-pub(crate) fn details(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.details_open && s.layout != Layout::Wide && is(ev, tx, "escape") {
-        close_details(s, tx);
-        return true;
-    }
-    global(s, ev, tx)
-}
-
 fn request_keys(s: &State) -> Vec<String> {
     match s.route {
         Route::Fleet => dashboard::priority(s)
@@ -180,29 +172,33 @@ fn request_keys(s: &State) -> Vec<String> {
     }
 }
 
-pub(crate) fn request_location(s: &State, tx: &Tx) -> Option<(usize, String)> {
+pub(crate) fn request_location(s: &State, tx: &Tx) -> Option<(usize, Vec<String>)> {
     let focused = tx.focused()?;
     if !focused.starts_with("dock-") && !focused.starts_with("priority-") {
         return None;
     }
-    request_keys(s)
-        .into_iter()
-        .enumerate()
-        .find(|(_, key)| focused == key)
+    let keys = request_keys(s);
+    let index = keys.iter().position(|key| focused == key)?;
+    Some((index, keys))
 }
 
-pub(crate) fn reconcile_requests(s: &mut State, tx: &mut Tx, prior: Option<(usize, String)>) {
-    let Some((index, key)) = prior else {
+pub(crate) fn reconcile_requests(s: &mut State, tx: &mut Tx, prior: Option<(usize, Vec<String>)>) {
+    let Some((index, previous)) = prior else {
         return;
     };
-    if tx.focused() != Some(&key) {
+    let key = &previous[index];
+    if tx.focused() != Some(key) {
         return;
     }
     let cards = request_keys(s);
-    if cards.contains(&key) {
+    if cards.contains(key) {
         return;
     }
-    if let Some(next) = cards.get(index).or_else(|| cards.last()) {
+    let neighbor = previous[index + 1..]
+        .iter()
+        .chain(previous[..index].iter().rev())
+        .find(|next| cards.contains(next));
+    if let Some(next) = neighbor {
         tx.focus(next, true);
         tx.scroll_into_view(next.clone());
     } else {
@@ -512,24 +508,31 @@ pub fn feed(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     global(s, ev, tx)
 }
 
-pub fn message(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub fn message(s: &mut State, ev: &KeyEvent, tx: &mut Tx, scroll: &str) -> bool {
     if is(ev, tx, "escape") || is(ev, tx, "left") {
         tx.focus(FEED, true);
         return true;
     }
-    if let Some(delta) = step(ev, tx)
-        && !s.g_pending
-        && let Some(key) = tx.focused()
-    {
-        let key = if key == "diff-focus" {
-            "edit-diff/scroll-scroll-area/scroll"
-        } else {
-            key
-        };
-        tx.scroll_page(key.to_string(), delta as i32);
+    if is(ev, tx, "home") {
+        tx.scroll_to_instant(scroll, 0.0, 0.0);
         return true;
     }
-    global(s, ev, tx)
+    if is(ev, tx, "end") {
+        tx.scroll_to_bottom_instant(scroll);
+        return true;
+    }
+    if is(ev, tx, "pageup") || is(ev, tx, "pagedown") {
+        tx.scroll_page(scroll, if is(ev, tx, "pageup") { -1 } else { 1 });
+        return true;
+    }
+    if let Some(delta) = step(ev, tx)
+        && !s.g_pending
+    {
+        tx.scroll_page(scroll, delta as i32);
+        return true;
+    }
+    // These keys act on the conversation cursor only while reading the outer feed.
+    is(ev, tx, "enter") || is(ev, tx, "right") || global(s, ev, tx)
 }
 
 pub fn dock(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
