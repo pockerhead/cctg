@@ -23,7 +23,7 @@ use cctg::hub::config::Allowlist;
 use cctg::hub::groups::KnownGroups;
 use cctg::hub::ingress::{bind, serve_agents};
 use cctg::hub::offset::OffsetStore;
-use cctg::hub::registry::RegistryStore;
+use cctg::hub::registry::{ICON_ALIVE, RegistryStore};
 use cctg::hub::scheduler::{BucketConfig, Delivery, Limits, Op, Outbox, Outcome, Transport};
 use cctg::hub::slots::{Control, Options, Owners, Slots};
 use cctg::hub::updates::{self, Routed, UpdateSource};
@@ -115,6 +115,8 @@ struct Telegram {
     ops: Mutex<Vec<Op>>,
     next_message: Mutex<HashMap<Chat, i64>>,
     next_topic: Mutex<HashMap<Chat, i64>>,
+    /// The icon each topic shows now: thread id -> `icon_custom_emoji_id`.
+    icons: Mutex<HashMap<i64, Option<String>>>,
 }
 
 fn buttons(markup: Option<&Value>) -> Vec<(String, String)> {
@@ -152,15 +154,36 @@ impl Transport for Telegram {
             }))
         };
         match op {
-            Op::CreateTopic { name, .. } => {
+            Op::CreateTopic {
+                name,
+                icon_custom_emoji_id,
+                ..
+            } => {
                 let mut next = self.next_topic.lock().unwrap();
                 let id = next.entry(chat).or_insert(100);
                 *id += 1;
+                self.icons
+                    .lock()
+                    .unwrap()
+                    .insert(*id, icon_custom_emoji_id.clone());
                 Ok(Outcome::Topic(ForumTopic {
                     message_thread_id: *id,
                     name: name.clone(),
                     icon_custom_emoji_id: None,
                 }))
+            }
+            Op::EditTopic {
+                thread_id,
+                icon_custom_emoji_id,
+                ..
+            } => {
+                if let Some(icon) = icon_custom_emoji_id {
+                    self.icons
+                        .lock()
+                        .unwrap()
+                        .insert(*thread_id, Some(icon.clone()));
+                }
+                Ok(Outcome::Done)
             }
             Op::Send {
                 thread_id,
@@ -616,6 +639,22 @@ impl Agent {
             .await;
     }
 
+    /// A barrier through the actor: a reply rides the same link behind
+    /// everything this connection sent before it, so once the fake shows
+    /// the reply in a topic, the actor has processed those frames too.
+    async fn barrier(&mut self, hub: &Hub, tag: &str) {
+        self.send(AgentMsg::Reply { text: tag.into() }).await;
+        hub.until(tag, |telegram| {
+            telegram
+                .shown
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|shown| shown.text == tag)
+        })
+        .await;
+    }
+
     async fn sandbox_answer(
         &mut self,
         request_id: u64,
@@ -678,10 +717,18 @@ async fn switch(hub: &Hub, agents: &mut Agents, on: bool, note: &str) {
     assert!(row(&menu, PRESSED_SLOT).contains(pending), "{}", menu.text);
     let (update_id, release, folder) = agents.pressed.update().await;
     assert_eq!((release, folder.as_deref()), (None, Some(FOLDER)));
-    for other in [&mut agents.inside, &mut agents.neighbour] {
+    for (name, other) in [
+        ("inside", &mut agents.inside),
+        ("neighbour", &mut agents.neighbour),
+    ] {
         let (id, release, folder) = other.update().await;
         assert_eq!((release, folder.as_deref()), (None, Some(FOLDER)));
         other.update_answer(id, UpdateOutcome::UpToDate).await;
+        // The next switch skips a session whose quiet ask is still
+        // unanswered, and the late answer only clears that ask without
+        // asking again: the answer must reach the actor before the next
+        // press, or no second `update` ever comes.
+        other.barrier(hub, &format!("barrier-{name}-{on}")).await;
     }
     for agent in [&mut agents.old, &mut agents.elsewhere] {
         agent.never("no quiet restart", is_update).await;
@@ -734,7 +781,56 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
         topics == 5 && telegram.menu().is_some()
     })
     .await;
-    hub.press("menu:s:0").await;
+    // The actor takes hooks, agent registers and topic answers from separate
+    // queues, so the press below can be handled before registers and topic
+    // answers that were queued earlier: the menu then renders rows without
+    // their sandbox control, and no later render brings it (only a press or
+    // a sandbox answer edits the menu). Wait for both preconditions of the
+    // control in every row. The live icon of a topic is sent only once its
+    // agent is bound, but a topic created for an already bound agent carries
+    // the icon from the start, so it does not prove the topic is recorded;
+    // a message into a topic (its status) is queued only after the creation
+    // answer was processed and the topic id recorded.
+    hub.until("every topic shows its session live", |telegram| {
+        let icons = telegram.icons.lock().unwrap();
+        icons.len() == 5
+            && icons
+                .values()
+                .all(|icon| icon.as_deref() == Some(ICON_ALIVE))
+    })
+    .await;
+    hub.until("every topic recorded", |telegram| {
+        let topics: Vec<i64> = telegram.icons.lock().unwrap().keys().copied().collect();
+        let ops = telegram.ops.lock().unwrap();
+        topics.iter().all(|thread| {
+            ops.iter().any(|op| match op {
+                Op::Send {
+                    chat,
+                    thread_id: Some(thread_id),
+                    ..
+                } => *chat == owner_chat() && thread_id == thread,
+                Op::Stream {
+                    chat, thread_id, ..
+                } => *chat == owner_chat() && thread_id == thread,
+                _ => false,
+            })
+        })
+    })
+    .await;
+    // A press on a menu the actor has not recorded as the owner's current
+    // one yet is answered "устарело" and edits nothing; the fake shows the
+    // menu before that. The Pin is queued right after the id is recorded,
+    // so wait for it; the empty answer then proves the press landed.
+    hub.until("the owner's menu is current", |telegram| {
+        let Some(menu) = telegram.menu() else {
+            return false;
+        };
+        telegram.ops.lock().unwrap().iter().any(|op| {
+            matches!(op, Op::Pin { chat, message_id } if *chat == owner_chat() && *message_id == menu.id)
+        })
+    })
+    .await;
+    assert_eq!(hub.press("menu:s:0").await, None);
     // Rows can be rendered before the actor has bound the agents and refreshed
     // their controls. A callback answer also does not wait for the menu edit.
     let enable = format!("menu:sb:0:{PRESSED_SLOT}");
@@ -805,28 +901,38 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
     )
     .await;
     hub.press("menu:s:0").await;
+    // The press's answer overtakes the menu edit (the callback rides the
+    // chat-less outbox queue), and the pending render shows the same 🔒
+    // button as the settled one: wait for the pending text to be gone, not
+    // only for the button.
     let menu = hub
-        .menu_until("off again", |menu| has_button(menu, PRESSED_SLOT, "🔒"))
+        .menu_until("off again", |menu| {
+            has_button(menu, PRESSED_SLOT, "🔒") && !row(menu, PRESSED_SLOT).contains("сэндбокс")
+        })
         .await;
-    assert!(
-        !row(&menu, PRESSED_SLOT).contains("сэндбокс"),
-        "{}",
-        menu.text
-    );
     assert!(!menu.text.contains("перезапуск"), "{}", menu.text);
+    // The neighbour and old-client presses below go through the buttons
+    // the menu shows.
+    let neighbour_on = format!("menu:sb:0:{NEIGHBOUR_SLOT}");
+    let old_on = format!("menu:sb:0:{OLD_SLOT}");
+    for data in [&neighbour_on, &old_on] {
+        assert!(
+            menu.buttons.iter().any(|(_, button)| button == data),
+            "{data}: {:?}",
+            menu.buttons
+        );
+    }
 
     // The old agent cannot switch: told so, nothing sent.
     assert_eq!(
-        hub.press(&format!("menu:sb:0:{OLD_SLOT}")).await.as_deref(),
+        hub.press(&old_on).await.as_deref(),
         Some("Этот клиент старше обновлений из Telegram: перезапустите сессию вручную")
     );
     agents.old.never("an old agent", is_sandbox_set).await;
 
     // A refusal: its reason under the row, no restart anywhere.
     assert_eq!(
-        hub.press(&format!("menu:sb:0:{NEIGHBOUR_SLOT}"))
-            .await
-            .as_deref(),
+        hub.press(&neighbour_on).await.as_deref(),
         Some("Проверяю устройство…")
     );
     let (request_id, true) = agents.neighbour.sandbox_set().await else {
