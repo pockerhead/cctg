@@ -4,8 +4,10 @@ use crate::{
     view_prefs::{Position, Restore, View, ViewPrefs},
 };
 use cctg_client_core::{
-    Client, ClientConfig, Command, Detail, FeedKey, Host, LinkError, LinkEvent, Phase, Row, RowId,
-    SlotNode, Store, Transport, parse_link,
+    Client, ClientConfig, Command, Detail, FeedKey, Host, LinkError, LinkEvent, OpKind, OpView,
+    Phase, Row, RowId, SlotNode, Store, Transport, parse_link,
+    proto::{CAP_ACTIONS, QuestionReply},
+    protocol_fleet::{Answer, Behavior, InteractionKey, InteractionState, Question},
 };
 use rune::{Live, ScrollPos, Tx, edit::TextEdit, prefs::Prefs, time};
 use rune_kit::{
@@ -42,6 +44,74 @@ pub enum Route {
     Session,
 }
 
+/// The local draft of one `AskUserQuestion` card (TASK-107); the
+/// authoritative state stays the fleet event.
+#[derive(Default)]
+pub(crate) struct QuestionDraft {
+    pub answers: Vec<DraftAnswer>,
+}
+
+pub(crate) struct DraftAnswer {
+    pub picked: Vec<usize>,
+    pub other: TextEdit,
+}
+
+impl Default for DraftAnswer {
+    fn default() -> Self {
+        Self {
+            picked: Vec::new(),
+            other: TextEdit::new(""),
+        }
+    }
+}
+
+impl QuestionDraft {
+    fn new(questions: usize) -> Self {
+        Self {
+            answers: (0..questions).map(|_| DraftAnswer::default()).collect(),
+        }
+    }
+
+    /// Every question answered by the hub's rules (`answer_all`).
+    pub(crate) fn valid(&self, questions: &[Question]) -> bool {
+        self.answers.len() == questions.len()
+            && self
+                .answers
+                .iter()
+                .zip(questions)
+                .all(|(answer, question)| answer.valid(question))
+    }
+
+    pub(crate) fn answers(&self) -> Vec<Answer> {
+        self.answers.iter().map(DraftAnswer::to_answer).collect()
+    }
+}
+
+impl DraftAnswer {
+    fn text(&self) -> Option<String> {
+        let text = self.other.text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// Single-select: exactly one option or own text; multi-select: any
+    /// options and/or own text, at least one of the two.
+    pub(crate) fn valid(&self, question: &Question) -> bool {
+        let text = self.text().is_some();
+        if question.multi_select {
+            !self.picked.is_empty() || text
+        } else {
+            (self.picked.len() == 1 && !text) || (self.picked.is_empty() && text)
+        }
+    }
+
+    pub(crate) fn to_answer(&self) -> Answer {
+        Answer {
+            options: self.picked.clone(),
+            text: self.text(),
+        }
+    }
+}
+
 pub struct State {
     pub client: Client<Box<dyn Transport>, Box<dyn Store>>,
     pub detail: Detail,
@@ -72,6 +142,8 @@ pub struct State {
     pub(crate) join_draft: TextEdit,
     pub(crate) name_draft: TextEdit,
     pub(crate) ws_draft: TextEdit,
+    pub(crate) composer: TextEdit,
+    pub(crate) questions: HashMap<String, QuestionDraft>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) ws_edited: bool,
     pub(crate) form_error: Option<&'static str>,
@@ -129,10 +201,12 @@ impl State {
         let prefs = ViewPrefs::new(prefs);
         let detail = prefs.detail();
         let cold_restore = prefs.restore();
-        let rng = time::system_now()
+        let mut rng = time::system_now()
             .duration_since(time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64)
             .max(1);
+        // One draw seeds the client's op ids (TASK-107) on native and wasm.
+        let op_seed = xorshift(&mut rng);
         Self {
             client: Client::new(
                 transport,
@@ -146,6 +220,7 @@ impl State {
                 option_env!("CCTG_BUILD_ID")
                     .unwrap_or(env!("CARGO_PKG_VERSION"))
                     .into(),
+                op_seed,
                 0,
             ),
             detail,
@@ -180,6 +255,8 @@ impl State {
             },
             name_draft: TextEdit::new(driver::default_name()),
             ws_draft: TextEdit::new(driver::page_ws().unwrap_or_default()),
+            composer: TextEdit::new(""),
+            questions: HashMap::new(),
             #[cfg(target_arch = "wasm32")]
             ws_edited: false,
             form_error: None,
@@ -212,10 +289,7 @@ impl State {
     }
 
     fn jitter(&mut self) -> u32 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng as u32
+        xorshift(&mut self.rng) as u32
     }
 
     fn wake(&self, tx: &mut Tx) {
@@ -241,6 +315,27 @@ impl State {
         if fleet_changed {
             keys::reconcile_entries(self, tx, prior);
             keys::reconcile_requests(self, tx, requests);
+            // A draft lives while its card is open (TASK-107).
+            let fleet = self.client.fleet();
+            let open: Vec<(String, usize)> = fleet
+                .interactions
+                .values()
+                .filter(|i| i.state == InteractionState::Open)
+                .filter_map(|i| match &i.body {
+                    cctg_client_core::protocol_fleet::Body::Question { questions, .. } => {
+                        Some((i.key.0.clone(), questions.len()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let open_keys: HashSet<&str> = open.iter().map(|(key, _)| key.as_str()).collect();
+            self.questions
+                .retain(|key, _| open_keys.contains(key.as_str()));
+            for (key, count) in open {
+                self.questions
+                    .entry(key)
+                    .or_insert_with(|| QuestionDraft::new(count));
+            }
         }
         self.refresh_rows(tx);
         self.wake(tx);
@@ -355,6 +450,82 @@ impl State {
             .flat_map(|h| &h.folders)
             .flat_map(|f| &f.slots)
             .find(|slot| slot.slot == id)
+    }
+
+    /// The hub takes actions from this client (TASK-107); an old hub
+    /// stays read-only.
+    pub(crate) fn actions_capable(&self) -> bool {
+        matches!(self.client.phase(), Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_ACTIONS))
+    }
+
+    /// The session the composer writes to: the open slot's live root.
+    pub(crate) fn composer_session(&self) -> Option<String> {
+        if !self.actions_capable() {
+            return None;
+        }
+        let slot = self.selected.and_then(|id| self.slot(id))?;
+        let root = fleet::root(self.client.fleet(), slot)?;
+        (!root.ended).then(|| root.id.clone())
+    }
+
+    pub(crate) fn send_prompt(&mut self, tx: &mut Tx) {
+        let Some(session) = self.composer_session() else {
+            return;
+        };
+        let text = self.composer.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.composer.clear();
+        self.command(Command::Submit { session, text }, tx);
+    }
+
+    pub(crate) fn decide(&mut self, key: InteractionKey, behavior: Behavior, tx: &mut Tx) {
+        self.command(Command::Decide { key, behavior }, tx);
+    }
+
+    pub(crate) fn answer_terminal(&mut self, key: InteractionKey, tx: &mut Tx) {
+        self.command(
+            Command::Answer {
+                key,
+                reply: QuestionReply::Terminal,
+            },
+            tx,
+        );
+    }
+
+    pub(crate) fn answer_questions(&mut self, key: InteractionKey, tx: &mut Tx) {
+        let Some(draft) = self.questions.get(&key.0) else {
+            return;
+        };
+        let reply = QuestionReply::Answers(draft.answers());
+        self.command(Command::Answer { key, reply }, tx);
+    }
+
+    /// The draft of one question card, created on the first touch.
+    pub(crate) fn question_draft(
+        &mut self,
+        key: &InteractionKey,
+        count: usize,
+    ) -> &mut QuestionDraft {
+        let draft = self
+            .questions
+            .entry(key.0.clone())
+            .or_insert_with(|| QuestionDraft::new(count));
+        if draft.answers.len() < count {
+            draft.answers.resize_with(count, DraftAnswer::default);
+        }
+        draft
+    }
+
+    /// The newest outbox entry of a kind, for the feedback line of a card
+    /// or the composer.
+    pub(crate) fn latest_op(&self, matches: impl Fn(&OpKind) -> bool) -> Option<OpView> {
+        self.client
+            .outbox()
+            .into_iter()
+            .rev()
+            .find(|op| matches(&op.kind))
     }
 
     fn reconcile_selection(&mut self, tx: &mut Tx) {
@@ -759,6 +930,13 @@ fn row_key_segment(value: &str) -> String {
         .replace('%', "%25")
         .replace('/', "%2F")
         .replace(':', "%3A")
+}
+
+fn xorshift(rng: &mut u64) -> u64 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    *rng
 }
 
 pub(crate) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {

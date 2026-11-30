@@ -576,6 +576,8 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         watches: slots.watches(),
         live: slots.live_pages(),
         counters: slots.item_counters(),
+        // TASK-107: prompts, permission decisions and question answers.
+        actions: slots.action_asks(),
     };
     slots.fetch_files(api.clone());
     // TASK-085: voice messages to text, when the helper and its model are

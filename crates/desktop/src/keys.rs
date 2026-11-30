@@ -60,6 +60,7 @@ pub const ANSWER_START: &str = "answer-start";
 pub const ANSWER_END: &str = "answer-end";
 pub const DOCK: &str = "dock";
 pub const JOIN: &str = "join-link";
+pub const COMPOSER: &str = "composer";
 
 pub fn slot_key(id: u32) -> String {
     format!("slot-{id}")
@@ -94,6 +95,9 @@ pub fn commands(s: &State) -> Vec<ComboboxOption> {
             ..ComboboxOption::new("feed", "Перейти к ленте")
         });
     }
+    if s.composer_session().is_some() {
+        options.push(ComboboxOption::new("write", "Написать в сессию"));
+    }
     if fleet::dock_requests(s).next().is_some() {
         options.push(ComboboxOption::new("requests", "Перейти к запросам"));
     }
@@ -112,6 +116,10 @@ pub fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         "sessions" => return focus(s, Region::Tree, tx),
         "feed" => return focus(s, Region::Feed, tx),
         "requests" => return focus(s, Region::Dock, tx),
+        "write" => {
+            s.set_route(Route::Session, Region::Dock);
+            return tx.focus(COMPOSER, true);
+        }
         "join" => {
             s.suspend_feed();
             s.editing_join = true;
@@ -304,6 +312,16 @@ pub fn cancel_join(s: &mut State, tx: &mut Tx) {
     focus(s, s.region, tx);
 }
 
+/// Keys of the prompt composer: escape leaves it, enter submits through
+/// the input's own `on_submit`.
+pub fn composer(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if is(ev, tx, "escape") {
+        focus(s, Region::Feed, tx);
+        return true;
+    }
+    false
+}
+
 pub fn join(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.editing_join && is(ev, tx, "escape") {
         cancel_join(s, tx);
@@ -324,7 +342,7 @@ pub fn global(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if tx.focused() == Some(SEARCH) {
+    if tx.focused() == Some(SEARCH) || tx.focused() == Some(COMPOSER) {
         s.g_pending = false;
         return false;
     }

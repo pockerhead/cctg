@@ -30,6 +30,7 @@ use super::chat::{MessageKey, Place};
 use super::registry::cut;
 use super::updates::NAME_LIMIT;
 use crate::channel::is_request_id;
+use crate::fleet::Via;
 use crate::wire::{Behavior, PermissionRequest};
 
 /// Prompts remembered at a time. A full book forgets the oldest finished
@@ -213,6 +214,9 @@ pub struct Prompt {
     /// The team member whose press fixed the answer (TASK-036); `None`
     /// outside a team.
     pub decided_by: Option<String>,
+    /// Where the fixing press came from (TASK-107): Telegram's button or a
+    /// frontend.
+    pub decided_via: Via,
     /// Of the request, for the neutral fleet view (TASK-099).
     pub tool_name: String,
     pub description: String,
@@ -244,6 +248,7 @@ impl Prompt {
             hook: false,
             opened: Instant::now(),
             decided_by: None,
+            decided_via: Via::Telegram,
             tool_name: request.tool_name.clone(),
             description: request.description.clone(),
             input_preview: request.input_preview.clone(),

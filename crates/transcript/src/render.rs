@@ -209,7 +209,7 @@ pub(crate) fn slash_command(text: &str) -> Option<String> {
     })
 }
 
-fn channel_body(text: &str) -> Option<&str> {
+pub(crate) fn channel_body(text: &str) -> Option<&str> {
     let inner = text.strip_prefix("<channel")?.strip_suffix("</channel>")?;
     let first = inner.chars().next()?;
     if first != '>' && !first.is_whitespace() {

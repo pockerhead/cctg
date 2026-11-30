@@ -28,7 +28,7 @@ use super::status::Activity;
 use crate::fleet::{
     Answer, Behavior, Body, Child, ChildKind, Compacting, Cursor, Event, InteractionKey,
     InteractionState, InteractionView, MetricsView, Question, QuestionOption, Resync, SessionKind,
-    SessionView, SlotPhase, SlotView, Snapshot, ToolRun, Via,
+    SessionView, SlotPhase, SlotView, Snapshot, ToolRun,
 };
 use crate::wire;
 
@@ -268,6 +268,31 @@ fn behavior(behavior: wire::Behavior) -> Behavior {
     }
 }
 
+/// Which book an interaction key names (the `p`/`q` of its format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionKind {
+    Prompt,
+    Question,
+}
+
+/// The book key and epoch of an interaction key of this hub run
+/// (`p<n>.<epoch:016x>` or `q<n>.<epoch:016x>`, the format of [`project`]);
+/// `None` for anything else (TASK-107: a frontend's `decide`/`answer`).
+pub fn parse_key(key: &InteractionKey) -> Option<(InteractionKind, u64, u64)> {
+    let (kind, rest) = match key.0.as_bytes().first()? {
+        b'p' => (InteractionKind::Prompt, &key.0[1..]),
+        b'q' => (InteractionKind::Question, &key.0[1..]),
+        _ => return None,
+    };
+    let (n, epoch) = rest.split_once('.')?;
+    let digits = !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit());
+    let hex = epoch.len() == 16 && epoch.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !digits || !hex {
+        return None;
+    }
+    Some((kind, n.parse().ok()?, u64::from_str_radix(epoch, 16).ok()?))
+}
+
 fn prompt_state(prompt: &Prompt) -> InteractionState {
     match prompt.state {
         permissions::State::Open => InteractionState::Open,
@@ -276,12 +301,12 @@ fn prompt_state(prompt: &Prompt) -> InteractionState {
         } => InteractionState::Selected {
             behavior: behavior(chosen),
             by: prompt.decided_by.clone(),
-            via: Via::Telegram,
+            via: prompt.decided_via.clone(),
         },
         permissions::State::Decided(chosen) => InteractionState::Decided {
             behavior: Some(behavior(chosen)),
             by: prompt.decided_by.clone(),
-            via: Via::Telegram,
+            via: prompt.decided_via.clone(),
         },
         permissions::State::Closed => InteractionState::Closed,
         permissions::State::Expired => InteractionState::Expired,
@@ -771,6 +796,7 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::Via;
     use crate::hub::chat::{Chat, PrivateChat};
     use crate::hub::registry::{Block, SubagentEntry};
     use crate::wire::{AskedOption, AskedQuestion, HookEvent, HookPost, PermissionRequest};
@@ -968,6 +994,33 @@ mod tests {
     }
 
     #[test]
+    fn interaction_keys_parse_back() {
+        let key = |text: &str| InteractionKey(text.to_owned());
+        assert_eq!(
+            parse_key(&key(&format!("p12.{EPOCH:016x}"))),
+            Some((InteractionKind::Prompt, 12, EPOCH))
+        );
+        assert_eq!(
+            parse_key(&key(&format!("q0.{EPOCH:016x}"))),
+            Some((InteractionKind::Question, 0, EPOCH))
+        );
+        for bad in [
+            "",
+            "p",
+            "p1",
+            "p1.",
+            "p.0000000000000001",
+            "p-1.0000000000000001",
+            "p1.1",
+            "p1.000000000000000g",
+            "x1.0000000000000001",
+            "p1.0000000000000001extra",
+        ] {
+            assert_eq!(parse_key(&key(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn archived_slot_is_removed() {
         let mut world = World::default();
         let slot = world.start(A, r"C:\Work\One");
@@ -1058,6 +1111,47 @@ mod tests {
                     behavior: Some(Behavior::Allow),
                     by: Some("Anna".into()),
                     via: Via::Telegram,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prompt_decided_from_a_frontend_projects_its_via() {
+        let mut world = World::default();
+        world.start(A, r"C:\Work\One");
+        let key = world.prompt(A, "abcde");
+        if let Some(prompt) = world.prompts.get_mut(key) {
+            prompt.decided_via = Via::Frontend {
+                frontend: "f1".into(),
+            };
+        }
+        let got = prompt_states(
+            &mut world,
+            key,
+            &[
+                permissions::State::Selected {
+                    behavior: wire::Behavior::Allow,
+                    verdict_id: 9,
+                },
+                permissions::State::Decided(wire::Behavior::Allow),
+            ],
+        );
+        let via = Via::Frontend {
+            frontend: "f1".into(),
+        };
+        assert_eq!(
+            states(&got),
+            vec![
+                InteractionState::Selected {
+                    behavior: Behavior::Allow,
+                    by: None,
+                    via: via.clone(),
+                },
+                InteractionState::Decided {
+                    behavior: Some(Behavior::Allow),
+                    by: None,
+                    via,
                 },
             ]
         );

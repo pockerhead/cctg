@@ -63,8 +63,7 @@ fn valid(fleet: &Fleet, slot: &SlotNode, i: &InteractionView) -> bool {
     if fleet.awaiting_snapshot
         || slot.state == SlotPhase::Dead
         || i.slot != slot.slot
-        || i.state != InteractionState::Open
-        || matches!(&i.body, Body::Question { questions, step, .. } if questions.get(*step).is_none())
+        || matches!(&i.body, Body::Question { questions, step, .. } if i.state == InteractionState::Open && questions.get(*step).is_none())
     {
         return false;
     }
@@ -87,7 +86,7 @@ pub(crate) fn requests<'a>(
     fleet
         .interactions
         .values()
-        .filter(move |i| valid(fleet, slot, i))
+        .filter(move |i| i.state == InteractionState::Open && valid(fleet, slot, i))
 }
 
 pub(crate) fn dock_requests(s: &State) -> impl Iterator<Item = &InteractionView> {
@@ -100,6 +99,28 @@ pub(crate) fn dock_requests(s: &State) -> impl Iterator<Item = &InteractionView>
                     key.agent.is_none()
                         && (slot.session.as_ref() == Some(&key.session) || i.session == key.session)
                 })
+            })
+        })
+}
+
+/// Answered permissions of the open session (TASK-107): the compact
+/// "who answered" lines under the open cards.
+pub(crate) fn settled_requests(s: &State) -> impl Iterator<Item = &InteractionView> {
+    s.selected
+        .and_then(|id| s.slot(id))
+        .into_iter()
+        .flat_map(move |slot| {
+            let fleet = s.client.fleet();
+            fleet.interactions.values().filter(move |i| {
+                matches!(
+                    i.state,
+                    InteractionState::Selected { .. } | InteractionState::Decided { .. }
+                ) && valid(fleet, slot, i)
+                    && s.open.as_ref().is_some_and(|key| {
+                        key.agent.is_none()
+                            && (slot.session.as_ref() == Some(&key.session)
+                                || i.session == key.session)
+                    })
             })
         })
 }

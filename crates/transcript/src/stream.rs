@@ -6,7 +6,10 @@
 //! thinking, cut short. The final answer of a turn is not part of it: the hub
 //! sends it from the `Stop` hook. Calls of cctg's own `reply` tool are not
 //! shown. Telegram messages taken into work are reported by their place
-//! (`group` or `private`) and `message_id`, never by their text. A `!` command typed in the terminal
+//! (`group` or `private`) and `message_id`, never by their text; input a
+//! frontend sent (a cctg channel tag with `origin="frontend"` and no
+//! `message_id`, TASK-107) shows as a prompt with the tag's body. A `!`
+//! command typed in the terminal
 //! shows as a prompt `! command`, and its output, like the output of a local
 //! slash command (`/cost`, `/model`), as a short code block (TASK-043).
 
@@ -101,8 +104,8 @@ pub fn stream_events(line: &str) -> Vec<StreamEvent> {
     if line.is_empty() {
         return Vec::new();
     }
-    if let Some((place, message_id)) = queued_channel(line) {
-        return vec![StreamEvent::Channel { place, message_id }];
+    if let Some(event) = queued_channel(line) {
+        return vec![event];
     }
     if let Some(event) = local_command(line) {
         return event.into_iter().collect();
@@ -121,6 +124,8 @@ pub fn stream_events(line: &str) -> Vec<StreamEvent> {
             (Role::User, Block::Text(text)) if turn.is_meta => {
                 if let Some((place, message_id)) = channel_message(text) {
                     events.push(StreamEvent::Channel { place, message_id });
+                } else if let Some(body) = frontend_channel(text) {
+                    events.push(StreamEvent::Prompt(body.to_owned()));
                 }
             }
             (Role::User, Block::Text(text)) => {
@@ -354,14 +359,37 @@ fn cut(text: &str, limit: usize) -> String {
 /// A channel message queued while a turn ran reaches Claude as a
 /// `queued_command` attachment (the shape Claude Code uses for other queued
 /// prompts; not yet seen for a channel message).
-fn queued_channel(line: &str) -> Option<(ChannelPlace, i64)> {
+fn queued_channel(line: &str) -> Option<StreamEvent> {
     let record: RawAttachmentRecord = serde_json::from_str(line).ok()?;
     if record.kind != "attachment"
         || record.attachment.get("type").and_then(Value::as_str) != Some("queued_command")
     {
         return None;
     }
-    channel_message(record.attachment.get("prompt")?.as_str()?)
+    let prompt = record.attachment.get("prompt")?.as_str()?;
+    if let Some((place, message_id)) = channel_message(prompt) {
+        return Some(StreamEvent::Channel { place, message_id });
+    }
+    frontend_channel(prompt).map(|body| StreamEvent::Prompt(body.to_owned()))
+}
+
+/// The body of a `<channel source="cctg" origin="frontend" ...>` tag with
+/// no `message_id`: input a frontend sent (TASK-107), shown as a prompt. A
+/// Telegram message always carries an id and never counts; the hub's own
+/// message_id-less records (the restart continuation of TASK-047) have no
+/// `origin` and give nothing, as does another channel server's tag.
+fn frontend_channel(text: &str) -> Option<&str> {
+    if channel_attribute(text, "source")? != SOURCE {
+        return None;
+    }
+    if channel_attribute(text, "origin")? != "frontend" {
+        return None;
+    }
+    if channel_attribute(text, "message_id").is_some() {
+        return None;
+    }
+    let body = render::channel_body(text)?;
+    (!body.is_empty()).then_some(body)
 }
 
 /// `place` and `message_id` of a `<channel source="cctg" ...>` opening tag,

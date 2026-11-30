@@ -51,12 +51,30 @@
 //!   after a pause; on `unavailable`, `unsupported` after the next fleet event
 //!   of that session; on `unknown`, `not_live`, `too_many` never.
 //!
-//! Roadmap step 8 (no code yet): input from a frontend goes to the agent as
-//! the agent wire's `inbound` with meta `origin=frontend`,
-//! `frontend=<id>`, `from_name=<name>` and no `message_id`; the Telegram
-//! stream shows such a channel tag as a `> prompt` with its author in a
-//! shared topic. [`fleet::Via::Frontend`] and [`InputOrigin`] are in the
-//! frames already.
+//! Actions (TASK-107, capability [`CAP_ACTIONS`]): a client sends `submit`
+//! (a prompt or a harness `/`/`!` command; the hub classifies), `decide` (a
+//! permission allow/deny) and `answer` (an `AskUserQuestion` reply or "to
+//! the terminal"). Every action carries a client-generated op id and is
+//! answered with one `action_ack{op, outcome}`; the hub dedups by
+//! `(frontend record, op)` and replays the recorded outcome to a repeated
+//! op, so sending is at-least-once and the effect exactly-once.
+//! - `Accepted` means "handed to the agent link queue", never proof of
+//!   delivery. `Typed` means a console command reached the session's
+//!   terminal. `Refused` carries the exact notice the topic would get.
+//!   `Unknown` means the outcome was lost (a hub restart, an expired ask).
+//! - Retry: after a link reconnect resend unacked ops with the same op id;
+//!   after `resync{restarted}` never resend (the dedup book died with the
+//!   hub's epoch) — show the op as unknown.
+//! - Mirror: the hub never posts a client prompt or command to the topic
+//!   itself; the transcript stream renders the session's channel record as
+//!   a `> prompt`, exactly once. A Telegram message always carries a
+//!   `message_id`, a frontend one never does.
+//! - The cap advertises, it does not gate: action frames are answered
+//!   whether or not the client announced `actions` (as with `read_items`).
+//!
+//! A prompt reaches the agent as the agent wire's `inbound` with meta
+//! `origin=frontend`, `frontend=<id>`, `from_name=<name>` in a team and no
+//! `message_id`.
 
 use std::fmt;
 
@@ -79,10 +97,11 @@ pub const CAP_FLEET: &str = "fleet";
 pub const CAP_DEVICES: &str = "devices";
 pub const CAP_PULSE: &str = "pulse";
 pub const CAP_ITEMS: &str = "items";
+pub const CAP_ACTIONS: &str = "actions";
 
 /// The longest type name an [`FrameError::UnknownType`] keeps, in bytes.
 const TYPE_ECHO: usize = 64;
-const UP_KINDS: [&str; 7] = [
+const UP_KINDS: [&str; 10] = [
     "attach_frontend",
     "ping",
     "pong",
@@ -90,6 +109,9 @@ const UP_KINDS: [&str; 7] = [
     "read_items",
     "watch",
     "unwatch",
+    "submit",
+    "decide",
+    "answer",
 ];
 
 /// A client frame. `Debug` never prints a join code.
@@ -134,6 +156,27 @@ pub enum FrontMsg {
     Unwatch {
         session: String,
     },
+    /// A prompt or a harness `/`/`!` command for the current session of a
+    /// slot (capability [`CAP_ACTIONS`]); the hub classifies. Answered with
+    /// `action_ack` of the same `op`.
+    Submit {
+        op: u64,
+        session: String,
+        text: String,
+    },
+    /// Allow or deny a permission prompt; `key` is the interaction key of
+    /// the fleet view.
+    Decide {
+        op: u64,
+        key: fleet::InteractionKey,
+        behavior: fleet::Behavior,
+    },
+    /// Answer an `AskUserQuestion`, or pass it to the terminal dialog.
+    Answer {
+        op: u64,
+        key: fleet::InteractionKey,
+        reply: QuestionReply,
+    },
 }
 
 impl fmt::Debug for FrontMsg {
@@ -175,6 +218,22 @@ impl fmt::Debug for FrontMsg {
             Self::Unwatch { session } => {
                 f.debug_struct("Unwatch").field("session", session).finish()
             }
+            Self::Submit { op, session, .. } => f
+                .debug_struct("Submit")
+                .field("op", op)
+                .field("session", session)
+                .finish_non_exhaustive(),
+            Self::Decide { op, key, behavior } => f
+                .debug_struct("Decide")
+                .field("op", op)
+                .field("key", key)
+                .field("behavior", behavior)
+                .finish(),
+            Self::Answer { op, key, .. } => f
+                .debug_struct("Answer")
+                .field("op", op)
+                .field("key", key)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -186,6 +245,84 @@ pub struct ClientInfo {
     pub name: String,
     #[serde(default)]
     pub build: String,
+}
+
+/// The answer to an `AskUserQuestion` from a frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionReply {
+    /// Picked options and/or own text, one answer per question.
+    Answers(Vec<fleet::Answer>),
+    /// No decision: the terminal dialog opens.
+    Terminal,
+}
+
+/// What the hub did with a `submit`, `decide` or `answer`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    /// Handed to the agent link queue (never proof of delivery).
+    Accepted,
+    /// A console command was typed into the session's terminal; `panel`
+    /// names the statusline panel when the terminal showed one.
+    Typed {
+        #[serde(default)]
+        panel: Option<String>,
+    },
+    /// Not done; `notice` is the exact notice the topic would get.
+    Refused { kind: RefusalKind, notice: String },
+    /// The outcome was lost (a hub restart, an expired ask); never resent.
+    Unknown,
+}
+
+/// `panel` shows as presence only.
+impl fmt::Debug for ActionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Accepted => f.write_str("Accepted"),
+            Self::Typed { panel } => f
+                .debug_struct("Typed")
+                .field("panel", &panel.is_some())
+                .finish(),
+            Self::Refused { kind, notice } => f
+                .debug_struct("Refused")
+                .field("kind", kind)
+                .field("notice", notice)
+                .finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+/// Why an action was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalKind {
+    /// No live agent for the session.
+    Offline,
+    /// The slot's current session is another one (a successor took it), or
+    /// the interaction key's epoch is gone.
+    Stale,
+    /// Somebody answered first.
+    Decided,
+    /// The prompt or question is no longer open.
+    Expired,
+    /// The session waits on a permission or question.
+    Waiting,
+    /// A buffer or the dedup book is full.
+    Busy,
+    /// The session's agent has no console capability.
+    NoConsole,
+    /// Malformed text, key or answers.
+    Invalid,
+    /// A hub command (`/brief`, ...): type it in Telegram.
+    HubCommand,
+    /// The hub or the agent cannot do this.
+    Unsupported,
+    /// The terminal refused or the hand-off failed.
+    Failed,
+    #[serde(other)]
+    Other,
 }
 
 /// A hub frame. `Debug` never prints a secret.
@@ -248,6 +385,11 @@ pub enum HubFrontMsg {
     WatchEnded {
         session: String,
         why: ReadError,
+    },
+    /// The outcome of a `submit`, `decide` or `answer` with this op id.
+    ActionAck {
+        op: u64,
+        outcome: ActionOutcome,
     },
     /// Decoding only: a type this build does not know. The hub never sends it.
     #[serde(other)]
@@ -315,6 +457,11 @@ impl fmt::Debug for HubFrontMsg {
                 .debug_struct("WatchEnded")
                 .field("session", session)
                 .field("why", why)
+                .finish(),
+            Self::ActionAck { op, outcome } => f
+                .debug_struct("ActionAck")
+                .field("op", op)
+                .field("outcome", outcome)
                 .finish(),
             Self::Unknown => f.write_str("Unknown"),
         }

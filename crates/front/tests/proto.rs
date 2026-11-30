@@ -385,6 +385,9 @@ fn every_client_type_is_known() {
         "read_items",
         "watch",
         "unwatch",
+        "submit",
+        "decide",
+        "answer",
     ] {
         let frame = format!(r#"{{"v":1,"type":"{kind}"}}"#);
         assert!(
@@ -437,6 +440,168 @@ fn debug_of_a_page_shows_no_item_text() {
     );
     assert!(
         !shown.contains("hello") && shown.contains("items: 1"),
+        "{shown}"
+    );
+}
+
+// TASK-107: the action frames.
+
+fn action_up_frames() -> Vec<FrontMsg> {
+    vec![
+        FrontMsg::Submit {
+            op: 1,
+            session: "s-1".into(),
+            text: "deploy it".into(),
+        },
+        FrontMsg::Decide {
+            op: 2,
+            key: fleet::InteractionKey("p1.0000000000000009".into()),
+            behavior: fleet::Behavior::Allow,
+        },
+        FrontMsg::Answer {
+            op: 3,
+            key: fleet::InteractionKey("q2.0000000000000009".into()),
+            reply: proto::QuestionReply::Answers(vec![fleet::Answer {
+                options: vec![0, 2],
+                text: Some("and my own words".into()),
+            }]),
+        },
+        FrontMsg::Answer {
+            op: 4,
+            key: fleet::InteractionKey("q2.0000000000000009".into()),
+            reply: proto::QuestionReply::Terminal,
+        },
+    ]
+}
+
+fn action_hub_frames() -> Vec<HubFrontMsg> {
+    vec![
+        HubFrontMsg::ActionAck {
+            op: 1,
+            outcome: proto::ActionOutcome::Accepted,
+        },
+        HubFrontMsg::ActionAck {
+            op: 2,
+            outcome: proto::ActionOutcome::Typed {
+                panel: Some("Bash".into()),
+            },
+        },
+        HubFrontMsg::ActionAck {
+            op: 2,
+            outcome: proto::ActionOutcome::Typed { panel: None },
+        },
+        HubFrontMsg::ActionAck {
+            op: 3,
+            outcome: proto::ActionOutcome::Refused {
+                kind: proto::RefusalKind::Decided,
+                notice: "Уже решено".into(),
+            },
+        },
+        HubFrontMsg::ActionAck {
+            op: 4,
+            outcome: proto::ActionOutcome::Unknown,
+        },
+    ]
+}
+
+#[test]
+fn every_action_frame_round_trips() {
+    for frame in action_up_frames() {
+        assert_eq!(proto::decode_up(&proto::encode(&frame)), Ok(frame));
+    }
+    for frame in action_hub_frames() {
+        assert_eq!(proto::decode_hub(&proto::encode(&frame)), Ok(frame));
+    }
+}
+
+#[test]
+fn action_frames_have_their_wire_names() {
+    let submit = proto::encode(&FrontMsg::Submit {
+        op: 1,
+        session: "s".into(),
+        text: "x".into(),
+    });
+    let value: serde_json::Value = serde_json::from_slice(&submit).unwrap();
+    assert_eq!(value["type"], "submit");
+    assert_eq!(proto::CAP_ACTIONS, "actions");
+    let ack = proto::encode(&HubFrontMsg::ActionAck {
+        op: 1,
+        outcome: proto::ActionOutcome::Unknown,
+    });
+    let value: serde_json::Value = serde_json::from_slice(&ack).unwrap();
+    assert_eq!(value["type"], "action_ack");
+}
+
+/// A build before TASK-107 reads `action_ack` as [`HubFrontMsg::Unknown`]
+/// and keeps the link.
+#[test]
+fn an_old_build_reads_an_action_ack_as_unknown() {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum OldHubFrontMsg {
+        Ping,
+        #[serde(other)]
+        Unknown,
+    }
+    let ack = proto::encode(&HubFrontMsg::ActionAck {
+        op: 1,
+        outcome: proto::ActionOutcome::Accepted,
+    });
+    let value: serde_json::Value = serde_json::from_slice(&ack).unwrap();
+    assert!(matches!(
+        serde_json::from_value::<OldHubFrontMsg>(value).unwrap(),
+        OldHubFrontMsg::Unknown
+    ));
+}
+
+#[test]
+fn an_unknown_refusal_kind_is_other() {
+    assert_eq!(
+        proto::decode_hub(
+            br#"{"v":1,"type":"action_ack","op":7,"outcome":{"refused":{"kind":"meteor","notice":"n"}}}"#
+        ),
+        Ok(HubFrontMsg::ActionAck {
+            op: 7,
+            outcome: proto::ActionOutcome::Refused {
+                kind: proto::RefusalKind::Other,
+                notice: "n".into(),
+            },
+        })
+    );
+}
+
+#[test]
+fn debug_of_an_action_shows_no_text() {
+    let submit = FrontMsg::Submit {
+        op: 1,
+        session: "s-1".into(),
+        text: "SECRET-PROMPT".into(),
+    };
+    let shown = format!("{submit:?}");
+    assert!(
+        !shown.contains("SECRET-PROMPT") && shown.contains("s-1"),
+        "{shown}"
+    );
+    let ack = HubFrontMsg::ActionAck {
+        op: 2,
+        outcome: proto::ActionOutcome::Typed {
+            panel: Some("SECRET-PANEL".into()),
+        },
+    };
+    let shown = format!("{ack:?}");
+    assert!(!shown.contains("SECRET-PANEL"), "{shown}");
+    let answer = FrontMsg::Answer {
+        op: 3,
+        key: fleet::InteractionKey("q2.0000000000000009".into()),
+        reply: proto::QuestionReply::Answers(vec![fleet::Answer {
+            options: vec![0],
+            text: Some("SECRET-ANSWER".into()),
+        }]),
+    };
+    let shown = format!("{answer:?}");
+    assert!(
+        !shown.contains("SECRET-ANSWER") && shown.contains("q2."),
         "{shown}"
     );
 }

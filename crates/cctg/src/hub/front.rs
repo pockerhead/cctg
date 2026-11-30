@@ -29,6 +29,13 @@
 //! pages catches every watch up. The hub never watches again by itself after
 //! `watch_ended` (Resolved Q5).
 //!
+//! Actions (TASK-107, capability `actions`): `submit`, `decide` and `answer`
+//! go to the slots actor as [`ActionAsk`]s; it dedups by (record id, op) and
+//! answers each with `action_ack`. The link checks id shapes and text size
+//! (`error{malformed}`), re-checks the record is active before forwarding,
+//! and answers `unknown` when the hub does not take the ask. The cap
+//! advertises the plane; it does not gate it.
+//!
 //! Nothing here logs names, secrets, codes or frame texts: log lines carry
 //! the connection number, the peer, fixed text and a snapshot's size; never
 //! items, request numbers or whole session ids.
@@ -41,8 +48,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cctg_front::proto::{
-    self, Bye, CAP_DEVICES, CAP_FLEET, CAP_ITEMS, CAP_PULSE, DeviceView, ErrorCode, FrameError,
-    FrontMsg, HubFrontMsg, MAX_DOWN, MAX_UP, ReadError,
+    self, ActionOutcome, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_FLEET, CAP_ITEMS, CAP_PULSE,
+    DeviceView, ErrorCode, FrameError, FrontMsg, HubFrontMsg, MAX_DOWN, MAX_UP, ReadError,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -58,13 +65,14 @@ use tracing::{debug, info, warn};
 use super::chat::PrivateChat;
 use super::config::Allowlist;
 use super::devices::{Devices, Who};
-use super::fleet::{Attached, Feed, FeedItem, FeedStart, FleetAsk, Viewer};
+use super::fleet::{Attached, Feed, FeedItem, FeedStart, FleetAsk, Viewer, parse_key};
 use super::ingress::WRITE_TIMEOUT;
 use super::items::{
     self, Applied, ItemCounters, ItemsAsk, ItemsReply, LivePage, MAX_LINK_READS, MAX_WATCHES,
     Watch, Watches,
 };
 use super::people::NO_NAME;
+use super::slots::{Action, ActionAsk, MAX_SUBMIT_TEXT};
 use super::updates::Routed;
 use crate::fleet::{Cursor, Snapshot};
 use crate::tls::Stream;
@@ -91,6 +99,8 @@ pub struct Front {
     pub heartbeat: Heartbeat,
     /// TASK-102: item pages (`Slots::item_asks`).
     pub items: mpsc::Sender<ItemsAsk>,
+    /// TASK-107: frontend actions (`Slots::action_asks`).
+    pub actions: mpsc::Sender<ActionAsk>,
     /// The sessions the links watch (`Slots::watches`).
     pub watches: Watches,
     /// The pulse pages of watched sessions (`Slots::live_pages`).
@@ -416,6 +426,7 @@ pub async fn run_link(
             CAP_DEVICES.into(),
             CAP_PULSE.into(),
             CAP_ITEMS.into(),
+            CAP_ACTIONS.into(),
         ],
         frontend_id: id.clone(),
         display_name: display_name(&front, id, *owner),
@@ -451,6 +462,7 @@ async fn relay(
 ) {
     let conn = link.conn;
     let mut items = Transcripts::default();
+    let mut actions = Actions::default();
     let mut live_open = true;
     loop {
         let next_beat = link.liveness.next();
@@ -485,6 +497,39 @@ async fn relay(
                         Ok(FrontMsg::Unwatch { session }) => {
                             items.watches.remove(&session);
                             true
+                        }
+                        // TASK-107: the action plane. Ids and sizes are
+                        // checked here; the slots actor dedups by op and
+                        // answers with `action_ack`.
+                        Ok(FrontMsg::Submit { op, session, text }) => {
+                            if items::plain_session_id(&session) && text.len() <= MAX_SUBMIT_TEXT {
+                                actions
+                                    .act(front, who, op, Action::Submit { session, text }, &mut out)
+                                    .await;
+                                true
+                            } else {
+                                link.error(ErrorCode::Malformed, None).await
+                            }
+                        }
+                        Ok(FrontMsg::Decide { op, key, behavior }) => {
+                            if parse_key(&key).is_some() {
+                                actions
+                                    .act(front, who, op, Action::Decide { key, behavior }, &mut out)
+                                    .await;
+                                true
+                            } else {
+                                link.error(ErrorCode::Malformed, None).await
+                            }
+                        }
+                        Ok(FrontMsg::Answer { op, key, reply }) => {
+                            if parse_key(&key).is_some() {
+                                actions
+                                    .act(front, who, op, Action::Answer { key, reply }, &mut out)
+                                    .await;
+                                true
+                            } else {
+                                link.error(ErrorCode::Malformed, None).await
+                            }
                         }
                         Err(FrameError::UnknownType(kind)) => {
                             link.error(ErrorCode::UnknownType, Some(kind)).await
@@ -530,6 +575,15 @@ async fn relay(
                 // A task never panics; one aborted is of a link that ends.
                 if let Ok((origin, reply)) = done {
                     items.on_answer(front, origin, reply, &mut out).await;
+                }
+            }
+            Some(done) = actions.pending.join_next(), if !actions.pending.is_empty() => {
+                // A dropped reply (the actor went away) is `Unknown`.
+                if let Ok((op, reply)) = done {
+                    out.push(HubFrontMsg::ActionAck {
+                        op,
+                        outcome: reply.unwrap_or(ActionOutcome::Unknown),
+                    });
                 }
             }
             beat = wire::beat(next_beat) => match beat {
@@ -823,6 +877,64 @@ impl Transcripts {
     }
 }
 
+/// The action side of one link (TASK-107): asks to the slots actor in
+/// flight, each completing into an `action_ack` of its op.
+#[derive(Default)]
+struct Actions {
+    pending: JoinSet<(u64, Result<ActionOutcome, RecvError>)>,
+}
+
+impl Actions {
+    /// Hands an action to the slots actor; its ack completes from the
+    /// pending set, or at once when the hub does not take the ask. A record
+    /// revoked meanwhile acts never (the revoke watch ends the link).
+    async fn act(
+        &mut self,
+        front: &Front,
+        who: &Who,
+        op: u64,
+        action: Action,
+        out: &mut Vec<HubFrontMsg>,
+    ) {
+        let Who::Frontend { id, owner } = who else {
+            return;
+        };
+        if !front.devices.is_active(who) {
+            out.push(HubFrontMsg::ActionAck {
+                op,
+                outcome: ActionOutcome::Unknown,
+            });
+            return;
+        }
+        // The sender's name rides the action in a team hub only, like
+        // `from_name` of a topic message (TASK-036).
+        let by = front
+            .allowlist
+            .is_team()
+            .then(|| display_name(front, id, *owner));
+        let (reply, rx) = oneshot::channel();
+        let ask = ActionAsk {
+            frontend: id.clone(),
+            by,
+            op,
+            action,
+            reply,
+        };
+        let sent = matches!(
+            tokio::time::timeout(WRITE_TIMEOUT, front.actions.send(ask)).await,
+            Ok(Ok(()))
+        );
+        if sent {
+            self.pending.spawn(async move { (op, rx.await) });
+        } else {
+            out.push(HubFrontMsg::ActionAck {
+                op,
+                outcome: ActionOutcome::Unknown,
+            });
+        }
+    }
+}
+
 /// Every enrolled record, as the owner's devices tab shows them (TASK-101
 /// Q8); no owner ids.
 fn device_views(devices: &Devices) -> Vec<DeviceView> {
@@ -901,6 +1013,7 @@ mod tests {
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
             heartbeat: Heartbeat::default(),
             items: mpsc::channel(1).0,
+            actions: mpsc::channel(1).0,
             watches: Watches::default(),
             live: broadcast::channel(1).0,
             counters: ItemCounters::default(),
@@ -995,6 +1108,7 @@ mod tests {
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
             heartbeat: Heartbeat::default(),
             items: mpsc::channel(1).0,
+            actions: mpsc::channel(1).0,
             watches: Watches::default(),
             live: broadcast::channel(1).0,
             counters: ItemCounters::default(),
@@ -1546,5 +1660,204 @@ mod tests {
                 why: ReadError::Unavailable
             }
         );
+    }
+
+    // TASK-107: actions of one link.
+
+    use cctg_front::fleet::{Behavior, InteractionKey};
+
+    /// A relay whose action asks come out on `actions`; frames in on `up`,
+    /// out on `lines`. The link's record is enrolled (and revocable).
+    struct ActionsRig {
+        actions: mpsc::Receiver<ActionAsk>,
+        up: mpsc::Sender<Up>,
+        lines: Lines<TokioBufReader<DuplexStream>>,
+        devices: Devices,
+        id: String,
+        names: Names,
+        _events: broadcast::Sender<Arc<Envelope>>,
+        _dir: TempDir,
+    }
+
+    fn actions_rig(name: &str, team: bool) -> ActionsRig {
+        let dir = TempDir::new(name);
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+        let joined = devices
+            .join_as(&code, "desk", wire::Role::Frontend)
+            .unwrap();
+        let mut front = front(&devices, Bus::new(4, Instant::now()));
+        if team {
+            front.allowlist = [anna().expose(), 7_319_402_519].into_iter().collect();
+        }
+        let (actions, rx) = mpsc::channel(8);
+        front.actions = actions;
+        let names = front.names.clone();
+        let (events, rx_events) = broadcast::channel(4);
+        let feed = Feed::from_parts(Viewer::Owner, rx_events, 0);
+        let (client, hub) = tokio::io::duplex(1 << 20);
+        let mut link = Link {
+            conn: 1,
+            out: Out::Tcp(Box::new(hub)),
+            liveness: Liveness::new(Some(Heartbeat::default())),
+        };
+        let (up, mut up_rx) = mpsc::channel(16);
+        let who = Who::Frontend {
+            id: joined.id.clone(),
+            owner: anna(),
+        };
+        let mut changes = devices.subscribe();
+        let pages = front.live.subscribe();
+        tokio::spawn(async move {
+            relay(
+                &who,
+                feed,
+                pages,
+                &mut up_rx,
+                &mut link,
+                &front,
+                &mut changes,
+            )
+            .await;
+        });
+        ActionsRig {
+            actions: rx,
+            up,
+            lines: TokioBufReader::new(client).lines(),
+            devices,
+            id: joined.id,
+            names,
+            _events: events,
+            _dir: dir,
+        }
+    }
+
+    impl ActionsRig {
+        async fn send(&self, msg: FrontMsg) {
+            self.up.send(Up::Frame(proto::encode(&msg))).await.unwrap();
+        }
+
+        async fn frame(&mut self) -> HubFrontMsg {
+            next(&mut self.lines).await
+        }
+
+        async fn ask(&mut self) -> ActionAsk {
+            tokio::time::timeout(WAIT, self.actions.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    fn submit(op: u64) -> FrontMsg {
+        FrontMsg::Submit {
+            op,
+            session: S.into(),
+            text: "hi".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_action_is_forwarded_and_acked() {
+        let mut rig = actions_rig("front-actions", false);
+        rig.send(submit(7)).await;
+        let ask = rig.ask().await;
+        assert_eq!(ask.frontend, rig.id);
+        assert_eq!(ask.by, None, "no name outside a team");
+        assert_eq!(ask.op, 7);
+        let Action::Submit { session, text } = ask.action else {
+            panic!("a submit");
+        };
+        assert_eq!((session.as_str(), text.as_str()), (S, "hi"));
+        let _ = ask.reply.send(ActionOutcome::Accepted);
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::ActionAck {
+                op: 7,
+                outcome: ActionOutcome::Accepted
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_team_action_carries_the_display_name() {
+        let mut rig = actions_rig("front-actions-team", true);
+        rig.names.note(anna(), Some("Anna K"));
+        rig.send(submit(1)).await;
+        let ask = rig.ask().await;
+        assert_eq!(ask.by.as_deref(), Some("Anna K"));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_action_is_an_error_and_never_forwarded() {
+        let mut rig = actions_rig("front-actions-bad", false);
+        for msg in [
+            FrontMsg::Submit {
+                op: 1,
+                session: "../x".into(),
+                text: "hi".into(),
+            },
+            FrontMsg::Submit {
+                op: 2,
+                session: S.into(),
+                text: "x".repeat(MAX_SUBMIT_TEXT + 1),
+            },
+            FrontMsg::Decide {
+                op: 3,
+                key: InteractionKey("nope".into()),
+                behavior: Behavior::Allow,
+            },
+            FrontMsg::Answer {
+                op: 4,
+                key: InteractionKey("p1".into()),
+                reply: proto::QuestionReply::Terminal,
+            },
+        ] {
+            rig.send(msg).await;
+            assert_eq!(
+                rig.frame().await,
+                HubFrontMsg::Error {
+                    code: ErrorCode::Malformed,
+                    about: None
+                }
+            );
+        }
+        assert!(rig.actions.try_recv().is_err(), "nothing forwarded");
+    }
+
+    #[tokio::test]
+    async fn an_untaken_action_is_unknown() {
+        let mut rig = actions_rig("front-actions-closed", false);
+        // The actor is gone: the ask channel is closed.
+        drop(std::mem::replace(&mut rig.actions, mpsc::channel(1).1));
+        rig.send(submit(9)).await;
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::ActionAck {
+                op: 9,
+                outcome: ActionOutcome::Unknown
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_record_acts_never() {
+        let mut rig = actions_rig("front-actions-revoked", false);
+        assert!(rig.devices.revoke(&rig.id).is_some());
+        rig.send(submit(3)).await;
+        // The link answers `unknown` or is closed by the revoke watch; the
+        // action never reaches the actor.
+        match rig.frame().await {
+            HubFrontMsg::ActionAck {
+                op: 3,
+                outcome: ActionOutcome::Unknown,
+            }
+            | HubFrontMsg::Bye {
+                reason: Bye::Revoked,
+            } => {}
+            other => panic!("an ack or a bye, not {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rig.actions.try_recv().is_err(), "nothing forwarded");
     }
 }

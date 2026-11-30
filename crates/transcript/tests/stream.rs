@@ -108,6 +108,56 @@ fn only_cctg_channel_records_match_and_a_bom_line_still_counts() {
     );
 }
 
+/// TASK-107: a cctg channel tag with `origin="frontend"` and no
+/// `message_id` is input a frontend sent; it streams as a prompt with the
+/// tag's body, direct or queued. A Telegram message always carries an id
+/// and stays a reaction; another server's tag without an id still gives
+/// nothing.
+#[test]
+fn a_frontend_channel_record_streams_as_a_prompt() {
+    let record = |content: &str| {
+        format!(
+            "{{\"type\":\"user\",\"isMeta\":true,\"message\":{{\"role\":\"user\",\"content\":\"{content}\"}}}}"
+        )
+    };
+    assert_eq!(
+        stream_events(&record(
+            "<channel source=\\\"cctg\\\" origin=\\\"frontend\\\" frontend=\\\"f1\\\">Anna: deploy it</channel>"
+        )),
+        [StreamEvent::Prompt("Anna: deploy it".to_owned())]
+    );
+    // With an id it is a Telegram message: a reaction, never a prompt.
+    assert_eq!(
+        stream_events(&record(
+            "<channel source=\\\"cctg\\\" origin=\\\"frontend\\\" message_id=\\\"42\\\">hi</channel>"
+        )),
+        [StreamEvent::Channel {
+            place: ChannelPlace::Group,
+            message_id: 42,
+        }]
+    );
+    // Queued while a turn ran: the attachment's prompt.
+    let queued = "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"<channel source=\\\"cctg\\\" origin=\\\"frontend\\\">run the tests</channel>\",\"commandMode\":\"prompt\",\"origin\":{\"kind\":\"channel\"}}}";
+    assert_eq!(
+        stream_events(queued),
+        [StreamEvent::Prompt("run the tests".to_owned())]
+    );
+    // An empty body shows nothing, another server's tag as before.
+    assert!(stream_events(&record("<channel source=\\\"cctg\\\"></channel>")).is_empty());
+    assert!(stream_events(&record("<channel source=\\\"webhook\\\">x</channel>")).is_empty());
+}
+
+/// The hub's restart continuation (TASK-047) is a meta record too, but its
+/// tag has no `origin` and no `message_id`: it is the hub talking to the
+/// session, not the user, and must not stream as a prompt.
+#[test]
+fn a_restart_continuation_streams_nothing() {
+    let record = "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"<channel source=\\\"cctg\\\" place=\\\"group\\\" thread_id=\\\"100\\\">Клиент cctg обновлён, и сессия была перезапущена посреди работы.</channel>\"}}";
+    assert!(stream_events(record).is_empty());
+    let queued = "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"<channel source=\\\"cctg\\\" place=\\\"group\\\" thread_id=\\\"100\\\">Клиент cctg обновлён.</channel>\"}}";
+    assert!(stream_events(queued).is_empty());
+}
+
 #[test]
 fn a_partial_or_foreign_line_gives_nothing() {
     let whole = FINAL_ANSWER.lines().nth(2).unwrap();
