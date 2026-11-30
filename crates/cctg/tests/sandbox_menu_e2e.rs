@@ -761,9 +761,12 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
     // queues, so the press below can be handled before registers and topic
     // answers that were queued earlier: the menu then renders rows without
     // their sandbox control, and no later render brings it (only a press or
-    // a sandbox answer edits the menu). The live icon of a topic is sent
-    // only once its agent is bound and its topic is recorded, so wait for
-    // every topic to show it before pressing.
+    // a sandbox answer edits the menu). Wait for both preconditions of the
+    // control in every row. The live icon of a topic is sent only once its
+    // agent is bound, but a topic created for an already bound agent carries
+    // the icon from the start, so it does not prove the topic is recorded;
+    // a message into a topic (its status) is queued only after the creation
+    // answer was processed and the topic id recorded.
     hub.until("every topic shows its session live", |telegram| {
         let icons = telegram.icons.lock().unwrap();
         icons.len() == 5
@@ -772,7 +775,38 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
                 .all(|icon| icon.as_deref() == Some(ICON_ALIVE))
     })
     .await;
-    hub.press("menu:s:0").await;
+    hub.until("every topic recorded", |telegram| {
+        let topics: Vec<i64> = telegram.icons.lock().unwrap().keys().copied().collect();
+        let ops = telegram.ops.lock().unwrap();
+        topics.iter().all(|thread| {
+            ops.iter().any(|op| match op {
+                Op::Send {
+                    chat,
+                    thread_id: Some(thread_id),
+                    ..
+                } => *chat == owner_chat() && thread_id == thread,
+                Op::Stream {
+                    chat, thread_id, ..
+                } => *chat == owner_chat() && thread_id == thread,
+                _ => false,
+            })
+        })
+    })
+    .await;
+    // A press on a menu the actor has not recorded as the owner's current
+    // one yet is answered "устарело" and edits nothing; the fake shows the
+    // menu before that. The Pin is queued right after the id is recorded,
+    // so wait for it; the empty answer then proves the press landed.
+    hub.until("the owner's menu is current", |telegram| {
+        let Some(menu) = telegram.menu() else {
+            return false;
+        };
+        telegram.ops.lock().unwrap().iter().any(|op| {
+            matches!(op, Op::Pin { chat, message_id } if *chat == owner_chat() && *message_id == menu.id)
+        })
+    })
+    .await;
+    assert_eq!(hub.press("menu:s:0").await, None);
     // Rows can be rendered before the actor has bound the agents and refreshed
     // their controls. A callback answer also does not wait for the menu edit.
     let enable = format!("menu:sb:0:{PRESSED_SLOT}");
@@ -852,6 +886,13 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
         menu.text
     );
     assert!(!menu.text.contains("перезапуск"), "{}", menu.text);
+    // The neighbour press below goes through the button the menu shows.
+    let neighbour_on = format!("menu:sb:0:{NEIGHBOUR_SLOT}");
+    assert!(
+        menu.buttons.iter().any(|(_, data)| *data == neighbour_on),
+        "{:?}",
+        menu.buttons
+    );
 
     // The old agent cannot switch: told so, nothing sent.
     assert_eq!(
@@ -862,9 +903,7 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
 
     // A refusal: its reason under the row, no restart anywhere.
     assert_eq!(
-        hub.press(&format!("menu:sb:0:{NEIGHBOUR_SLOT}"))
-            .await
-            .as_deref(),
+        hub.press(&neighbour_on).await.as_deref(),
         Some("Проверяю устройство…")
     );
     let (request_id, true) = agents.neighbour.sandbox_set().await else {
