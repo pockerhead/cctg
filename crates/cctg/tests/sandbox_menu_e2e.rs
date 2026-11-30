@@ -877,14 +877,15 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
     )
     .await;
     hub.press("menu:s:0").await;
+    // The press's answer overtakes the menu edit (the callback rides the
+    // chat-less outbox queue), and the pending render shows the same 🔒
+    // button as the settled one: wait for the pending text to be gone, not
+    // only for the button.
     let menu = hub
-        .menu_until("off again", |menu| has_button(menu, PRESSED_SLOT, "🔒"))
+        .menu_until("off again", |menu| {
+            has_button(menu, PRESSED_SLOT, "🔒") && !row(menu, PRESSED_SLOT).contains("сэндбокс")
+        })
         .await;
-    assert!(
-        !row(&menu, PRESSED_SLOT).contains("сэндбокс"),
-        "{}",
-        menu.text
-    );
     assert!(!menu.text.contains("перезапуск"), "{}", menu.text);
     // The neighbour press below goes through the button the menu shows.
     let neighbour_on = format!("menu:sb:0:{NEIGHBOUR_SLOT}");
