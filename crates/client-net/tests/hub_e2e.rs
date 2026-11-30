@@ -364,6 +364,7 @@ impl Desk {
             },
             "test",
             "fixture".into(),
+            1,
             0,
         );
         Self {

@@ -1,8 +1,10 @@
+use std::collections::VecDeque;
+
 use crate::proto::{
-    self, Bye, CAP_DEVICES, CAP_FLEET, CAP_ITEMS, ClientInfo, ErrorCode, FrameError, FrontMsg,
-    HubFrontMsg, ReadError,
+    self, ActionOutcome, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_FLEET, CAP_ITEMS, ClientInfo,
+    ErrorCode, FrameError, FrontMsg, HubFrontMsg, QuestionReply, ReadError,
 };
-use crate::protocol_fleet::Event;
+use crate::protocol_fleet::{Behavior, Event, InteractionKey, Resync};
 use crate::{
     Down, Endpoint, FeedKey, Feeds, Fleet, Host, JoinError, JoinLink, LinkError, LinkEvent, Saved,
     Store, Target, Transport, check_ws, tree,
@@ -13,6 +15,9 @@ pub struct ClientConfig {
     pub backoff_base_ms: u64,
     pub backoff_cap_ms: u64,
     pub silence_ms: u64,
+    /// An action unacked this long shows as unknown (more than the hub's
+    /// 30 s `COMMAND_WAIT`, so a console command's ack still fits).
+    pub action_timeout_ms: u64,
 }
 impl Default for ClientConfig {
     fn default() -> Self {
@@ -20,6 +25,7 @@ impl Default for ClientConfig {
             backoff_base_ms: 1_000,
             backoff_cap_ms: 30_000,
             silence_ms: 90_000,
+            action_timeout_ms: 40_000,
         }
     }
 }
@@ -45,7 +51,65 @@ pub enum Command {
     Open(FeedKey),
     Close(FeedKey),
     Older(FeedKey),
+    /// A prompt or a harness `/`/`!` command for the session (TASK-107);
+    /// the hub classifies.
+    Submit {
+        session: String,
+        text: String,
+    },
+    /// Allow or deny a permission prompt.
+    Decide {
+        key: InteractionKey,
+        behavior: Behavior,
+    },
+    /// Answer an `AskUserQuestion`, or pass it to the terminal dialog.
+    Answer {
+        key: InteractionKey,
+        reply: QuestionReply,
+    },
 }
+
+/// What an outbox entry is, for the UI (the text of a submit is not kept).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpKind {
+    Submit { session: String },
+    Decide { key: InteractionKey },
+    Answer { key: InteractionKey },
+}
+
+/// The state of one action of the outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpState {
+    /// Sent, no ack yet; re-sent with the same op id on the next attach.
+    Sending,
+    /// No ack within `action_timeout_ms`: shown as unknown. Still unacked:
+    /// re-sent on the next attach, and a late ack settles it.
+    Unknown,
+    /// The hub's answer (`Unknown` after a hub restart): final, never
+    /// re-sent.
+    Acked(ActionOutcome),
+}
+
+/// One outbox entry as the UI sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpView {
+    pub op: u64,
+    pub kind: OpKind,
+    pub state: OpState,
+}
+
+/// One action waiting for its `action_ack`.
+struct PendingOp {
+    op: u64,
+    kind: OpKind,
+    frame: FrontMsg,
+    /// A `Sending` entry past this tick shows as [`OpState::Unknown`].
+    deadline: u64,
+    state: OpState,
+}
+
+/// The outbox bound; the oldest settled entries go first.
+const MAX_OUTBOX: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkFailure {
@@ -109,6 +173,8 @@ pub struct Client<T, S> {
     status: Status,
     fleet: Fleet,
     feeds: Feeds,
+    outbox: VecDeque<PendingOp>,
+    next_op: u64,
     attempt: u32,
     last_heard: u64,
     jitter: u32,
@@ -116,12 +182,15 @@ pub struct Client<T, S> {
 }
 
 impl<T: Transport, S: Store> Client<T, S> {
+    /// `seed` starts the op ids of this run (`seed`, `seed + 1`, ...), so
+    /// two installs sharing one frontend record do not collide.
     pub fn new(
         transport: T,
         store: S,
         config: ClientConfig,
         client_name: &'static str,
         build: String,
+        seed: u64,
         now_ms: u64,
     ) -> Self {
         let saved = store.load();
@@ -139,6 +208,8 @@ impl<T: Transport, S: Store> Client<T, S> {
             enrollment: None,
             fleet: Fleet::default(),
             feeds: Feeds::default(),
+            outbox: VecDeque::new(),
+            next_op: seed,
             attempt: 0,
             last_heard: now_ms,
             jitter: 0,
@@ -171,8 +242,26 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.rev
     }
 
+    /// The actions waiting for their ack and the recently settled ones.
+    pub fn outbox(&self) -> Vec<OpView> {
+        self.outbox
+            .iter()
+            .map(|entry| OpView {
+                op: entry.op,
+                kind: entry.kind.clone(),
+                state: entry.state.clone(),
+            })
+            .collect()
+    }
+
     pub fn next_wake(&self) -> Option<u64> {
-        match self.phase {
+        let ack = self
+            .outbox
+            .iter()
+            .filter(|entry| entry.state == OpState::Sending)
+            .map(|entry| entry.deadline)
+            .min();
+        let wake = match self.phase {
             Phase::Redeeming => self.enrollment_deadline(),
             Phase::Waiting { until, .. } => Some(until),
             Phase::Attaching => Some(self.last_heard.saturating_add(self.config.silence_ms)),
@@ -181,11 +270,22 @@ impl<T: Transport, S: Store> Client<T, S> {
                 Some(self.feeds.wake().map_or(silence, |at| at.min(silence)))
             }
             _ => None,
+        };
+        match (wake, ack) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (wake, ack) => wake.or(ack),
         }
     }
 
     pub fn on_tick(&mut self, now_ms: u64, jitter: u32) {
         self.jitter = jitter;
+        let mut changed = false;
+        for entry in &mut self.outbox {
+            if entry.state == OpState::Sending && now_ms >= entry.deadline {
+                entry.state = OpState::Unknown;
+                changed = true;
+            }
+        }
         match self.phase {
             Phase::Redeeming if self.enrollment_expired(now_ms) => {
                 self.join_failed(JoinError::Timeout);
@@ -200,7 +300,8 @@ impl<T: Transport, S: Store> Client<T, S> {
                 self.feeds.tick(now_ms);
                 self.pump();
             }
-            _ => return,
+            _ if !changed => return,
+            _ => {}
         }
         self.rev += 1;
     }
@@ -231,9 +332,58 @@ impl<T: Transport, S: Store> Client<T, S> {
                 }
             }
             Command::Older(key) => self.feeds.older(&key),
+            Command::Submit { session, text } => {
+                let kind = OpKind::Submit {
+                    session: session.clone(),
+                };
+                self.act(now_ms, kind, |op| FrontMsg::Submit { op, session, text });
+            }
+            Command::Decide { key, behavior } => {
+                let kind = OpKind::Decide { key: key.clone() };
+                self.act(now_ms, kind, |op| FrontMsg::Decide { op, key, behavior });
+            }
+            Command::Answer { key, reply } => {
+                let kind = OpKind::Answer { key: key.clone() };
+                self.act(now_ms, kind, |op| FrontMsg::Answer { op, key, reply });
+            }
         }
         self.pump();
         self.rev += 1;
+    }
+
+    /// Queues one action and sends it. Without the hub's `actions`
+    /// capability the command is a local no-op (`Unsupported`): an old hub
+    /// stays read-only.
+    fn act(&mut self, now_ms: u64, kind: OpKind, frame: impl FnOnce(u64) -> FrontMsg) {
+        if !matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_ACTIONS))
+        {
+            self.status.last_error = Some(ErrorCode::Unsupported);
+            return;
+        }
+        let op = self.next_op;
+        self.next_op = self.next_op.wrapping_add(1);
+        let frame = frame(op);
+        self.send(&frame);
+        self.outbox.push_back(PendingOp {
+            op,
+            kind,
+            frame,
+            deadline: now_ms.saturating_add(self.config.action_timeout_ms),
+            state: OpState::Sending,
+        });
+        while self.outbox.len() > MAX_OUTBOX {
+            let oldest = self
+                .outbox
+                .iter()
+                .position(|entry| matches!(entry.state, OpState::Acked(_)))
+                .or_else(|| {
+                    self.outbox
+                        .iter()
+                        .position(|entry| entry.state == OpState::Unknown)
+                })
+                .unwrap_or(0);
+            self.outbox.remove(oldest);
+        }
     }
 
     pub fn on_link(&mut self, event: LinkEvent, now_ms: u64) {
@@ -400,6 +550,20 @@ impl<T: Transport, S: Store> Client<T, S> {
                 self.status.last_error = None;
                 self.attempt = 0;
                 self.feeds.attached(&self.fleet);
+                // At-least-once: unacked actions go again with the same op
+                // id; the hub's dedup book makes them exactly-once.
+                let timeout = self.config.action_timeout_ms;
+                let mut again = Vec::new();
+                for entry in &mut self.outbox {
+                    if !matches!(entry.state, OpState::Acked(_)) {
+                        entry.state = OpState::Sending;
+                        entry.deadline = now.saturating_add(timeout);
+                        again.push(entry.frame.clone());
+                    }
+                }
+                for frame in again {
+                    self.send(&frame);
+                }
             }
             HubFrontMsg::Snapshot { snapshot, devices } => {
                 let previous = self.fleet.snapshot(snapshot, devices);
@@ -426,7 +590,18 @@ impl<T: Transport, S: Store> Client<T, S> {
                     self.feeds.fleet_changed(&self.fleet, &[&id]);
                 }
             }
-            HubFrontMsg::Resync { .. } => self.fleet.awaiting_snapshot = true,
+            HubFrontMsg::Resync { reason } => {
+                self.fleet.awaiting_snapshot = true;
+                if reason == Resync::Restarted {
+                    // The hub's dedup book died with its epoch: unacked
+                    // actions show as unknown and are never re-sent.
+                    for entry in &mut self.outbox {
+                        if !matches!(entry.state, OpState::Acked(_)) {
+                            entry.state = OpState::Acked(ActionOutcome::Unknown);
+                        }
+                    }
+                }
+            }
             HubFrontMsg::Devices { devices } => self.fleet.devices = devices,
             HubFrontMsg::Ping => {
                 self.send(&FrontMsg::Pong);
@@ -455,6 +630,14 @@ impl<T: Transport, S: Store> Client<T, S> {
             HubFrontMsg::ItemsFailed { req, why } => self.feeds.failed(req, why, wake),
             HubFrontMsg::Live { session, page } => self.feeds.live(session, page),
             HubFrontMsg::WatchEnded { session, why } => self.feeds.watch_ended(session, why, wake),
+            HubFrontMsg::ActionAck { op, outcome } => {
+                // An ack for an op not in the outbox (evicted, or a
+                // duplicate) is ignored; a late ack still settles a timed
+                // out entry.
+                if let Some(entry) = self.outbox.iter_mut().find(|entry| entry.op == op) {
+                    entry.state = OpState::Acked(outcome);
+                }
+            }
             _ => return false,
         }
         true
@@ -526,6 +709,7 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.enrollment = None;
         self.fleet = Fleet::default();
         self.feeds = self.feeds.empty_account();
+        self.outbox.clear();
         self.status = Status::default();
     }
 

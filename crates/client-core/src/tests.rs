@@ -1,9 +1,12 @@
 use super::*;
 use crate::item::{Item, ItemBody, ItemPage, PageAt};
-use crate::proto::{Bye, DeviceView, ErrorCode, FrontMsg, HubFrontMsg, ReadError, Role};
+use crate::proto::{
+    ActionOutcome, Bye, DeviceView, ErrorCode, FrontMsg, HubFrontMsg, QuestionReply, ReadError,
+    Role,
+};
 use crate::protocol_fleet::{
-    Child, ChildKind, Cursor, Event, Resync, SessionKind, SessionView, SlotPhase, SlotView,
-    Snapshot,
+    Behavior, Child, ChildKind, Cursor, Event, InteractionKey, Resync, SessionKind, SessionView,
+    SlotPhase, SlotView, Snapshot,
 };
 use crate::test_support::{FakeTransport, MemStore, Sent};
 
@@ -27,6 +30,9 @@ fn ws() -> Target {
 
 type Core = Client<FakeTransport, MemStore>;
 fn client(store: MemStore) -> (Core, FakeTransport) {
+    client_seeded(store, 1)
+}
+fn client_seeded(store: MemStore, seed: u64) -> (Core, FakeTransport) {
     let wire = FakeTransport::default();
     let core = Client::new(
         wire.clone(),
@@ -35,9 +41,11 @@ fn client(store: MemStore) -> (Core, FakeTransport) {
             backoff_base_ms: 10,
             backoff_cap_ms: 30,
             silence_ms: 100,
+            action_timeout_ms: 40,
         },
         "test",
         "fixture".into(),
+        seed,
         0,
     );
     (core, wire)
@@ -2013,4 +2021,204 @@ fn cache_budget_evicts_whole_lines_and_caches_rows() {
         &feed.rows(Detail::Brief),
         &feed.rows(Detail::Brief)
     ));
+}
+
+// ---------------------------------------------------------------- TASK-107: the action outbox
+
+fn attached_actions(core: &mut Core) {
+    frame(
+        core,
+        HubFrontMsg::Attached {
+            caps: vec!["items".into(), "actions".into()],
+            frontend_id: "0123abcd".into(),
+            display_name: "Tester".into(),
+        },
+    );
+}
+
+/// Attached with the `actions` capability, the snapshot settled.
+fn actions_online() -> (Core, FakeTransport) {
+    let (mut core, wire) = client(MemStore::with_saved(saved(tcp())));
+    core.on_link(LinkEvent::Up, 0);
+    attached_actions(&mut core);
+    snapshot(&mut core, vec![session(ID)]);
+    wire.drain();
+    (core, wire)
+}
+
+fn submit(text: &str) -> Command {
+    Command::Submit {
+        session: ID.into(),
+        text: text.into(),
+    }
+}
+
+#[test]
+fn an_action_is_sent_with_an_op_from_the_seed_and_acked() {
+    let (mut core, wire) = actions_online();
+    core.command(submit("hi"), 0, 0);
+    let sent = frames(&wire);
+    let [FrontMsg::Submit { op, session, text }] = sent.as_slice() else {
+        panic!("one submit, got {sent:?}");
+    };
+    assert_eq!((*op, session.as_str(), text.as_str()), (1, ID, "hi"));
+    assert_eq!(core.outbox().len(), 1);
+    assert_eq!(core.outbox()[0].state, OpState::Sending);
+    assert_eq!(core.outbox()[0].kind, OpKind::Submit { session: ID.into() });
+    frame(
+        &mut core,
+        HubFrontMsg::ActionAck {
+            op: 1,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    assert_eq!(
+        core.outbox()[0].state,
+        OpState::Acked(ActionOutcome::Accepted)
+    );
+    // Ops grow from the seed; decide and answer ride the same outbox.
+    core.command(
+        Command::Decide {
+            key: InteractionKey("p1.0000000000000003".into()),
+            behavior: Behavior::Allow,
+        },
+        0,
+        0,
+    );
+    core.command(
+        Command::Answer {
+            key: InteractionKey("q2.0000000000000003".into()),
+            reply: QuestionReply::Terminal,
+        },
+        0,
+        0,
+    );
+    let sent = frames(&wire);
+    let [
+        FrontMsg::Decide { op: 2, .. },
+        FrontMsg::Answer { op: 3, .. },
+    ] = sent.as_slice()
+    else {
+        panic!("decide then answer, got {sent:?}");
+    };
+    assert!(matches!(core.outbox()[1].kind, OpKind::Decide { .. }));
+    assert!(matches!(core.outbox()[2].kind, OpKind::Answer { .. }));
+}
+
+#[test]
+fn an_unacked_action_is_resent_with_the_same_op_after_a_reconnect() {
+    let (mut core, wire) = actions_online();
+    core.command(submit("hi"), 0, 0);
+    let first = frames(&wire);
+    core.on_link(LinkEvent::Down { why: Down::Closed }, 1);
+    core.command(Command::Reconnect, 2, 0);
+    wire.drain();
+    core.on_link(LinkEvent::Up, 2);
+    wire.drain();
+    attached_actions(&mut core);
+    assert_eq!(frames(&wire), first, "the same frame, op included");
+    assert_eq!(core.outbox()[0].state, OpState::Sending);
+    // The ack of either copy settles the one entry.
+    frame(
+        &mut core,
+        HubFrontMsg::ActionAck {
+            op: 1,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    frame(
+        &mut core,
+        HubFrontMsg::ActionAck {
+            op: 1,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    assert_eq!(
+        core.outbox()[0].state,
+        OpState::Acked(ActionOutcome::Accepted)
+    );
+}
+
+#[test]
+fn a_hub_restart_settles_unacked_actions_as_unknown_and_never_resends() {
+    let (mut core, wire) = actions_online();
+    core.command(submit("hi"), 0, 0);
+    frames(&wire);
+    frame(
+        &mut core,
+        HubFrontMsg::Resync {
+            reason: Resync::Restarted,
+        },
+    );
+    assert_eq!(
+        core.outbox()[0].state,
+        OpState::Acked(ActionOutcome::Unknown)
+    );
+    snapshot(&mut core, vec![session(ID)]);
+    core.command(Command::Reconnect, 2, 0);
+    wire.drain();
+    core.on_link(LinkEvent::Up, 2);
+    wire.drain();
+    attached_actions(&mut core);
+    assert!(frames(&wire).is_empty(), "a settled op is never re-sent");
+}
+
+#[test]
+fn a_timed_out_action_shows_unknown_and_a_late_ack_still_settles_it() {
+    let (mut core, wire) = actions_online();
+    core.command(submit("hi"), 10, 0);
+    frames(&wire);
+    // The op deadline (10 + 40) comes before the silence wake (100).
+    assert_eq!(core.next_wake(), Some(50));
+    core.on_tick(49, 0);
+    assert_eq!(core.outbox()[0].state, OpState::Sending);
+    core.on_tick(50, 0);
+    assert_eq!(core.outbox()[0].state, OpState::Unknown);
+    frame(
+        &mut core,
+        HubFrontMsg::ActionAck {
+            op: 1,
+            outcome: ActionOutcome::Refused {
+                kind: proto::RefusalKind::Busy,
+                notice: "busy".into(),
+            },
+        },
+    );
+    assert!(matches!(
+        &core.outbox()[0].state,
+        OpState::Acked(ActionOutcome::Refused { .. })
+    ));
+    // A reconnect re-sends only what is still unacked: nothing here.
+    core.command(Command::Reconnect, 60, 0);
+    wire.drain();
+    core.on_link(LinkEvent::Up, 60);
+    wire.drain();
+    attached_actions(&mut core);
+    assert!(frames(&wire).is_empty());
+}
+
+#[test]
+fn an_ack_for_an_unknown_op_is_ignored() {
+    let (mut core, wire) = actions_online();
+    core.command(submit("hi"), 0, 0);
+    frames(&wire);
+    frame(
+        &mut core,
+        HubFrontMsg::ActionAck {
+            op: 999,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    assert_eq!(core.outbox().len(), 1);
+    assert_eq!(core.outbox()[0].state, OpState::Sending);
+}
+
+#[test]
+fn without_the_actions_cap_an_action_is_a_local_no_op() {
+    // `online` attaches with the `items` cap only: an old hub.
+    let (mut core, wire) = online(vec![session(ID)]);
+    core.command(submit("hi"), 0, 0);
+    assert!(wire.drain().is_empty(), "nothing sent");
+    assert_eq!(core.status().last_error, Some(ErrorCode::Unsupported));
+    assert!(core.outbox().is_empty());
 }

@@ -1,10 +1,13 @@
 use cctg_client_core::{
     Detail, Down, LinkEvent, Phase,
     item::{Diff, Item, ItemBody, ItemPage, Origin, ToolKind},
-    proto::{CAP_FLEET, CAP_ITEMS, FrontMsg, HubFrontMsg, decode_up, encode},
+    proto::{
+        ActionOutcome, CAP_ACTIONS, CAP_FLEET, CAP_ITEMS, FrontMsg, HubFrontMsg, RefusalKind,
+        decode_up, encode,
+    },
     protocol_fleet::{
-        Body, Child, ChildKind, Cursor, Event, InteractionKey, InteractionState, InteractionView,
-        Resync, SessionKind, SessionView, SlotPhase, SlotView, Snapshot,
+        Behavior, Body, Child, ChildKind, Cursor, Event, InteractionKey, InteractionState,
+        InteractionView, Resync, SessionKind, SessionView, SlotPhase, SlotView, Snapshot, Via,
     },
     test_support::{FakeTransport, MemStore, Sent},
 };
@@ -92,6 +95,10 @@ fn focused(rt: &Ui, name: &str) -> bool {
 }
 
 fn join(rt: &mut Ui, wire: &FakeTransport) {
+    join_with(rt, wire, &[CAP_FLEET, CAP_ITEMS]);
+}
+
+fn join_with(rt: &mut Ui, wire: &FakeTransport, caps: &[&str]) {
     assert!(find(rt, "join-form").is_some());
     key(rt, Key::Tab);
     assert!(focused(rt, "join-link"));
@@ -123,7 +130,14 @@ fn join(rt: &mut Ui, wire: &FakeTransport) {
         .unwrap())),
     );
     event(rt, LinkEvent::Up);
-    attached(rt);
+    frame(
+        rt,
+        HubFrontMsg::Attached {
+            caps: caps.iter().map(|cap| cap.to_string()).collect(),
+            frontend_id: "decafbad".into(),
+            display_name: "Test laptop".into(),
+        },
+    );
 }
 
 fn attached(rt: &mut Ui) {
@@ -1439,4 +1453,257 @@ fn brief_overflow_snapshot_contains_visible_scroll_thumb() {
             .count()
             < 100
     );
+}
+
+// ---------------------------------------------------------------- TASK-107: actions
+
+const ACTIONS: &[&str] = &[CAP_FLEET, CAP_ITEMS, CAP_ACTIONS];
+
+/// The one action frame of the drained wire, if any.
+fn action_frame(wire: &FakeTransport) -> Option<FrontMsg> {
+    wire.drain().into_iter().find_map(|s| match s {
+        Sent::Frame(bytes) => match decode_up(&bytes) {
+            Ok(
+                msg @ (FrontMsg::Submit { .. } | FrontMsg::Decide { .. } | FrontMsg::Answer { .. }),
+            ) => Some(msg),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Open slot 1 of `fleet(false)` with one answer item in the feed.
+fn open_parent(rt: &mut Ui, wire: &FakeTransport) {
+    focus_first_slot(rt);
+    key(rt, Key::Enter);
+    items(
+        rt,
+        request(wire, PARENT, None),
+        vec![answer(0, "Readable above dock".into())],
+        20,
+    );
+    wire.drain();
+}
+
+#[test]
+fn composer_sends_a_prompt_and_shows_the_outcome() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    // The composer replaced the read-only line.
+    assert!(find(&rt, "composer").is_some());
+    assert!(!has(&rt, "Ответить можно в Telegram"));
+    rt.update(|_, tx| tx.focus("composer", true));
+    typed(&mut rt, "привет из клиента");
+    key(&mut rt, Key::Enter);
+    let Some(FrontMsg::Submit { op, session, text }) = action_frame(&wire) else {
+        panic!("a submit frame");
+    };
+    assert_eq!(
+        (session.as_str(), text.as_str()),
+        (PARENT, "привет из клиента")
+    );
+    assert!(has(&rt, "Отправляется…"));
+    frame(
+        &mut rt,
+        HubFrontMsg::ActionAck {
+            op,
+            outcome: ActionOutcome::Refused {
+                kind: RefusalKind::Busy,
+                notice: "Сессия занята, попробуйте позже".into(),
+            },
+        },
+    );
+    assert!(has(&rt, "Сессия занята, попробуйте позже"));
+}
+
+#[test]
+fn an_old_hub_keeps_the_read_only_footer() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    assert!(has(&rt, "Ответить можно в Telegram"));
+    assert!(find(&rt, "composer").is_none());
+    assert!(find(&rt, "dock-test-question-allow").is_none());
+}
+
+#[test]
+fn permission_buttons_decide_and_settle_from_the_fleet_event() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("dock-test-question-allow", true));
+    key(&mut rt, Key::Enter);
+    let Some(FrontMsg::Decide { op, key, behavior }) = action_frame(&wire) else {
+        panic!("a decide frame");
+    };
+    assert_eq!(
+        (key.0.as_str(), behavior),
+        ("test-question", Behavior::Allow)
+    );
+    assert!(has(&rt, "Отправляется…"));
+    frame(
+        &mut rt,
+        HubFrontMsg::ActionAck {
+            op,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    // The fleet event settles every view: the card becomes the answered line.
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 12,
+            event: Event::InteractionUpsert(Box::new(InteractionView {
+                key: InteractionKey("test-question".into()),
+                session: PARENT.into(),
+                slot: 1,
+                state: InteractionState::Selected {
+                    behavior: Behavior::Allow,
+                    by: None,
+                    via: Via::Frontend {
+                        frontend: "decafbad".into(),
+                    },
+                },
+                body: Body::Permission {
+                    tool: "Edit".into(),
+                    description: "Confirm sample change".into(),
+                    input_preview: String::new(),
+                    hook: false,
+                },
+            })),
+        },
+    );
+    assert!(find(&rt, "dock-test-question-allow").is_none());
+    assert!(has(&rt, "✓ Разрешено") && has(&rt, "из клиента"));
+}
+
+#[test]
+fn question_form_answers_once_every_question_is_valid() {
+    use cctg_client_core::protocol_fleet::{Question, QuestionOption};
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 12,
+            event: Event::InteractionUpsert(Box::new(InteractionView {
+                key: InteractionKey("q1".into()),
+                session: PARENT.into(),
+                slot: 1,
+                state: InteractionState::Open,
+                body: Body::Question {
+                    questions: vec![Question {
+                        question: "Which color?".into(),
+                        header: "Color".into(),
+                        multi_select: false,
+                        options: vec![
+                            QuestionOption {
+                                label: "Red".into(),
+                                description: String::new(),
+                            },
+                            QuestionOption {
+                                label: "Blue".into(),
+                                description: "Calm".into(),
+                            },
+                        ],
+                    }],
+                    step: 0,
+                    answers: vec![],
+                },
+            })),
+        },
+    );
+    open_parent(&mut rt, &wire);
+    // «Ответить» is inert until the question has a valid answer.
+    rt.update(|_, tx| tx.focus("dock-q1-answer", true));
+    key(&mut rt, Key::Enter);
+    assert!(action_frame(&wire).is_none());
+    rt.update(|_, tx| tx.focus("dock-q1-q0-o1", true));
+    key(&mut rt, Key::Enter);
+    rt.update(|_, tx| tx.focus("dock-q1-answer", true));
+    key(&mut rt, Key::Enter);
+    let Some(FrontMsg::Answer { op, key, reply }) = action_frame(&wire) else {
+        panic!("an answer frame");
+    };
+    assert_eq!(key.0, "q1");
+    assert_eq!(
+        reply,
+        cctg_client_core::proto::QuestionReply::Answers(vec![
+            cctg_client_core::protocol_fleet::Answer {
+                options: vec![1],
+                text: None,
+            }
+        ])
+    );
+    frame(
+        &mut rt,
+        HubFrontMsg::ActionAck {
+            op,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 13,
+            event: Event::InteractionUpsert(Box::new(InteractionView {
+                key: InteractionKey("q1".into()),
+                session: PARENT.into(),
+                slot: 1,
+                state: InteractionState::Answered,
+                body: Body::Question {
+                    questions: vec![],
+                    step: 0,
+                    answers: vec![],
+                },
+            })),
+        },
+    );
+    assert!(find(&rt, "dock-q1-answer").is_none());
+}
+
+#[test]
+fn the_terminal_button_passes_the_question_to_the_terminal() {
+    use cctg_client_core::protocol_fleet::{Question, QuestionOption};
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 12,
+            event: Event::InteractionUpsert(Box::new(InteractionView {
+                key: InteractionKey("q2".into()),
+                session: PARENT.into(),
+                slot: 1,
+                state: InteractionState::Open,
+                body: Body::Question {
+                    questions: vec![Question {
+                        question: "Which color?".into(),
+                        header: "Color".into(),
+                        multi_select: true,
+                        options: vec![QuestionOption {
+                            label: "Red".into(),
+                            description: String::new(),
+                        }],
+                    }],
+                    step: 0,
+                    answers: vec![],
+                },
+            })),
+        },
+    );
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("dock-q2-terminal", true));
+    key(&mut rt, Key::Enter);
+    let Some(FrontMsg::Answer { key, reply, .. }) = action_frame(&wire) else {
+        panic!("an answer frame");
+    };
+    assert_eq!(key.0, "q2");
+    assert_eq!(reply, cctg_client_core::proto::QuestionReply::Terminal);
 }
