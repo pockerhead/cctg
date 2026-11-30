@@ -2271,6 +2271,8 @@ mod build_tests {
                 context: None,
                 five_hour: None,
                 seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
             },
         ] {
             assert_eq!(post_timeout(&event, false), PROMPT_POST_TIMEOUT);

@@ -191,12 +191,20 @@ fn session_view(inputs: &Inputs, id: &str, entry: &SessionEntry, slot: u32) -> S
             .compacting
             .get(id)
             .map(|auto| Compacting { auto: *auto }),
-        metrics: entry.metrics.as_ref().map(|metrics| MetricsView {
-            model: metrics.model.clone(),
-            effort: metrics.effort.clone(),
-            context: metrics.context,
-            five_hour: metrics.five_hour,
-            seven_day: metrics.seven_day,
+        metrics: entry.metrics.as_ref().map(|metrics| {
+            // Cache-derived limits (TASK-110) carry `limits_stale: Some(_)`;
+            // only `substitute_limits` sets the two fields. The client wire
+            // has no month tag, so a cached Kimi month would show as a week
+            // (TASK-110 A1): the windows stay out of the view, the native
+            // model, effort and context stay.
+            let cached = metrics.limits_stale.is_some() || metrics.seven_day_window.is_some();
+            MetricsView {
+                model: metrics.model.clone(),
+                effort: metrics.effort.clone(),
+                context: metrics.context,
+                five_hour: metrics.five_hour.filter(|_| !cached),
+                seven_day: metrics.seven_day.filter(|_| !cached),
+            }
         }),
         children: Vec::new(),
     }
@@ -1269,6 +1277,8 @@ mod tests {
             context: Some(50),
             five_hour: Some(3),
             seven_day: Some(92),
+            seven_day_window: None,
+            limits_stale: None,
         });
         let activity = world.activity.entry(A.into()).or_default();
         activity.prompt();
@@ -1326,6 +1336,76 @@ mod tests {
         );
         // A nested run is a child only, never a session of its own.
         assert_eq!(snapshot.sessions.len(), 1);
+    }
+
+    /// TASK-110 A1: limits from the usage cache carry `limits_stale:
+    /// Some(_)` and stay out of the client view (the wire has no month tag,
+    /// so a cached Kimi month would render as a week); native windows pass
+    /// through.
+    #[test]
+    fn cache_derived_limits_stay_out_of_the_metrics_view() {
+        let mut world = World::default();
+        world.start(A, r"C:\Work\One");
+        let metrics =
+            |five_hour, seven_day, seven_day_window, limits_stale| super::super::status::Metrics {
+                model: Some("Kimi".into()),
+                effort: None,
+                context: Some(40),
+                five_hour,
+                seven_day,
+                seven_day_window,
+                limits_stale,
+            };
+        let view = |world: &World| {
+            let projection = world.project(&Projection::default());
+            projection.sessions[A]
+                .metrics
+                .clone()
+                .expect("a metrics view")
+        };
+        // A fresh Kimi cache: the month is no week, so neither window shows.
+        world.registry.sessions.get_mut(A).expect("session").metrics = Some(metrics(
+            Some(21),
+            Some(64),
+            Some(crate::wire::SecondWindow::Month),
+            Some(false),
+        ));
+        assert_eq!(
+            view(&world),
+            MetricsView {
+                model: Some("Kimi".into()),
+                effort: None,
+                context: Some(40),
+                five_hour: None,
+                seven_day: None,
+            }
+        );
+        // A stale Codex cache: its 5h and 7d stay out too.
+        world.registry.sessions.get_mut(A).expect("session").metrics =
+            Some(metrics(Some(12), Some(34), None, Some(true)));
+        assert_eq!(
+            view(&world),
+            MetricsView {
+                model: Some("Kimi".into()),
+                effort: None,
+                context: Some(40),
+                five_hour: None,
+                seven_day: None,
+            }
+        );
+        // Native windows (no cache marker) pass through untouched.
+        world.registry.sessions.get_mut(A).expect("session").metrics =
+            Some(metrics(Some(3), Some(92), None, None));
+        assert_eq!(
+            view(&world),
+            MetricsView {
+                model: Some("Kimi".into()),
+                effort: None,
+                context: Some(40),
+                five_hour: Some(3),
+                seven_day: Some(92),
+            }
+        );
     }
 
     #[test]

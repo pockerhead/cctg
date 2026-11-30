@@ -1890,6 +1890,8 @@ impl Registry {
                 context,
                 five_hour,
                 seven_day,
+                seven_day_window,
+                limits_stale,
             } => {
                 let metrics = Metrics {
                     model: model.clone(),
@@ -1897,6 +1899,8 @@ impl Registry {
                     context: *context,
                     five_hour: *five_hour,
                     seven_day: *seven_day,
+                    seven_day_window: *seven_day_window,
+                    limits_stale: *limits_stale,
                 };
                 if let Some(entry) = self.sessions.get_mut(session)
                     && !entry.ended

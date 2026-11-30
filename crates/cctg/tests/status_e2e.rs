@@ -28,7 +28,7 @@ use cctg::hub::updates::{CallbackInput, Inbound};
 use cctg::hub::{console, stream};
 use cctg::wire::{
     self, AgentMsg, CommandOutcome, ConsoleKey, HookEvent, HookPost, HubMsg, PermissionRequest,
-    Register, Secret,
+    Register, SecondWindow, Secret,
 };
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
@@ -421,6 +421,8 @@ impl Hub {
                 context: Some(50),
                 five_hour: Some(3),
                 seven_day: Some(92),
+                seven_day_window: None,
+                limits_stale: None,
             },
         )
         .await;
@@ -980,6 +982,8 @@ async fn numbers_over_the_agent_link_show_like_the_hooks_numbers() {
         context: Some(context),
         five_hour: Some(3),
         seven_day: Some(92),
+        seven_day_window: None,
+        limits_stale: None,
     };
     // Another live session's numbers first: dropped.
     agent.send(numbers(other, 77)).await;
@@ -1005,6 +1009,32 @@ async fn numbers_over_the_agent_link_show_like_the_hooks_numbers() {
         )),
         "numbers of another session shown"
     );
+    // TASK-110: a Kimi month reads `mo`, numbers of a stale cache say so.
+    let kimi = |limits_stale| AgentMsg::StatusLine {
+        session_id: A.into(),
+        model: Some("kimi-for-coding".into()),
+        effort: None,
+        context: None,
+        five_hour: Some(82),
+        seven_day: Some(15),
+        seven_day_window: Some(SecondWindow::Month),
+        limits_stale,
+    };
+    agent.send(kimi(Some(true))).await;
+    hub.until("the month and the stale mark shown", |ops| {
+        edits(ops, status)
+            .last()
+            .is_some_and(|(text, _)| text.contains("5h 82% · mo 15% · лимиты устарели"))
+    })
+    .await;
+    // The same numbers fresh: the suffix goes, the `mo` label stays.
+    agent.send(kimi(None)).await;
+    hub.until("the stale mark gone", |ops| {
+        edits(ops, status)
+            .last()
+            .is_some_and(|(text, _)| text.contains("mo 15%") && !text.contains("устарели"))
+    })
+    .await;
     // `/clear`: the same claude process runs a new session.
     hub.hook(
         A,
@@ -1115,6 +1145,8 @@ async fn edits_are_paced_and_a_deleted_status_message_comes_back() {
                 context: Some(index),
                 five_hour: None,
                 seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
             },
         )
         .await;
@@ -1405,6 +1437,8 @@ async fn a_compaction_from_the_real_hook_shows_in_the_status_and_the_topic() {
             context: Some(12),
             five_hour: Some(3),
             seven_day: Some(92),
+            seven_day_window: None,
+            limits_stale: None,
         },
     )
     .await;

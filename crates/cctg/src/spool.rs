@@ -542,6 +542,8 @@ mod tests {
                     context: Some(1),
                     five_hour: None,
                     seven_day: None,
+                    seven_day_window: None,
+                    limits_stale: None,
                 },
             ),
         ];

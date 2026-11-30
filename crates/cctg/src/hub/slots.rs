@@ -3314,6 +3314,8 @@ impl Slots {
                         context,
                         five_hour,
                         seven_day,
+                        seven_day_window,
+                        limits_stale,
                     } if session_id == session => {
                         let Some(host) = self.conns.get(&conn).map(|bound| bound.host.clone())
                         else {
@@ -3327,6 +3329,8 @@ impl Slots {
                             context,
                             five_hour,
                             seven_day,
+                            seven_day_window,
+                            limits_stale,
                         };
                         let post =
                             HookPost::new(host, session, String::new(), String::new(), numbers);
@@ -19758,6 +19762,8 @@ again"
             context: Some(percent),
             five_hour: None,
             seven_day: None,
+            seven_day_window: None,
+            limits_stale: None,
         }
     }
 
@@ -20049,6 +20055,8 @@ again"
                 context: None,
                 five_hour: None,
                 seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
             },
         ));
         slots.on_hook(&hook(A, compact("auto")));

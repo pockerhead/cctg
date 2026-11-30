@@ -6,8 +6,11 @@
 //! and rate limit percentages) to the session's agent through a local file
 //! ([`crate::statusfile`], TASK-058); only when no agent takes them does it
 //! post them to a hub on this machine as one `status_line` hook event, with
-//! a short timeout and never waiting for more than that. It prints the
-//! status line the terminal would have shown without cctg: the
+//! a short timeout and never waiting for more than that. A session on a
+//! third-party backend (kimi, codex) gets no `rate_limits` in that input:
+//! the limits then come from `~/.claude/usage_cache.json` ([`crate::usagecache`],
+//! TASK-110), marked stale when the file is old or its last poll failed. It
+//! prints the status line the terminal would have shown without cctg: the
 //! `statusLine.command` of the user's own settings (`$CLAUDE_CONFIG_DIR` or
 //! `~/.claude/settings.json`, read on every call), run with the same stdin
 //! through the shell Claude Code uses for it, or, without one, two lines of
@@ -28,6 +31,7 @@ use crate::device::{self, DeviceConfig};
 use crate::hook;
 use crate::statusfile;
 use crate::tls;
+use crate::usagecache;
 use crate::wire::{HookEvent, HookPost};
 
 /// Budget of the POST to the hub. It runs next to the user's command, but
@@ -71,34 +75,33 @@ pub async fn run() -> i32 {
     let input = hook::read_stdin(MAX_INPUT, STDIN_TIMEOUT).unwrap_or_default();
     let nested = std::env::var_os(GUARD_VAR).is_some();
     let value: Value = serde_json::from_slice(&input).unwrap_or(Value::Null);
-    let posting =
-        (!nested)
-            .then(|| event(&value))
-            .flatten()
-            .and_then(|(session, cwd, transcript, event)| {
-                let config = DeviceConfig::load();
-                if !hand_over(&config, &session, &event) {
-                    return None;
+    let posting = (!nested).then(|| event(&value)).flatten().and_then(
+        |(session, cwd, transcript, mut event)| {
+            substitute_limits(&value, &mut event);
+            let config = DeviceConfig::load();
+            if !hand_over(&config, &session, &event) {
+                return None;
+            }
+            let post = HookPost::new(
+                config.host.clone(),
+                session,
+                device::canonical_cwd(&cwd),
+                transcript,
+                event,
+            );
+            Some(tokio::spawn(async move {
+                let Ok(secret) = &config.secret else {
+                    return;
+                };
+                let Ok(hub) = config.hub(&config.hook_addr) else {
+                    return;
+                };
+                if let Err(error) = hook::post(&hub, secret, &post, POST_TIMEOUT).await {
+                    debug!(%error, "status line numbers not delivered");
                 }
-                let post = HookPost::new(
-                    config.host.clone(),
-                    session,
-                    device::canonical_cwd(&cwd),
-                    transcript,
-                    event,
-                );
-                Some(tokio::spawn(async move {
-                    let Ok(secret) = &config.secret else {
-                        return;
-                    };
-                    let Ok(hub) = config.hub(&config.hook_addr) else {
-                        return;
-                    };
-                    if let Err(error) = hook::post(&hub, secret, &post, POST_TIMEOUT).await {
-                        debug!(%error, "status line numbers not delivered");
-                    }
-                }))
-            });
+            }))
+        },
+    );
     let chained = match (!nested).then(user_command).flatten() {
         Some(command) => run_chained(&command, &input).await,
         None => None,
@@ -175,8 +178,45 @@ pub fn event(input: &Value) -> Option<(String, String, String, HookEvent)> {
         context: percent(input, &["context_window", "used_percentage"]),
         five_hour: percent(input, &["rate_limits", "five_hour", "used_percentage"]),
         seven_day: percent(input, &["rate_limits", "seven_day", "used_percentage"]),
+        seven_day_window: None,
+        limits_stale: None,
     };
     Some((session, cwd, transcript, event))
+}
+
+/// Numbers from `~/.claude/usage_cache.json` for a session on a third-party
+/// backend (TASK-110): only when the input's own `rate_limits` gave neither
+/// window (statusline.py's condition) and the raw `model.id` names a known
+/// provider. Native numbers, one window included, always win.
+fn substitute_limits(input: &Value, event: &mut HookEvent) {
+    let HookEvent::StatusLine {
+        five_hour,
+        seven_day,
+        seven_day_window,
+        limits_stale,
+        ..
+    } = event
+    else {
+        return;
+    };
+    if five_hour.is_some() || seven_day.is_some() {
+        return;
+    }
+    let Some(model_id) = text(input, &["model", "id"]) else {
+        return;
+    };
+    let Some(cache) = usagecache::cache_path(&|name| std::env::var(name).ok()) else {
+        return;
+    };
+    let Some(found) = usagecache::substitute(&model_id, &cache, SystemTime::now()) else {
+        return;
+    };
+    *five_hour = found.five_hour;
+    *seven_day = found.seven_day;
+    *seven_day_window = found.seven_day_window;
+    // `Some(_)` marks the numbers as cache-derived (the hub's client
+    // projection drops them, TASK-110 A1); `true` adds the stale mark.
+    *limits_stale = Some(found.stale);
 }
 
 /// cctg's own line for `input`, with the git branch of its folder and the
@@ -534,6 +574,8 @@ mod tests {
                 context: Some(50),
                 five_hour: Some(3),
                 seven_day: Some(92),
+                seven_day_window: None,
+                limits_stale: None,
             }
         );
     }
@@ -627,6 +669,8 @@ mod tests {
                 context: None,
                 five_hour: None,
                 seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
             }
         );
         assert_eq!(

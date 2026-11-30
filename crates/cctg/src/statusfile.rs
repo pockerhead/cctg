@@ -212,6 +212,8 @@ mod tests {
             context: Some(context),
             five_hour: None,
             seven_day: Some(92),
+            seven_day_window: None,
+            limits_stale: None,
         }
     }
 

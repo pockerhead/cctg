@@ -8,10 +8,10 @@ use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cctg::hub::ingress;
-use cctg::wire::{HookEvent, HookPost, Secret};
+use cctg::wire::{HookEvent, HookPost, SecondWindow, Secret};
 use tokio::sync::mpsc;
 
 mod common;
@@ -58,6 +58,11 @@ fn run(home: &Path, extra_env: &[(&str, &str)]) -> (Output, Duration) {
 fn run_input(home: &Path, extra_env: &[(&str, &str)], input: &str) -> (Output, Duration) {
     let started = Instant::now();
     let mut command = common::cctg(home);
+    // `common::isolate` removes these by their exact spelling in this
+    // process's environment; on Windows their casing may differ.
+    command
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CCTG_STATUSLINE");
     command
         .current_dir(home)
         .env("GIT_CEILING_DIRECTORIES", home.parent().unwrap())
@@ -131,6 +136,8 @@ async fn the_users_command_gets_the_same_stdin_and_its_output_passes_byte_for_by
             context: Some(50),
             five_hour: Some(3),
             seven_day: Some(92),
+            seven_day_window: None,
+            limits_stale: None,
         }
     );
 }
@@ -293,4 +300,344 @@ async fn a_command_that_prints_too_much_is_cut_without_waiting_for_the_timeout()
     assert_eq!(output.stdout.len(), 64 << 10);
     assert!(output.stdout.iter().all(|byte| *byte == b'a'));
     assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+// ---------------------------------------------------------------- TASK-110
+// Third-party backends (kimi, codex) get no `rate_limits` in the status
+// line input; the numbers come from `<home>/.claude/usage_cache.json`.
+
+/// A status line input of a third-party session: a `model.id`, no
+/// `rate_limits`. The display name is a free label on purpose: the provider
+/// is read from the id only.
+fn third_party_input(model_id: &str) -> String {
+    serde_json::json!({
+        "session_id": "5e551017-0000-4000-8000-000000000031",
+        "model": { "id": model_id, "display_name": "Чужая подпись" },
+    })
+    .to_string()
+}
+
+/// Writes `<home>/.claude/usage_cache.json` with `fetched_at` of now.
+fn usage_cache(home: &Path, entries: &str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let dir = home.join(".claude");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("usage_cache.json"),
+        format!("{{{entries}, \"fetched_at\": {now}}}"),
+    )
+    .unwrap();
+}
+
+/// Runs the status line with `input` and returns the posted event.
+async fn posted(home: &Path, events: &mut mpsc::Receiver<HookPost>, input: &str) -> HookEvent {
+    let (home, input) = (home.to_owned(), input.to_owned());
+    let output = tokio::task::spawn_blocking(move || run_input(&home, &[], &input))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(output.status.code(), Some(0));
+    let post = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("hub got the numbers")
+        .unwrap();
+    post.event
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kimi_gets_5h_and_mo_codex_gets_7d_from_the_cache() {
+    let (addr, mut events) = hub().await;
+    let home = home("cache", &addr, None);
+    usage_cache(
+        &home,
+        "\"kimi\": {\"5h\": 82, \"mo\": 15, \"ok\": true}, \"codex\": {\"7d\": 28, \"ok\": true}",
+    );
+    let kimi = posted(&home, &mut events, &third_party_input("kimi-for-coding")).await;
+    assert_eq!(
+        kimi,
+        HookEvent::StatusLine {
+            model: Some("Чужая подпись".into()),
+            effort: None,
+            context: None,
+            five_hour: Some(82),
+            seven_day: Some(15),
+            seven_day_window: Some(SecondWindow::Month),
+            limits_stale: Some(false),
+        }
+    );
+    let codex = posted(&home, &mut events, &third_party_input("gpt-5.1-codex")).await;
+    assert_eq!(
+        codex,
+        HookEvent::StatusLine {
+            model: Some("Чужая подпись".into()),
+            effort: None,
+            context: None,
+            five_hour: None,
+            seven_day: Some(28),
+            seven_day_window: None,
+            limits_stale: Some(false),
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_gets_5h_and_7d_from_the_cache() {
+    let (addr, mut events) = hub().await;
+    let home = home("cache-5h", &addr, None);
+    usage_cache(&home, "\"codex\": {\"5h\": 12, \"7d\": 34, \"ok\": true}");
+    let codex = posted(&home, &mut events, &third_party_input("gpt-5.1-codex")).await;
+    // Both windows arrive; no month tag, so the second renders as `7d`.
+    assert_eq!(
+        codex,
+        HookEvent::StatusLine {
+            model: Some("Чужая подпись".into()),
+            effort: None,
+            context: None,
+            five_hour: Some(12),
+            seven_day: Some(34),
+            seven_day_window: None,
+            limits_stale: Some(false),
+        }
+    );
+}
+
+/// A non-regular cache target (a FIFO here) must not hang the status line:
+/// the command exits, the numbers are simply absent.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fifo_cache_is_no_substitution_and_the_status_line_still_runs() {
+    let (addr, mut events) = hub().await;
+    let home = home("fifo", &addr, None);
+    assert!(
+        common::status(
+            std::process::Command::new("mkfifo").arg(home.join(".claude").join("usage_cache.json"))
+        )
+        .unwrap()
+        .success()
+    );
+    let (output, took) = {
+        let (home, input) = (home.clone(), third_party_input("kimi-for-coding"));
+        tokio::task::spawn_blocking(move || run_input(&home, &[], &input))
+            .await
+            .unwrap()
+    };
+    assert_eq!(output.status.code(), Some(0));
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let post = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("hub got the numbers")
+        .unwrap();
+    assert!(
+        matches!(
+            post.event,
+            HookEvent::StatusLine {
+                five_hour: None,
+                seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
+                ..
+            }
+        ),
+        "{:?}",
+        post.event
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_poll_marks_the_cached_numbers_stale() {
+    let (addr, mut events) = hub().await;
+    let home = home("stale", &addr, None);
+    // The poller ran just now but the provider failed: old numbers, a
+    // fresh `fetched_at`.
+    usage_cache(&home, "\"kimi\": {\"5h\": 82, \"mo\": 15, \"ok\": false}");
+    let event = posted(&home, &mut events, &third_party_input("kimi-for-coding")).await;
+    assert!(
+        matches!(
+            event,
+            HookEvent::StatusLine {
+                five_hour: Some(82),
+                seven_day: Some(15),
+                seven_day_window: Some(SecondWindow::Month),
+                limits_stale: Some(true),
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_cache_or_a_corrupt_one_means_no_numbers_and_no_crash() {
+    let (addr, mut events) = hub().await;
+    let home = home("nocache", &addr, None);
+    let event = posted(&home, &mut events, &third_party_input("kimi-for-coding")).await;
+    assert!(
+        matches!(
+            event,
+            HookEvent::StatusLine {
+                five_hour: None,
+                seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+    // A torn write of the poller: not JSON at all.
+    std::fs::write(home.join(".claude").join("usage_cache.json"), "{ not json").unwrap();
+    let event = posted(&home, &mut events, &third_party_input("kimi-for-coding")).await;
+    assert!(
+        matches!(
+            event,
+            HookEvent::StatusLine {
+                five_hour: None,
+                limits_stale: None,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anthropic_session_keeps_its_own_numbers_with_a_cache_around() {
+    let (addr, mut events) = hub().await;
+    let home = home("anthropic", &addr, None);
+    usage_cache(&home, "\"kimi\": {\"5h\": 82, \"mo\": 15, \"ok\": true}");
+    // No `rate_limits` and no known provider prefix: no substitution.
+    let event = posted(
+        &home,
+        &mut events,
+        &third_party_input("claude-opus-5-5[1m]"),
+    )
+    .await;
+    assert!(
+        matches!(
+            event,
+            HookEvent::StatusLine {
+                five_hour: None,
+                seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+    // One native window, even a zero one, wins over the cache.
+    let input = serde_json::json!({
+        "session_id": "5e551017-0000-4000-8000-000000000031",
+        "model": { "id": "kimi-for-coding" },
+        "rate_limits": { "five_hour": { "used_percentage": 0 } },
+    })
+    .to_string();
+    let event = posted(&home, &mut events, &input).await;
+    assert!(
+        matches!(
+            event,
+            HookEvent::StatusLine {
+                five_hour: Some(0),
+                seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cache_is_read_from_the_home_folder_not_claude_config_dir() {
+    let (addr, mut events) = hub().await;
+    let home = home("config-dir", &addr, None);
+    usage_cache(&home, "\"kimi\": {\"5h\": 82, \"mo\": 15, \"ok\": true}");
+    // A conflicting cache where `$CLAUDE_CONFIG_DIR` points: never read.
+    let config = common::own_tmp().join("statusline-cli-config-dir-cache");
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("usage_cache.json"),
+        "{\"kimi\": {\"5h\": 1, \"mo\": 1, \"ok\": true}, \"fetched_at\": 1}",
+    )
+    .unwrap();
+    let (home2, config2) = (home.clone(), config.to_str().unwrap().to_owned());
+    let output = tokio::task::spawn_blocking(move || {
+        run_input(
+            &home2,
+            &[("CLAUDE_CONFIG_DIR", config2.as_str())],
+            &third_party_input("kimi-for-coding"),
+        )
+        .0
+    })
+    .await
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let post = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("hub got the numbers")
+        .unwrap();
+    assert!(
+        matches!(
+            post.event,
+            HookEvent::StatusLine {
+                five_hour: Some(82),
+                seven_day: Some(15),
+                ..
+            }
+        ),
+        "{:?}",
+        post.event
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_but_the_percentages_leaves_the_device() {
+    let (addr, mut events) = hub().await;
+    let home = home("privacy", &addr, None);
+    // Sentinels in every field cctg must not pass on.
+    usage_cache(
+        &home,
+        "\"codex\": {\"7d\": 28, \"7d_reset\": 1796489005, \"plan\": \"pro-sentinel\", \
+         \"ok\": false, \"err\": \"X-sentinel\"}",
+    );
+    let (home2, input) = (home.clone(), third_party_input("gpt-5.1-codex"));
+    let output = tokio::task::spawn_blocking(move || run_input(&home2, &[], &input))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(output.status.code(), Some(0));
+    let post = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("hub got the numbers")
+        .unwrap();
+    let body = serde_json::to_string(&post).unwrap();
+    let kept = std::fs::read_to_string(
+        home.join(".cctg")
+            .join("status")
+            .join("5e551017-0000-4000-8000-000000000031.json"),
+    )
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for text in [body.as_str(), kept.as_str(), stderr.as_ref()] {
+        for sentinel in ["pro-sentinel", "X-sentinel", "1796489005", "usage_cache"] {
+            assert!(!text.contains(sentinel), "{sentinel} in {text}");
+        }
+    }
+    assert!(
+        matches!(
+            post.event,
+            HookEvent::StatusLine {
+                seven_day: Some(28),
+                limits_stale: Some(true),
+                ..
+            }
+        ),
+        "{:?}",
+        post.event
+    );
 }

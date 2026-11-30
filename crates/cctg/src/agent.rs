@@ -261,6 +261,8 @@ impl StatusState<'_> {
             context,
             five_hour,
             seven_day,
+            seven_day_window,
+            limits_stale,
         } = numbers
         else {
             return None;
@@ -272,6 +274,8 @@ impl StatusState<'_> {
             context,
             five_hour,
             seven_day,
+            seven_day_window,
+            limits_stale,
         })
     }
 }
@@ -2665,6 +2669,8 @@ mod tests {
             context: Some(context),
             five_hour: None,
             seven_day: None,
+            seven_day_window: None,
+            limits_stale: None,
         };
         let file = statusfile::dir(dir.path()).join(format!("{session}.json"));
         let at = |file: &Path| {

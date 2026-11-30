@@ -368,6 +368,13 @@ pub enum AgentMsg {
         five_hour: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seven_day: Option<u32>,
+        /// `seven_day` holds another window than 7 days (TASK-110).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seven_day_window: Option<SecondWindow>,
+        /// The numbers came from the usage cache (TASK-110); `true` while
+        /// the cache is stale.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits_stale: Option<bool>,
     },
     /// The answer to one `sandbox_set` (TASK-090).
     SandboxAnswer {
@@ -1182,6 +1189,15 @@ impl HookPost {
     }
 }
 
+/// What the number in `seven_day` of a status line is, when it is not
+/// Anthropic's 7-day window (TASK-110).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondWindow {
+    /// Kimi's monthly limit (`mo` in the usage cache).
+    Month,
+}
+
 /// Event-specific fields; `TASK-012` fills them from the hook stdin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1250,6 +1266,13 @@ pub enum HookEvent {
         five_hour: Option<u32>,
         #[serde(default)]
         seven_day: Option<u32>,
+        /// `seven_day` holds another window than 7 days (TASK-110).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seven_day_window: Option<SecondWindow>,
+        /// The numbers came from the usage cache (TASK-110); `true` while
+        /// the cache is stale.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits_stale: Option<bool>,
     },
     /// Claude Code is about to compact the context (`PreCompact`, TASK-053).
     /// `trigger`: `manual` (`/compact`) or `auto`; the user's
@@ -1679,6 +1702,8 @@ mod tests {
                 context: Some(50),
                 five_hour: None,
                 seven_day: Some(92),
+                seven_day_window: None,
+                limits_stale: None,
             },
             AgentMsg::SandboxAnswer {
                 request_id: 11,
@@ -1872,6 +1897,8 @@ mod tests {
                 context: Some(50),
                 five_hour: Some(3),
                 seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
             },
             HookEvent::PreCompact {
                 trigger: Some("auto".into()),
@@ -2057,7 +2084,8 @@ mod tests {
             serde_json::from_str::<OldOutcome>(r#""refused""#).unwrap(),
             OldOutcome::Other
         );
-        // A status line without numbers is still one event.
+        // A status line without numbers is still one event; the TASK-110
+        // fields of an old peer are absent, not null.
         let id = EventId::new();
         let body = json!({ "v": 1, "event_id": id.as_str(), "host": "h", "session_id": "s",
             "event": { "type": "status_line" } });
@@ -2069,7 +2097,39 @@ mod tests {
                 context: None,
                 five_hour: None,
                 seven_day: None,
+                seven_day_window: None,
+                limits_stale: None,
             })
+        );
+        // The TASK-110 fields round-trip, and their absence keeps the old
+        // bytes (the status file compares them).
+        let substituted = HookEvent::StatusLine {
+            model: None,
+            effort: None,
+            context: None,
+            five_hour: Some(82),
+            seven_day: Some(15),
+            seven_day_window: Some(SecondWindow::Month),
+            limits_stale: Some(true),
+        };
+        let line = serde_json::to_vec(&substituted).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<HookEvent>(&line).unwrap(),
+            substituted
+        );
+        let plain = HookEvent::StatusLine {
+            model: None,
+            effort: None,
+            context: None,
+            five_hour: None,
+            seven_day: None,
+            seven_day_window: None,
+            limits_stale: None,
+        };
+        let line = String::from_utf8(serde_json::to_vec(&plain).unwrap()).unwrap();
+        assert!(
+            !line.contains("seven_day_window") && !line.contains("limits_stale"),
+            "{line}"
         );
         assert!(
             HookEvent::ToolEnd {

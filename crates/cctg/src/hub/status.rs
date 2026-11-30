@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::permissions;
+use crate::wire::SecondWindow;
 
 /// A first ⏹ press waits this long for the confirming second one, counted
 /// again from when Telegram shows the question (its edit may wait for the
@@ -186,24 +187,41 @@ pub struct Metrics {
     pub five_hour: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seven_day: Option<u32>,
+    /// `seven_day` holds another window than 7 days (TASK-110).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seven_day_window: Option<SecondWindow>,
+    /// The numbers came from the usage cache (TASK-110); `true` while the
+    /// cache is stale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits_stale: Option<bool>,
 }
 
 impl Metrics {
     /// `Opus · high · ctx 50% · 5h 3% · 7d 92%`, the parts that are known.
+    /// A Kimi month reads `mo` instead of `7d`; numbers from a stale cache
+    /// end with ` · лимиты устарели`.
     fn line(&self) -> String {
         let mut parts: Vec<String> = [&self.model, &self.effort]
             .into_iter()
             .flatten()
             .cloned()
             .collect();
+        let second = match self.seven_day_window {
+            Some(SecondWindow::Month) => "mo",
+            None => "7d",
+        };
         for (label, value) in [
             ("ctx", self.context),
             ("5h", self.five_hour),
-            ("7d", self.seven_day),
+            (second, self.seven_day),
         ] {
             if let Some(value) = value {
                 parts.push(format!("{label} {value}%"));
             }
+        }
+        if self.limits_stale == Some(true) && (self.five_hour.is_some() || self.seven_day.is_some())
+        {
+            parts.push("лимиты устарели".to_owned());
         }
         parts.join(" · ")
     }
@@ -584,7 +602,48 @@ mod tests {
             context: Some(50),
             five_hour: Some(3),
             seven_day: None,
+            seven_day_window: None,
+            limits_stale: None,
         }
+    }
+
+    #[test]
+    fn a_kimi_month_reads_mo_and_stale_numbers_say_so() {
+        let kimi = Metrics {
+            model: Some("kimi-for-coding".into()),
+            effort: None,
+            context: None,
+            five_hour: Some(82),
+            seven_day: Some(15),
+            seven_day_window: Some(SecondWindow::Month),
+            limits_stale: Some(true),
+        };
+        assert_eq!(
+            kimi.line(),
+            "kimi-for-coding · 5h 82% · mo 15% · лимиты устарели"
+        );
+        // Fresh numbers: no suffix, the `mo` label stays.
+        let fresh = Metrics {
+            limits_stale: None,
+            ..kimi.clone()
+        };
+        assert_eq!(fresh.line(), "kimi-for-coding · 5h 82% · mo 15%");
+        // A stale mark without any window shows nothing.
+        let empty = Metrics {
+            five_hour: None,
+            seven_day: None,
+            ..kimi.clone()
+        };
+        assert_eq!(empty.line(), "kimi-for-coding");
+        // The native window keeps its `7d` label.
+        let anthropic = Metrics {
+            seven_day_window: None,
+            ..kimi
+        };
+        assert_eq!(
+            anthropic.line(),
+            "kimi-for-coding · 5h 82% · 7d 15% · лимиты устарели"
+        );
     }
 
     fn buttons(keyboard: &Value) -> Vec<(String, String)> {

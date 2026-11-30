@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cctg::wire::{self, AgentMsg, HubMsg};
+use cctg::wire::{self, AgentMsg, HubMsg, SecondWindow};
 use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -124,8 +124,8 @@ fn agent(home: &Path) -> Child {
     .expect("cctg agent starts")
 }
 
-/// Runs `cctg statusline` with [`INPUT`]: its exit code and how long it took.
-fn statusline(home: &Path) -> (Option<i32>, Duration) {
+/// Runs `cctg statusline` with `input`: its exit code and how long it took.
+fn statusline(home: &Path, input: &str) -> (Option<i32>, Duration) {
     let started = Instant::now();
     let mut child = common::spawn(
         common::cctg(home)
@@ -138,7 +138,7 @@ fn statusline(home: &Path) -> (Option<i32>, Duration) {
     )
     .expect("cctg statusline starts");
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(INPUT.as_bytes()).unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(!String::from_utf8_lossy(&output.stderr).contains(SECRET));
@@ -175,6 +175,22 @@ async fn next(messages: &mut mpsc::Receiver<AgentMsg>, wait: Duration) -> Option
     }
 }
 
+/// The limits of the agent's next `StatusLine` frame.
+async fn limits(
+    messages: &mut mpsc::Receiver<AgentMsg>,
+) -> (Option<u32>, Option<u32>, Option<SecondWindow>, Option<bool>) {
+    match next(messages, WAIT).await {
+        Some(AgentMsg::StatusLine {
+            five_hour,
+            seven_day,
+            seven_day_window,
+            limits_stale,
+            ..
+        }) => (five_hour, seven_day, seven_day_window, limits_stale),
+        other => panic!("no numbers: {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_hub_gets_the_numbers_through_the_agent_and_no_post_is_made() {
     let (agent_addr, mut messages) = slow_hub(true).await;
@@ -197,7 +213,7 @@ async fn a_slow_hub_gets_the_numbers_through_the_agent_and_no_post_is_made() {
 
     let (code, took) = {
         let home = home.clone();
-        tokio::task::spawn_blocking(move || statusline(&home))
+        tokio::task::spawn_blocking(move || statusline(&home, INPUT))
             .await
             .unwrap()
     };
@@ -212,6 +228,8 @@ async fn a_slow_hub_gets_the_numbers_through_the_agent_and_no_post_is_made() {
             context,
             five_hour,
             seven_day,
+            seven_day_window,
+            limits_stale,
         }) => {
             assert_eq!(session_id, SESSION);
             assert_eq!(model.as_deref(), Some("Opus 5.5"));
@@ -220,13 +238,14 @@ async fn a_slow_hub_gets_the_numbers_through_the_agent_and_no_post_is_made() {
                 (context, five_hour, seven_day),
                 (Some(50), Some(3), Some(92))
             );
+            assert_eq!((seven_day_window, limits_stale), (None, None));
         }
         other => panic!("no numbers: {other:?}"),
     }
     // The same numbers again are not sent twice, and nothing was posted.
     let (code, _) = {
         let home = home.clone();
-        tokio::task::spawn_blocking(move || statusline(&home))
+        tokio::task::spawn_blocking(move || statusline(&home, INPUT))
             .await
             .unwrap()
     };
@@ -245,6 +264,77 @@ async fn a_slow_hub_gets_the_numbers_through_the_agent_and_no_post_is_made() {
     assert!(!status_file(&home, "agent").exists());
 }
 
+/// TASK-110: a session on a third-party backend has no `rate_limits` in
+/// its status line input; the numbers come from `usage_cache.json`, with
+/// the stale mark while the last poll failed, and a fresh cache with the
+/// same numbers is a new frame without the mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_party_backend_gets_the_cache_numbers_and_the_stale_mark() {
+    const KIMI_INPUT: &str = "{\"session_id\":\"5e551017-0000-4000-8000-000000000058\",\"model\":{\"id\":\"kimi-for-coding\",\"display_name\":\"Kimi for Coding\"}}";
+    let (agent_addr, mut messages) = slow_hub(true).await;
+    let (hook_addr, posts) = counting_hook();
+    let home = home("kimi", &agent_addr, &hook_addr);
+    let agent = agent(&home);
+    assert!(matches!(
+        next(&mut messages, WAIT).await,
+        Some(AgentMsg::Hello { .. })
+    ));
+    assert!(matches!(
+        next(&mut messages, WAIT).await,
+        Some(AgentMsg::Register(_))
+    ));
+    wait_for("the agent's mark", || status_file(&home, "agent").is_file()).await;
+
+    // The poller ran just now but the provider failed: old numbers, `ok:
+    // false`, a fresh `fetched_at` — the terminal's `?` case.
+    let cache = |ok: bool| {
+        let dir = home.join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            dir.join("usage_cache.json"),
+            format!(
+                "{{\"kimi\": {{\"5h\": 82, \"mo\": 15, \"ok\": {ok}}}, \"fetched_at\": {now}}}"
+            ),
+        )
+        .unwrap();
+    };
+    cache(false);
+    let (code, _) = {
+        let home = home.clone();
+        tokio::task::spawn_blocking(move || statusline(&home, KIMI_INPUT))
+            .await
+            .unwrap()
+    };
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        limits(&mut messages).await,
+        (Some(82), Some(15), Some(SecondWindow::Month), Some(true))
+    );
+    // The same numbers from a fresh cache: a new frame, the stale mark
+    // gone; `Some(false)` still says the numbers came from the cache.
+    cache(true);
+    let (code, _) = {
+        let home = home.clone();
+        tokio::task::spawn_blocking(move || statusline(&home, KIMI_INPUT))
+            .await
+            .unwrap()
+    };
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        limits(&mut messages).await,
+        (Some(82), Some(15), Some(SecondWindow::Month), Some(false))
+    );
+    // The agent took them all: nothing was posted.
+    assert_eq!(posts.load(Ordering::SeqCst), 0);
+    tokio::task::spawn_blocking(move || stop(agent))
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn with_a_hub_before_task_058_the_status_line_posts_as_before() {
     let (agent_addr, mut messages) = slow_hub(false).await;
@@ -261,7 +351,7 @@ async fn with_a_hub_before_task_058_the_status_line_posts_as_before() {
     ));
     let (code, _) = {
         let home = home.clone();
-        tokio::task::spawn_blocking(move || statusline(&home))
+        tokio::task::spawn_blocking(move || statusline(&home, INPUT))
             .await
             .unwrap()
     };
