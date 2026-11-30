@@ -23,7 +23,7 @@ use cctg::hub::config::Allowlist;
 use cctg::hub::groups::KnownGroups;
 use cctg::hub::ingress::{bind, serve_agents};
 use cctg::hub::offset::OffsetStore;
-use cctg::hub::registry::RegistryStore;
+use cctg::hub::registry::{ICON_ALIVE, RegistryStore};
 use cctg::hub::scheduler::{BucketConfig, Delivery, Limits, Op, Outbox, Outcome, Transport};
 use cctg::hub::slots::{Control, Options, Owners, Slots};
 use cctg::hub::updates::{self, Routed, UpdateSource};
@@ -115,6 +115,8 @@ struct Telegram {
     ops: Mutex<Vec<Op>>,
     next_message: Mutex<HashMap<Chat, i64>>,
     next_topic: Mutex<HashMap<Chat, i64>>,
+    /// The icon each topic shows now: thread id -> `icon_custom_emoji_id`.
+    icons: Mutex<HashMap<i64, Option<String>>>,
 }
 
 fn buttons(markup: Option<&Value>) -> Vec<(String, String)> {
@@ -152,15 +154,36 @@ impl Transport for Telegram {
             }))
         };
         match op {
-            Op::CreateTopic { name, .. } => {
+            Op::CreateTopic {
+                name,
+                icon_custom_emoji_id,
+                ..
+            } => {
                 let mut next = self.next_topic.lock().unwrap();
                 let id = next.entry(chat).or_insert(100);
                 *id += 1;
+                self.icons
+                    .lock()
+                    .unwrap()
+                    .insert(*id, icon_custom_emoji_id.clone());
                 Ok(Outcome::Topic(ForumTopic {
                     message_thread_id: *id,
                     name: name.clone(),
                     icon_custom_emoji_id: None,
                 }))
+            }
+            Op::EditTopic {
+                thread_id,
+                icon_custom_emoji_id,
+                ..
+            } => {
+                if let Some(icon) = icon_custom_emoji_id {
+                    self.icons
+                        .lock()
+                        .unwrap()
+                        .insert(*thread_id, Some(icon.clone()));
+                }
+                Ok(Outcome::Done)
             }
             Op::Send {
                 thread_id,
@@ -732,6 +755,21 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
             .filter(|op| matches!(op, Op::CreateTopic { chat, .. } if *chat == owner_chat()))
             .count();
         topics == 5 && telegram.menu().is_some()
+    })
+    .await;
+    // The actor takes hooks, agent registers and topic answers from separate
+    // queues, so the press below can be handled before registers and topic
+    // answers that were queued earlier: the menu then renders rows without
+    // their sandbox control, and no later render brings it (only a press or
+    // a sandbox answer edits the menu). The live icon of a topic is sent
+    // only once its agent is bound and its topic is recorded, so wait for
+    // every topic to show it before pressing.
+    hub.until("every topic shows its session live", |telegram| {
+        let icons = telegram.icons.lock().unwrap();
+        icons.len() == 5
+            && icons
+                .values()
+                .all(|icon| icon.as_deref() == Some(ICON_ALIVE))
     })
     .await;
     hub.press("menu:s:0").await;
