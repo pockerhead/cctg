@@ -639,6 +639,22 @@ impl Agent {
             .await;
     }
 
+    /// A barrier through the actor: a reply rides the same link behind
+    /// everything this connection sent before it, so once the fake shows
+    /// the reply in a topic, the actor has processed those frames too.
+    async fn barrier(&mut self, hub: &Hub, tag: &str) {
+        self.send(AgentMsg::Reply { text: tag.into() }).await;
+        hub.until(tag, |telegram| {
+            telegram
+                .shown
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|shown| shown.text == tag)
+        })
+        .await;
+    }
+
     async fn sandbox_answer(
         &mut self,
         request_id: u64,
@@ -701,10 +717,18 @@ async fn switch(hub: &Hub, agents: &mut Agents, on: bool, note: &str) {
     assert!(row(&menu, PRESSED_SLOT).contains(pending), "{}", menu.text);
     let (update_id, release, folder) = agents.pressed.update().await;
     assert_eq!((release, folder.as_deref()), (None, Some(FOLDER)));
-    for other in [&mut agents.inside, &mut agents.neighbour] {
+    for (name, other) in [
+        ("inside", &mut agents.inside),
+        ("neighbour", &mut agents.neighbour),
+    ] {
         let (id, release, folder) = other.update().await;
         assert_eq!((release, folder.as_deref()), (None, Some(FOLDER)));
         other.update_answer(id, UpdateOutcome::UpToDate).await;
+        // The next switch skips a session whose quiet ask is still
+        // unanswered, and the late answer only clears that ask without
+        // asking again: the answer must reach the actor before the next
+        // press, or no second `update` ever comes.
+        other.barrier(hub, &format!("barrier-{name}-{on}")).await;
     }
     for agent in [&mut agents.old, &mut agents.elsewhere] {
         agent.never("no quiet restart", is_update).await;
@@ -887,17 +911,21 @@ async fn the_owner_switches_a_folder_into_the_sandbox_and_back_from_the_menu() {
         })
         .await;
     assert!(!menu.text.contains("перезапуск"), "{}", menu.text);
-    // The neighbour press below goes through the button the menu shows.
+    // The neighbour and old-client presses below go through the buttons
+    // the menu shows.
     let neighbour_on = format!("menu:sb:0:{NEIGHBOUR_SLOT}");
-    assert!(
-        menu.buttons.iter().any(|(_, data)| *data == neighbour_on),
-        "{:?}",
-        menu.buttons
-    );
+    let old_on = format!("menu:sb:0:{OLD_SLOT}");
+    for data in [&neighbour_on, &old_on] {
+        assert!(
+            menu.buttons.iter().any(|(_, button)| button == data),
+            "{data}: {:?}",
+            menu.buttons
+        );
+    }
 
     // The old agent cannot switch: told so, nothing sent.
     assert_eq!(
-        hub.press(&format!("menu:sb:0:{OLD_SLOT}")).await.as_deref(),
+        hub.press(&old_on).await.as_deref(),
         Some("Этот клиент старше обновлений из Telegram: перезапустите сессию вручную")
     );
     agents.old.never("an old agent", is_sandbox_set).await;
