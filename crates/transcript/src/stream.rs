@@ -7,8 +7,9 @@
 //! sends it from the `Stop` hook. Calls of cctg's own `reply` tool are not
 //! shown. Telegram messages taken into work are reported by their place
 //! (`group` or `private`) and `message_id`, never by their text; input a
-//! frontend sent (a cctg channel tag with no `message_id`, TASK-107) shows
-//! as a prompt with the tag's body. A `!` command typed in the terminal
+//! frontend sent (a cctg channel tag with `origin="frontend"` and no
+//! `message_id`, TASK-107) shows as a prompt with the tag's body. A `!`
+//! command typed in the terminal
 //! shows as a prompt `! command`, and its output, like the output of a local
 //! slash command (`/cost`, `/model`), as a short code block (TASK-043).
 
@@ -372,12 +373,16 @@ fn queued_channel(line: &str) -> Option<StreamEvent> {
     frontend_channel(prompt).map(|body| StreamEvent::Prompt(body.to_owned()))
 }
 
-/// The body of a `<channel source="cctg" ...>` tag with no `message_id`:
-/// input a frontend sent (TASK-107), shown as a prompt. A Telegram message
-/// always carries an id and never counts; another channel server's tag
-/// never does either.
+/// The body of a `<channel source="cctg" origin="frontend" ...>` tag with
+/// no `message_id`: input a frontend sent (TASK-107), shown as a prompt. A
+/// Telegram message always carries an id and never counts; the hub's own
+/// message_id-less records (the restart continuation of TASK-047) have no
+/// `origin` and give nothing, as does another channel server's tag.
 fn frontend_channel(text: &str) -> Option<&str> {
     if channel_attribute(text, "source")? != SOURCE {
+        return None;
+    }
+    if channel_attribute(text, "origin")? != "frontend" {
         return None;
     }
     if channel_attribute(text, "message_id").is_some() {

@@ -591,4 +591,17 @@ fn debug_of_an_action_shows_no_text() {
     };
     let shown = format!("{ack:?}");
     assert!(!shown.contains("SECRET-PANEL"), "{shown}");
+    let answer = FrontMsg::Answer {
+        op: 3,
+        key: fleet::InteractionKey("q2.0000000000000009".into()),
+        reply: proto::QuestionReply::Answers(vec![fleet::Answer {
+            options: vec![0],
+            text: Some("SECRET-ANSWER".into()),
+        }]),
+    };
+    let shown = format!("{answer:?}");
+    assert!(
+        !shown.contains("SECRET-ANSWER") && shown.contains("q2."),
+        "{shown}"
+    );
 }

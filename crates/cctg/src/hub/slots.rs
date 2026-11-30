@@ -24311,6 +24311,13 @@ again"
         )
     }
 
+    /// The record Claude Code writes for a frontend prompt (TASK-107).
+    fn frontend_record(text: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"isMeta\":true,\"message\":{{\"role\":\"user\",\"content\":\"<channel source=\\\"cctg\\\" origin=\\\"frontend\\\" frontend=\\\"desk\\\">{text}</channel>\"}}}}\n"
+        )
+    }
+
     fn tool_call(id: &str, description: &str) -> String {
         format!(
             "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"x\",\"description\":\"{description}\"}}}}]}}}}\n"
@@ -24705,6 +24712,52 @@ again"
         assert!(matches!(kept.recv().await, Some(HubMsg::Inbound { .. })));
         rig.hook(hook(A, HookEvent::UserPromptSubmit { prompt_id: None }))
             .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(channel_off_notices(&rig.fake.ops()), 0);
+    }
+
+    /// TASK-107: a frontend prompt arms the same safety net as the topic's
+    /// path (TASK-052): nobody took it, the topic is told once.
+    #[tokio::test]
+    async fn a_frontend_prompt_nobody_takes_tells_the_topic() {
+        let dir = TempDir::new("slots-action-channel-off");
+        let path = transcript_file(&dir, A);
+        let mut rig = stream_rig(Fake::default(), channel_off_options(), dir);
+        rig.hook(start_with(A, 10, &path, "startup")).await;
+        rig.ops_after(1).await;
+        let mut kept = rig.reader(1, A, 10).await;
+        settled(&rig, |ops| last_icon(ops, 100) == Some(ICON_ALIVE)).await;
+
+        let rx = rig.act(None, 1, submit(A, "lost")).await;
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert!(matches!(kept.recv().await, Some(HubMsg::Inbound { .. })));
+        let asked = std::time::Instant::now();
+        settled(&rig, |ops| channel_off_notices(ops) == 1).await;
+        assert!(asked.elapsed() >= Duration::from_millis(250), "told early");
+    }
+
+    /// TASK-107: a frontend prompt Claude took (its record is in the
+    /// transcript) disarms the net again: the topic hears nothing.
+    #[tokio::test]
+    async fn a_frontend_prompt_that_is_taken_tells_nothing() {
+        let dir = TempDir::new("slots-action-channel-on");
+        let path = transcript_file(&dir, A);
+        let mut rig = stream_rig(Fake::default(), channel_off_options(), dir);
+        rig.hook(start_with(A, 10, &path, "startup")).await;
+        rig.ops_after(1).await;
+        let mut kept = rig.reader(1, A, 10).await;
+        settled(&rig, |ops| last_icon(ops, 100) == Some(ICON_ALIVE)).await;
+
+        let rx = rig.act(None, 1, submit(A, "taken")).await;
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert!(matches!(kept.recv().await, Some(HubMsg::Inbound { .. })));
+        append(&path, &frontend_record("taken"));
+        settled(&rig, |ops| {
+            topic_texts(ops, 100)
+                .iter()
+                .any(|text| text.contains("taken"))
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(900)).await;
         assert_eq!(channel_off_notices(&rig.fake.ops()), 0);
     }

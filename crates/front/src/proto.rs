@@ -229,12 +229,11 @@ impl fmt::Debug for FrontMsg {
                 .field("key", key)
                 .field("behavior", behavior)
                 .finish(),
-            Self::Answer { op, key, reply } => f
+            Self::Answer { op, key, .. } => f
                 .debug_struct("Answer")
                 .field("op", op)
                 .field("key", key)
-                .field("reply", reply)
-                .finish(),
+                .finish_non_exhaustive(),
         }
     }
 }
