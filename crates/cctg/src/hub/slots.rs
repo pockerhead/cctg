@@ -10616,21 +10616,28 @@ impl Slots {
                 ask.sent = None;
                 ask.left = Some((update_id, conn));
             }
+            let mut current = session.to_owned();
             if let Some(bound) = self.conns.get_mut(&conn) {
                 bound.leaving = true;
                 let _ = bound.to_agent.try_send(HubMsg::Released {
                     update_id,
                     session_id: session.to_owned(),
                 });
+                current.clone_from(&bound.session);
             }
-            self.registry.agent_disconnected(session, conn);
+            // The registration to drop is the link's CURRENT binding: the
+            // answer's session may be historical, its frame read before the
+            // link followed its claude process to a new session (TASK-112
+            // QA round 8). A newer link of that session is not touched —
+            // `agent_disconnected` clears only this conn.
+            self.registry.agent_disconnected(&current, conn);
             // A leaving agent answers no read any more.
             self.fail_reads_of(conn);
-            // Its frontend files over THIS link are over too (TASK-112 QA
-            // rounds 6-7): the op cannot complete on this hub once the agent
-            // handed over. Scoped to the leaving conn: the session may
-            // already answer on a newer link, whose files continue.
-            self.cancel_front_fetches(conn, session);
+            // A leaving link serves no one: every frontend file booked over
+            // it retires, whichever session booked it (TASK-112 QA round 8).
+            // A booking made after the link followed its claude process on
+            // must not outlive the handover; files of OTHER links continue.
+            self.retire_front_fetches_of_conn(conn);
             return;
         }
         if asked {
@@ -11987,11 +11994,9 @@ impl Slots {
         bound
     }
 
-    /// The agent link `conn` no longer serves session `old`: it moved to a
-    /// successor (`/clear`, TASK-112) or is leaving after an update answer
-    /// while the session lives on elsewhere (TASK-112 QA round 7). Frontend
-    /// files accepted over it must not reach whoever the link serves next.
-    /// A queued job is cancelled before its first
+    /// The agent link `conn` moved from session `old` to a successor
+    /// (`/clear`, TASK-112): frontend files accepted for `old` over it must
+    /// not reach the successor. A queued job is cancelled before its first
     /// frame; frames already on the wire and a save already running are
     /// caught on the receiving side — the agent is told `file_cancel` and
     /// drops the transfer, published or not; the op ends `Unknown`, never
@@ -12007,8 +12012,26 @@ impl Slots {
             debug!(
                 conn,
                 session = short(old),
-                "frontend file of a link that left its session cancelled"
+                "frontend file of the previous session generation cancelled"
             );
+            self.retire_front_fetch(transfer_id);
+        }
+    }
+
+    /// The link `conn` is leaving after an update answer (TASK-112 QA
+    /// round 8): every frontend file booked over it retires, whichever
+    /// session booked it — the conn serves no one from now on, and the
+    /// answer's session may be historical (its frame read before the link
+    /// followed its claude process to a new session).
+    fn retire_front_fetches_of_conn(&mut self, conn: u64) {
+        let stale: Vec<u64> = self
+            .front_fetches
+            .iter()
+            .filter(|(_, fetch)| fetch.conn == conn)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in stale {
+            debug!(conn, "frontend file of the leaving link retired");
             self.retire_front_fetch(transfer_id);
         }
     }
@@ -12114,20 +12137,22 @@ impl Slots {
     /// enough (TASK-112 QA round 6): the slot's live binding must still be
     /// the booked session on the booked conn, or a grant after an already
     /// applied `SessionEnd` or an update handover would publish into
-    /// whatever runs next. The deferred retry re-enters here, so it
+    /// whatever runs next; and a conn marked leaving gets no grant at all
+    /// (TASK-112 QA round 8). The deferred retry re-enters here, so it
     /// re-validates the same predicate.
     fn on_front_file_ready(&mut self, conn: u64, transfer_id: u64) {
-        let current = self.front_fetches.get(&transfer_id).is_some_and(|fetch| {
-            fetch.conn == conn
-                && fetch.until > Instant::now()
-                && self.registry.is_live_top_level(&fetch.session)
-                && self
-                    .registry
-                    .sessions
-                    .get(&fetch.session)
-                    .and_then(|entry| entry.agent)
-                    == Some(conn)
-        });
+        let current = self.conns.get(&conn).is_some_and(|bound| !bound.leaving)
+            && self.front_fetches.get(&transfer_id).is_some_and(|fetch| {
+                fetch.conn == conn
+                    && fetch.until > Instant::now()
+                    && self.registry.is_live_top_level(&fetch.session)
+                    && self
+                        .registry
+                        .sessions
+                        .get(&fetch.session)
+                        .and_then(|entry| entry.agent)
+                        == Some(conn)
+            });
         if !current {
             debug!(
                 conn,
@@ -30992,6 +31017,70 @@ again"
         assert!(granted, "the live link's file is granted");
         slots.on_front_file_done(2, current.transfer_id, true);
         assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    /// TASK-112 QA round 8, B4-R7: the update answer's frame was read
+    /// while the link still served A, but the actor first processed the
+    /// Start of B (same claude process — the link followed it) and a file
+    /// for B was booked over the link. The historical answer still marks
+    /// the whole link leaving: its every booking retires, whichever session
+    /// booked it, the link's CURRENT registration is detached, and a ready
+    /// on it gets no grant.
+    #[tokio::test]
+    async fn a_historical_update_answer_retires_the_whole_leaving_link() {
+        let dir = TempDir::new("slots-front-file-leaving-historical");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // The link follows its claude process to B; the answer's frame is
+        // stamped just before that, so `session_at` reads it as A's.
+        slots.on_hook(&start(B, 10));
+        assert_eq!(slots.conns[&1].session, B);
+        let read_while_a =
+            slots.conns[&1].bindings.last().expect("B binding").0 - Duration::from_nanos(1);
+        assert_eq!(slots.session_at(1, read_while_a), A);
+        // A file for B over the same link, booked before the answer lands.
+        let rx = act(&mut slots, None, 1, front_file(B, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        assert_eq!(slots.front_fetches[&job.transfer_id].session, B);
+        assert_eq!(slots.front_fetches[&job.transfer_id].conn, 1);
+        while from_hub.try_recv().is_ok() {}
+        // The answer arrives: historical for A, but the whole link leaves.
+        slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: read_while_a,
+            msg: AgentMsg::UpdateAnswer {
+                update_id: 7,
+                outcome: UpdateOutcome::Restarting,
+            },
+        });
+        assert!(slots.conns[&1].leaving);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(
+            slots.conns[&1].cancelled_files.contains(job.transfer_id),
+            "the writer drops the transfer's queued frames"
+        );
+        // The link's current registration (B, not the historical A) is
+        // detached.
+        assert_eq!(slots.registry.sessions[B].agent, None);
+        // A ready that was already on the wire gets no grant.
+        slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: StdInstant::now(),
+            msg: AgentMsg::FrontFileReady {
+                transfer_id: job.transfer_id,
+            },
+        });
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(!granted, "no grant on a leaving link");
     }
 
     /// An overdue frontend file is cancelled like a rebound one (TASK-112
