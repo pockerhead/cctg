@@ -791,6 +791,39 @@ pub struct Dirs {
     /// What the agent switches the folder's sandbox with (TASK-090); `None`:
     /// every `sandbox_set` is answered `failed`.
     pub switch: Option<Switch>,
+    /// Test-only hold between a finished file save and its publish
+    /// (TASK-112 QA); `None` outside the tests that set one.
+    #[cfg(test)]
+    pub save_gate: Option<Arc<SaveGate>>,
+}
+
+/// A test hold between a finished save and its publish (TASK-112 QA): the
+/// loop signals the arrival and waits for [`SaveGate::open`], so a test
+/// can deliver a `file_cancel` into the event queue in between.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct SaveGate {
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl SaveGate {
+    /// Signals the arrival, then blocks until [`SaveGate::open`].
+    async fn hold(&self) {
+        self.arrived.notify_one();
+        self.release.notified().await;
+    }
+
+    /// Waits until a publish holds at the gate.
+    pub async fn wait_arrived(&self) {
+        self.arrived.notified().await;
+    }
+
+    /// Lets the publish that holds at the gate (or the next one) through.
+    pub fn open(&self) {
+        self.release.notify_one();
+    }
 }
 
 /// What the agent switches the sandbox with (TASK-090).
@@ -971,6 +1004,8 @@ pub async fn run_stdio() -> i32 {
         switch: Some(Switch {
             probe: Arc::new(sandbox::preflight::RealProbe),
         }),
+        #[cfg(test)]
+        save_gate: None,
     };
     let worker = Some(Arc::new(worker));
     let ended = serve_channel(
@@ -1213,6 +1248,10 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
     // Transfers the hub cancelled (a `/clear` rebound the link, TASK-112):
     // their frames are dropped and a finished one is never published.
     let mut cancelled: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // Hub events taken in ahead of their turn: the publish check of a
+    // finished save drains the queue for cancels (TASK-112 QA); these are
+    // served before the channel, in their order.
+    let mut pending: VecDeque<LinkEvent> = VecDeque::new();
     // A complete file from the topic being written to disk, off the loop:
     // hub events wait until its message went to Claude, so the ones after it
     // stay after it; Claude Code's lines are answered meanwhile.
@@ -1320,6 +1359,26 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                 }
             }, if saving.is_some() => {
                 saving = None;
+                // A test holds the publish here to slip a cancel in
+                // (TASK-112 QA).
+                #[cfg(test)]
+                if let Some(gate) = &dirs.save_gate {
+                    gate.hold().await;
+                }
+                // A cancel that reached the event queue while the save ran
+                // still gates the publish (TASK-112 QA): take the queued
+                // events in now — cancels act at once, the rest keep their
+                // order for the loop.
+                if let Some(events) = events.as_mut() {
+                    while let Ok(event) = events.try_recv() {
+                        match event {
+                            LinkEvent::Message(HubMsg::FileCancel { transfer_id }) => {
+                                cancelled.insert(transfer_id);
+                            }
+                            other => pending.push_back(other),
+                        }
+                    }
+                }
                 match saved {
                     // A transfer the hub cancelled while it saved (a
                     // `/clear` rebound the link, TASK-112) is not
@@ -1344,7 +1403,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     }
                 }
             }
-            event = recv_event(&mut events), if events.is_some() && saving.is_none() => match event {
+            event = recv_event(&mut events, &mut pending), if events.is_some() && saving.is_none() => match event {
                 Some(LinkEvent::Message(HubMsg::Update { update_id, release, sandbox_folder })) => {
                     let Some(worker) = worker
                         .clone()
@@ -2663,7 +2722,13 @@ fn run_switch(
     answer(outcome, reason, Some(state), Some(folder))
 }
 
-async fn recv_event(events: &mut Option<mpsc::Receiver<LinkEvent>>) -> Option<LinkEvent> {
+async fn recv_event(
+    events: &mut Option<mpsc::Receiver<LinkEvent>>,
+    pending: &mut VecDeque<LinkEvent>,
+) -> Option<LinkEvent> {
+    if let Some(event) = pending.pop_front() {
+        return Some(event);
+    }
     match events {
         Some(events) => events.recv().await,
         None => None,
@@ -3720,6 +3785,7 @@ mod tests {
             sandbox: None,
             fallback_inbox: None,
             switch: None,
+            save_gate: None,
         };
         tokio::spawn(serve_channel(
             frames_rx, ours, hub, events, dirs, None, None,
@@ -4910,11 +4976,17 @@ mod tests {
     /// Claude Code with the channel initialized, over a link to `addr`,
     /// keeping files in `work`.
     async fn claude_in(addr: SocketAddr, work: &Path) -> Claude {
-        claude_in_folder(addr, work, None).await
+        claude_in_folder(addr, work, None, None).await
     }
 
-    /// [`claude_in`] with the sandbox guard `sandbox`.
-    async fn claude_in_folder(addr: SocketAddr, work: &Path, sandbox: Option<Guard>) -> Claude {
+    /// [`claude_in`] with the sandbox guard `sandbox` and, for the cancel
+    /// race tests (TASK-112 QA), a save gate.
+    async fn claude_in_folder(
+        addr: SocketAddr,
+        work: &Path,
+        sandbox: Option<Guard>,
+        save_gate: Option<Arc<SaveGate>>,
+    ) -> Claude {
         let backoff = Backoff {
             initial: Duration::from_millis(10),
             max: Duration::from_millis(20),
@@ -4929,6 +5001,7 @@ mod tests {
             sandbox: sandbox.map(Arc::new),
             fallback_inbox: None,
             switch: None,
+            save_gate,
         };
         tokio::spawn(serve_channel(
             frames_rx,
@@ -5146,6 +5219,90 @@ mod tests {
         assert!(content.contains("отчёт.pdf"), "{content}");
     }
 
+    /// TASK-112 QA round 2: the cancel lands while the save runs — after
+    /// the last chunk, before the publish. The publish check drains the
+    /// event queue and sees it: no note to Claude, no receipt; the next
+    /// valid file still delivers.
+    #[tokio::test]
+    async fn a_cancel_during_the_save_is_not_published() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-cancel-mid-save");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let gate = Arc::new(SaveGate::default());
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            dir.path(),
+            None,
+            Some(gate.clone()),
+        )
+        .await;
+        let (mut reader, mut write) = raw_hub(&listener).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        // The whole transfer; its save holds at the gate before the publish.
+        wire::write_msg(&mut write, &front_start(2, "cancelled.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        gate.wait_arrived().await;
+        // The rebind's cancel reaches the agent while the save holds; a
+        // verdict behind it (acked once read, dropped by the channel for
+        // its invalid request id) proves the cancel sits in the agent's
+        // event queue.
+        wire::write_msg(&mut write, &HubMsg::FileCancel { transfer_id: 2 })
+            .await
+            .unwrap();
+        wire::write_msg(
+            &mut write,
+            &HubMsg::PermissionVerdict {
+                request_id: "lllll".into(),
+                behavior: wire::Behavior::Allow,
+                verdict_id: Some(99),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::PermissionAck { verdict_id: 99 }
+        );
+        gate.open();
+        // Neither the note nor the receipt came: the next note is the
+        // settle inbound, the next agent line the next file's receipt.
+        settle(&mut claude, &mut write).await;
+        wire::write_msg(&mut write, &front_start(3, "отчёт.pdf"))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        gate.open();
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 3,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("отчёт.pdf"), "{content}");
+    }
+
     #[tokio::test]
     async fn a_file_from_the_topic_is_saved_and_handed_to_claude_with_its_path() {
         let dir = crate::hub::testdir::TempDir::new("agent-inbox");
@@ -5312,7 +5469,8 @@ mod tests {
             root: root.clone(),
             marks_file: None,
         };
-        let mut claude = claude_in_folder(listener.local_addr().unwrap(), &root, Some(guard)).await;
+        let mut claude =
+            claude_in_folder(listener.local_addr().unwrap(), &root, Some(guard), None).await;
         let (mut reader, mut write) = raw_hub_files(&listener, true, false).await;
         settle(&mut claude, &mut write).await;
         let call = |id: u32, path: &str| {
@@ -5368,7 +5526,8 @@ mod tests {
             root: root.clone(),
             marks_file: None,
         };
-        let mut claude = claude_in_folder(listener.local_addr().unwrap(), &root, Some(guard)).await;
+        let mut claude =
+            claude_in_folder(listener.local_addr().unwrap(), &root, Some(guard), None).await;
         let (_reader, mut write) = raw_hub(&listener).await;
         wire::write_msg(&mut write, &file_start(1, "x.png", 0))
             .await

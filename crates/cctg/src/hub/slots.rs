@@ -12006,7 +12006,11 @@ impl Slots {
     }
 
     /// Frontend files whose fetch or receipt is overdue end `Unknown`
-    /// (TASK-112), like expired command asks.
+    /// (TASK-112), like expired command asks. The transfer is cancelled as
+    /// on a rebind (TASK-112 QA): the op is over, so its file must not
+    /// appear in the session later — a queued job stops before its first
+    /// frame, frames on the wire and a running save are dropped by the
+    /// agent on `file_cancel`.
     fn prune_front_fetches(&mut self, now: Instant) {
         let overdue: Vec<u64> = self
             .front_fetches
@@ -12016,6 +12020,10 @@ impl Slots {
             .collect();
         for transfer_id in overdue {
             if let Some(fetch) = self.front_fetches.remove(&transfer_id) {
+                fetch
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.tell_file_cancel(fetch.conn, transfer_id);
                 self.complete_action(&fetch.frontend, fetch.op, ActionOutcome::Unknown);
             }
         }
@@ -30139,6 +30147,321 @@ again"
                 });
         }
         assert!(saw, "the cancel was told on the tick");
+    }
+
+    /// An overdue frontend file is cancelled like a rebound one (TASK-112
+    /// QA), not forgotten: the job's flag is set, the agent is told
+    /// `file_cancel`, the op ends `Unknown`, and a late receipt changes
+    /// nothing.
+    #[tokio::test]
+    async fn an_overdue_frontend_file_is_cancelled_not_forgotten() {
+        let dir = TempDir::new("slots-front-file-expired");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.prune_front_fetches(Instant::now() + FRONT_FETCH_FOR + Duration::from_secs(1));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(
+            job.cancel.load(Ordering::Relaxed),
+            "the queued job is stopped before its first frame"
+        );
+        assert!(slots.front_fetches.is_empty());
+        let mut told = None;
+        while let Ok(msg) = from_hub.try_recv() {
+            if matches!(msg, HubMsg::FileCancel { .. }) {
+                told = Some(msg);
+            }
+        }
+        assert_eq!(
+            told,
+            Some(HubMsg::FileCancel {
+                transfer_id: job.transfer_id
+            }),
+            "the agent is told to drop the transfer"
+        );
+        // A late receipt settles nothing.
+        slots.on_front_file_done(1, job.transfer_id, true);
+    }
+
+    /// The agent half of the full-queue cancel test: a real agent link
+    /// config for session A.
+    fn cancel_test_agent_config(addr: std::net::SocketAddr) -> crate::agent::LinkConfig {
+        crate::agent::LinkConfig {
+            addr: crate::tls::HubAddr::plain(addr.to_string()),
+            secret: crate::wire::Secret::parse("0123456789abcdef-secret").unwrap(),
+            register: Register {
+                front_files: true,
+                session_id: A.into(),
+                host: "box".into(),
+                cwd: CWD.into(),
+                claude_pid: Some(10),
+                verdict_ack: true,
+                transcript_reads: false,
+                console_keys: false,
+                console_commands: false,
+                console_line_chars: 0,
+                client: None,
+                files: false,
+                session_reads: false,
+                status_lines: false,
+                private_place: false,
+                enrolled: None,
+                heartbeat: false,
+                sandbox: None,
+            },
+            backoff: crate::agent::Backoff {
+                initial: Duration::from_millis(10),
+                max: Duration::from_millis(20),
+            },
+            replay: None,
+            heartbeat: crate::wire::Heartbeat::default(),
+            status: None,
+            sandbox: None,
+        }
+    }
+
+    /// A fake Claude Code for the real agent of the cancel test: frames in,
+    /// JSON-RPC lines out.
+    struct CancelTestClaude {
+        frames: mpsc::Sender<crate::agent::Frame>,
+        out: tokio::io::BufReader<tokio::io::DuplexStream>,
+    }
+
+    impl CancelTestClaude {
+        async fn send(&mut self, line: &str) {
+            self.frames
+                .send(crate::agent::Frame::Line(format!("{line}\n").into_bytes()))
+                .await
+                .unwrap();
+        }
+
+        async fn recv(&mut self) -> serde_json::Value {
+            let mut line = Vec::new();
+            tokio::time::timeout(WAIT, crate::wire::read_line(&mut self.out, &mut line))
+                .await
+                .expect("a line in time")
+                .expect("a whole line");
+            serde_json::from_slice(&line).expect("one JSON object per line")
+        }
+    }
+
+    /// The wire between the actor's agent queue and the real agent: the
+    /// handshake is answered at once, hub frames flow only after `go` (the
+    /// test fills the queue first), agent frames go to the test.
+    async fn cancel_test_bridge(
+        mut from_hub: mpsc::Receiver<HubMsg>,
+        stream: tokio::net::TcpStream,
+        ready: oneshot::Sender<()>,
+        go: oneshot::Receiver<()>,
+        to_test: mpsc::Sender<AgentMsg>,
+    ) {
+        let (read, mut write) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(read);
+        let mut line = Vec::new();
+        for _ in 0..2 {
+            crate::wire::read_line(&mut reader, &mut line)
+                .await
+                .expect("the agent handshake");
+            line.clear();
+        }
+        crate::wire::write_msg(
+            &mut write,
+            &HubMsg::Registered {
+                files: false,
+                albums: false,
+                heartbeat: false,
+            },
+        )
+        .await
+        .expect("the handshake answer");
+        let _ = ready.send(());
+        let _ = go.await;
+        let pump = tokio::spawn(async move {
+            loop {
+                let mut line = Vec::new();
+                match crate::wire::read_line(&mut reader, &mut line).await {
+                    Ok(()) if !line.is_empty() => {
+                        let msg: AgentMsg = crate::wire::decode(&line).expect("an agent frame");
+                        if to_test.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+        while let Some(msg) = from_hub.recv().await {
+            if crate::wire::write_msg(&mut write, &msg).await.is_err() {
+                break;
+            }
+        }
+        pump.abort();
+    }
+
+    /// TASK-112 QA round 2, the full-queue variant with a real agent: the
+    /// rebind's cancel waits in `cancel_untold` behind a full agent queue,
+    /// a tick delivers it while the save still holds, and the publish is
+    /// gated all the same — no note to Claude, no receipt; the successor
+    /// session's next valid file delivers.
+    #[tokio::test]
+    async fn a_file_cancel_held_back_by_a_full_queue_still_gates_the_publish() {
+        let dir = TempDir::new("slots-front-file-cancel-full-gate");
+        let (_fake, mut slots, from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // The real agent over TCP, its publish held at a test gate.
+        let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        )))
+        .await
+        .unwrap();
+        let gate = Arc::new(crate::agent::SaveGate::default());
+        let (outbox, events) =
+            crate::agent::spawn(cancel_test_agent_config(listener.local_addr().unwrap()));
+        let (frames, frames_rx) = mpsc::channel(16);
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let dirs = crate::agent::Dirs {
+            project: None,
+            work: Some(dir.path().to_owned()),
+            claude: None,
+            sandbox: None,
+            fallback_inbox: None,
+            switch: None,
+            save_gate: Some(gate.clone()),
+        };
+        tokio::spawn(crate::agent::serve_channel(
+            frames_rx,
+            ours,
+            crate::channel::Hub::Link(outbox),
+            Some(events),
+            dirs,
+            None,
+            None,
+        ));
+        let mut claude = CancelTestClaude {
+            frames,
+            out: tokio::io::BufReader::new(theirs),
+        };
+        claude
+            .send(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)
+            .await;
+        assert_eq!(claude.recv().await["id"], 0);
+        claude
+            .send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await;
+        let (stream, _) = listener.accept().await.unwrap();
+        let (ready, handshake) = oneshot::channel();
+        let (go, wait) = oneshot::channel();
+        let (agent_tx, mut agent_rx) = mpsc::channel(16);
+        tokio::spawn(cancel_test_bridge(from_hub, stream, ready, wait, agent_tx));
+        handshake.await.expect("the agent registered");
+        // A frontend file for A; the fetch worker (the test) puts its
+        // frames into the agent's queue, which is then filled to the brim.
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        let start_of = |transfer_id: u64, name: &str, size: usize| HubMsg::FileStart {
+            transfer_id,
+            name: name.into(),
+            size: size as u64,
+            kind: crate::wire::FileKind::Document,
+            content: "подпись".into(),
+            meta: BTreeMap::from([("origin".to_owned(), "frontend".to_owned())]),
+            front: true,
+        };
+        {
+            let bound = slots.conns.get_mut(&1).expect("conn");
+            bound
+                .to_agent
+                .try_send(start_of(transfer_id, "отчёт.pdf", bytes.len()))
+                .expect("the start fits");
+            for piece in files::chunks(transfer_id, &bytes) {
+                bound
+                    .to_agent
+                    .try_send(HubMsg::FileChunk(piece))
+                    .expect("a chunk fits");
+            }
+            while bound.to_agent.try_send(HubMsg::Ping).is_ok() {}
+        }
+        // /clear: the link moves to B; the cancel does not fit the queue.
+        slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(slots.conns[&1].cancel_untold, vec![transfer_id]);
+        // The bridge drains the queue to the agent: start, chunks, pings;
+        // the save of the whole transfer holds before the publish.
+        let _ = go.send(());
+        gate.wait_arrived().await;
+        // The tick tells the cancel; a verdict behind it is acked once the
+        // cancel sits in the agent's event queue (the channel drops the
+        // verdict for its invalid request id).
+        slots.on_tick();
+        assert!(slots.conns[&1].cancel_untold.is_empty());
+        slots
+            .conns
+            .get_mut(&1)
+            .expect("conn")
+            .to_agent
+            .try_send(HubMsg::PermissionVerdict {
+                request_id: "lllll".into(),
+                behavior: Behavior::Allow,
+                verdict_id: Some(99),
+            })
+            .expect("the verdict fits");
+        let ack = tokio::time::timeout(WAIT, agent_rx.recv())
+            .await
+            .expect("the ack in time")
+            .expect("an agent message");
+        assert_eq!(ack, AgentMsg::PermissionAck { verdict_id: 99 });
+        // The publish is released: the cancel gates it.
+        gate.open();
+        // The successor session's next valid file still delivers.
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        {
+            let bound = slots.conns.get_mut(&1).expect("conn");
+            bound
+                .to_agent
+                .try_send(start_of(second_id, "ok.bin", second.len()))
+                .expect("the start fits");
+            for piece in files::chunks(second_id, &second) {
+                bound
+                    .to_agent
+                    .try_send(HubMsg::FileChunk(piece))
+                    .expect("a chunk fits");
+            }
+        }
+        gate.open();
+        // The first receipt is the second file's (never the cancelled
+        // one's), and it settles the second op.
+        let receipt = tokio::time::timeout(WAIT, agent_rx.recv())
+            .await
+            .expect("the receipt in time")
+            .expect("an agent message");
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // The first file note Claude sees is the second file's.
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
     }
 
     // ---- TASK-112: interrupt from a frontend ----
