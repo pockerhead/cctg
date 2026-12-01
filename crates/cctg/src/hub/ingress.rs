@@ -724,7 +724,12 @@ async fn agent_session(
                     // Frames of a transfer the slots actor cancelled while
                     // they waited here never go out (TASK-112): the agent
                     // must not complete a file whose session generation is
-                    // over.
+                    // over. This check is a publish grant's commit point
+                    // (TASK-112 QA round 7): past it the grant is as good as
+                    // on the wire — a destination change the hub processes
+                    // during the write below is indistinguishable from one
+                    // processed after the frame reached TCP, and revoking it
+                    // would take a lock held across an await.
                     if cancelled_files.drop_frame(&msg) {
                         debug!(conn, "frame of a cancelled file dropped");
                         continue;

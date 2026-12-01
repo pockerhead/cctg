@@ -2190,6 +2190,12 @@ struct Conn {
     /// Publish grants that found the queue full; told again on a tick,
     /// each re-validated against the fetch book first (TASK-112).
     grant_untold: Vec<u64>,
+    /// When the deferred grants retry, fixed once when the first of them
+    /// was deferred (TASK-112 QA round 7): recomputing `now +
+    /// BOUND_RETRY` after every actor event would let steady unrelated
+    /// traffic postpone the retry past the agent's grant wait. `Some`
+    /// exactly while `grant_untold` is not empty.
+    grant_retry_at: Option<Instant>,
     /// Shared with the link's writer: frames of a cancelled transfer still
     /// in the queue are dropped unsent (TASK-112, [`CancelledFiles`]).
     cancelled_files: CancelledFiles,
@@ -3204,13 +3210,25 @@ impl Slots {
         } else {
             deadline.min(now + BODY_RETRY_CHECK)
         };
-        let deadline = if self.conns.values().any(|bound| {
-            bound.untold || !bound.cancel_untold.is_empty() || !bound.grant_untold.is_empty()
-        }) {
+        let deadline = if self
+            .conns
+            .values()
+            .any(|bound| bound.untold || !bound.cancel_untold.is_empty())
+        {
             deadline.min(now + BOUND_RETRY)
         } else {
             deadline
         };
+        // A deferred publish grant retries at the instant fixed when it was
+        // first deferred (TASK-112 QA round 7), never re-derived from `now`:
+        // a past instant must still wake the actor at once, or an event
+        // burst that outlasted the instant would starve the retry.
+        let deadline = self
+            .conns
+            .values()
+            .filter(|bound| !bound.grant_untold.is_empty())
+            .filter_map(|bound| bound.grant_retry_at)
+            .fold(deadline, Instant::min);
         let deadline = self
             .gathers
             .values()
@@ -3286,7 +3304,7 @@ impl Slots {
                         );
                     }
                 }
-                if self.registry.agent_connected(&session, conn) {
+                if self.bind_agent(&session, conn) {
                     info!(
                         conn,
                         session = short(&session),
@@ -3325,6 +3343,7 @@ impl Slots {
                         untold: false,
                         cancel_untold: Vec::new(),
                         grant_untold: Vec::new(),
+                        grant_retry_at: None,
                         cancelled_files,
                         leaving: false,
                         private_place: register.private_place,
@@ -3564,7 +3583,7 @@ impl Slots {
         let Some(heir) = self.heir(session) else {
             return;
         };
-        if self.registry.agent_connected(session, heir) {
+        if self.bind_agent(session, heir) {
             info!(
                 conn = heir,
                 gone,
@@ -3645,7 +3664,7 @@ impl Slots {
         if self.pending.get(&old) == Some(&conn) {
             self.pending.remove(&old);
         }
-        if self.registry.agent_connected(&session, conn) {
+        if self.bind_agent(&session, conn) {
             info!(
                 conn,
                 from = short(&old),
@@ -3686,17 +3705,15 @@ impl Slots {
         if matches!(post.event, HookEvent::SessionEnd { .. }) {
             self.scanned.remove(session);
             self.title_failures.remove(session);
-            // The run is really over (not a nested `claude -p --resume` of
-            // it, whose SessionEnd the registry ignores): its frontend
-            // files must not reach whatever runs next (TASK-112 QA round 6).
-            if self
-                .registry
-                .sessions
-                .get(session)
-                .is_some_and(|entry| entry.ended)
-            {
-                self.retire_front_fetches_of_session(session);
-            }
+        }
+        // The hook's really-ended sessions — its own SessionEnd (a nested
+        // `claude -p --resume`'s End, which the registry ignores, ends
+        // nothing), a start that replaced them, a reap of their dead claude
+        // processes: their frontend files are retired exactly as on a
+        // rebind (TASK-112 QA rounds 6-7), or a grant queued before the end
+        // would publish into whatever runs next.
+        for gone in &followup.ended_sessions {
+            self.retire_front_fetches_of_session(gone);
         }
         for gone in &followup.reaped {
             info!(
@@ -3709,7 +3726,7 @@ impl Slots {
         if self.registry.sessions.contains_key(session)
             && let Some(conn) = self.pending.remove(session)
         {
-            self.registry.agent_connected(session, conn);
+            self.bind_agent(session, conn);
         }
         if let HookEvent::SessionStart {
             claude_pid: Some(pid),
@@ -10609,9 +10626,11 @@ impl Slots {
             self.registry.agent_disconnected(session, conn);
             // A leaving agent answers no read any more.
             self.fail_reads_of(conn);
-            // Its frontend files are over too (TASK-112 QA round 6): the
-            // op cannot complete on this hub once the agent handed over.
-            self.retire_front_fetches_of_session(session);
+            // Its frontend files over THIS link are over too (TASK-112 QA
+            // rounds 6-7): the op cannot complete on this hub once the agent
+            // handed over. Scoped to the leaving conn: the session may
+            // already answer on a newer link, whose files continue.
+            self.cancel_front_fetches(conn, session);
             return;
         }
         if asked {
@@ -10945,7 +10964,7 @@ impl Slots {
             entry.restart_agents.clear();
             self.registry.dirty = true;
         }
-        if self.registry.agent_connected(session, conn) {
+        if self.bind_agent(session, conn) {
             info!(conn, session = short(session), "leaving agent stays");
         }
     }
@@ -11934,9 +11953,45 @@ impl Slots {
         Exec::Pending
     }
 
-    /// The agent link `conn` moved from session `old` to a successor
-    /// (`/clear`, TASK-112): frontend files accepted for `old` must not
-    /// reach the successor. A queued job is cancelled before its first
+    /// Binds `conn` as `session`'s agent link
+    /// ([`Registry::agent_connected`]) and retires the frontend files
+    /// booked on the link it replaces
+    /// (TASK-112 QA round 7): a grant already queued on the old link's
+    /// writer must not settle its op once the session answers on the new
+    /// link. Scoped to the replaced conn — the session lives on, and files
+    /// booked on the new link are not touched.
+    fn bind_agent(&mut self, session: &str, conn: u64) -> bool {
+        let replaced = self
+            .registry
+            .sessions
+            .get(session)
+            .and_then(|entry| entry.agent)
+            .filter(|old| *old != conn);
+        let bound = self.registry.agent_connected(session, conn);
+        if bound && let Some(old) = replaced {
+            let stale: Vec<u64> = self
+                .front_fetches
+                .iter()
+                .filter(|(_, fetch)| fetch.session == session && fetch.conn == old)
+                .map(|(transfer_id, _)| *transfer_id)
+                .collect();
+            for transfer_id in stale {
+                debug!(
+                    conn = old,
+                    session = short(session),
+                    "frontend file of the replaced agent link retired"
+                );
+                self.retire_front_fetch(transfer_id);
+            }
+        }
+        bound
+    }
+
+    /// The agent link `conn` no longer serves session `old`: it moved to a
+    /// successor (`/clear`, TASK-112) or is leaving after an update answer
+    /// while the session lives on elsewhere (TASK-112 QA round 7). Frontend
+    /// files accepted over it must not reach whoever the link serves next.
+    /// A queued job is cancelled before its first
     /// frame; frames already on the wire and a save already running are
     /// caught on the receiving side — the agent is told `file_cancel` and
     /// drops the transfer, published or not; the op ends `Unknown`, never
@@ -11952,14 +12007,16 @@ impl Slots {
             debug!(
                 conn,
                 session = short(old),
-                "frontend file of the previous session generation cancelled"
+                "frontend file of a link that left its session cancelled"
             );
             self.retire_front_fetch(transfer_id);
         }
     }
 
-    /// The session's run is over (its `SessionEnd` was applied, TASK-112 QA
-    /// round 6): its frontend files are retired exactly as on a rebind, or
+    /// The session's run is over (the registry listed it in the hook's
+    /// `ended_sessions`: its own `SessionEnd`, a start that replaced it, or
+    /// a reap — TASK-112 QA rounds 6-7): its frontend files are retired
+    /// exactly as on a rebind, or
     /// a grant issued before the successor's `SessionStart` would publish
     /// into the successor. Keyed by the booking's session, not the conn:
     /// the registry has already dropped the session's agent, and the
@@ -12095,6 +12152,13 @@ impl Slots {
             Err(mpsc::error::TrySendError::Full(_)) => {
                 debug!(conn, "agent queue full; the publish grant is told later");
                 bound.grant_untold.push(transfer_id);
+                // The retry instant is fixed once, at the first deferral
+                // (TASK-112 QA round 7): a deadline recomputed after every
+                // actor event would let steady unrelated traffic postpone
+                // the retry past the agent's grant wait.
+                bound
+                    .grant_retry_at
+                    .get_or_insert_with(|| Instant::now() + BOUND_RETRY);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -16919,7 +16983,12 @@ impl Slots {
             .map(|(conn, _)| *conn)
             .collect();
         for conn in untold_grants {
-            let ids = std::mem::take(&mut self.conns.get_mut(&conn).expect("listed").grant_untold);
+            let ids = {
+                let bound = self.conns.get_mut(&conn).expect("listed");
+                // The taken grants re-arm the instant if they defer again.
+                bound.grant_retry_at = None;
+                std::mem::take(&mut bound.grant_untold)
+            };
             for transfer_id in ids {
                 // Re-validated: a rebind or expiry since the ready wins over
                 // the deferred grant, exactly as if it came first.
@@ -30580,11 +30649,11 @@ again"
         assert!(!granted, "no grant after the agent left");
     }
 
-    /// TASK-112 QA round 6, B2: the agent reconnected and the registry
-    /// bound the session to the new link while the old one is still open —
-    /// the booking's conn is no longer the session's agent, so the ready on
-    /// the stale link gets no grant (the live-binding check itself; no
-    /// retirement path fires here).
+    /// TASK-112 QA round 6, B2 / round 7, B1: the agent reconnected and the
+    /// registry bound the session to the new link while the old one is
+    /// still open — the replacement itself retires the old link's booking
+    /// (the op `Unknown`, the writer marked, the agent told `file_cancel`),
+    /// and a ready on the stale link gets no grant.
     #[tokio::test]
     async fn a_grant_on_a_replaced_link_is_refused() {
         let dir = TempDir::new("slots-front-file-grant-stale-link");
@@ -30594,15 +30663,29 @@ again"
         slots.fetcher = Some(jobs);
         let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
         let job = queue.try_recv().expect("a fetch job");
-        // The agent's reconnect: the session's agent is conn 2 now.
+        // The agent's reconnect: the session's agent is conn 2 now, and the
+        // booking of the replaced link is retired by the binding itself.
         let _second = connect_queue(&mut slots, 2, A, Some(10), 8);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(
+            slots.conns[&1].cancelled_files.contains(job.transfer_id),
+            "the old writer drops the transfer's queued frames"
+        );
+        let mut told = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            told |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(told, "the old link's agent is told to drop the transfer");
         slots.on_front_file_ready(1, job.transfer_id);
         let mut granted = false;
         while let Ok(msg) = from_hub.try_recv() {
             granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
         }
         assert!(!granted, "no grant on the stale link");
-        drop(rx);
     }
 
     /// TASK-112 QA round 6, B3: a grant deferred by a full queue is the
@@ -30711,6 +30794,204 @@ again"
             granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
         }
         assert!(!granted, "no grant off a retired booking");
+    }
+
+    /// TASK-112 QA round 7, B1: the grant is already queued for the old
+    /// link's writer when the session's NEW link registers — the
+    /// replacement retires the booking like a rebind, the writer's cancel
+    /// mark drops the queued grant unsent, and the op ends `Unknown`.
+    #[tokio::test]
+    async fn a_grant_queued_before_the_link_was_replaced_is_dropped_by_the_writer() {
+        let dir = TempDir::new("slots-front-file-grant-before-replace");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The writer pauses before the ready reaches the actor: the grant
+        // the actor queues waits in the writer, unsent.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        // The agent reconnects: conn 2 takes the session over while the old
+        // writer still holds the grant.
+        let _second = connect_queue(&mut rig.slots, 2, A, Some(10), 8);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(rig.slots.front_fetches.is_empty());
+        assert!(
+            rig.slots.conns[&1].cancelled_files.contains(transfer_id),
+            "the old writer drops the queued grant"
+        );
+        // The old writer resumes: the grant is dropped unsent, the cancel
+        // goes out; the ack of a verdict behind it proves the agent read
+        // all of it — a leaked grant would have published (the save gate is
+        // open) and its receipt would have come before the ack.
+        rig.flow.send(true).expect("the bridge listens");
+        rig.read_barrier(97).await;
+    }
+
+    /// TASK-112 QA round 7, B1: the session's claude died without a
+    /// SessionEnd and the reaper ended it (another session's start reported
+    /// the device's live pids) — its frontend files are retired like on a
+    /// SessionEnd: the queued grant is marked off the writer, the agent is
+    /// told `file_cancel`, the op ends `Unknown`.
+    #[tokio::test]
+    async fn a_reaped_sessions_queued_grant_is_retired() {
+        let dir = TempDir::new("slots-front-file-grant-reaped");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        // The grant is already queued for the writer.
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert!(matches!(
+            from_hub.try_recv(),
+            Ok(HubMsg::FrontFilePublish { .. })
+        ));
+        // A's claude is gone without a SessionEnd; C's start reports the
+        // live pids and the reaper ends A.
+        slots.registry.forget_recent_starts();
+        let mut next = start(C, 30);
+        next.live_claude_pids = Some(vec![30]);
+        slots.on_hook(&next);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(
+            slots.conns[&1].cancelled_files.contains(job.transfer_id),
+            "the writer drops the queued grant"
+        );
+        let mut told = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            told |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(told, "the agent is told to drop the transfer");
+    }
+
+    /// TASK-112 QA round 7, B3: unrelated actor events every 500 ms do not
+    /// postpone a deferred grant's retry — its instant was fixed at the
+    /// deferral, and the real run loop sends the grant at about a second,
+    /// well inside the agent's 15 s wait.
+    #[tokio::test(start_paused = true)]
+    async fn steady_traffic_does_not_postpone_the_deferred_grants_retry() {
+        let dir = TempDir::new("slots-front-file-grant-traffic");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let _rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert_eq!(slots.conns[&1].grant_untold, vec![job.transfer_id]);
+        assert_eq!(
+            slots.conns[&1].grant_retry_at,
+            Some(Instant::now() + BOUND_RETRY),
+            "the retry instant is fixed at the deferral"
+        );
+        // Room again; the real run loop, with an unrelated event (a command
+        // answer posted in a topic no slot has) every 500 ms of virtual
+        // time.
+        let _ = from_hub.try_recv();
+        let (agents, agents_rx) = mpsc::channel(16);
+        let (hooks, hooks_rx) = mpsc::channel(16);
+        let (control, control_rx) = mpsc::unbounded_channel();
+        tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
+        tokio::task::yield_now().await;
+        let start = Instant::now();
+        let mut granted_at = None;
+        for _ in 0..20 {
+            control
+                .send(Control::Posted {
+                    place: Place::topic(Chat::GROUP, 999),
+                })
+                .expect("the actor listens");
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(500)).await;
+            while let Ok(msg) = from_hub.try_recv() {
+                if msg
+                    == (HubMsg::FrontFilePublish {
+                        transfer_id: job.transfer_id,
+                    })
+                {
+                    granted_at.get_or_insert(Instant::now() - start);
+                }
+            }
+            if granted_at.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let granted_at = granted_at.expect("the grant went out despite the traffic");
+        assert!(
+            granted_at <= Duration::from_secs(3),
+            "the retry kept its fixed instant, not postponed by the traffic: {granted_at:?}"
+        );
+        drop(agents);
+        drop(hooks);
+        drop(control);
+    }
+
+    /// TASK-112 QA round 7, B4: the session moved to a new link, a file is
+    /// in flight on it, and the OLD link's update answer (`Reloading`)
+    /// arrives while the old link is still open — only the leaving link's
+    /// files retire; the live link's file continues and is granted.
+    #[tokio::test]
+    async fn a_leaving_links_answer_retires_only_its_own_links_files() {
+        let dir = TempDir::new("slots-front-file-leaving-scoped");
+        let (_fake, mut slots, _from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // A file booked over the old link; the session then moves to conn 2
+        // (the replacement itself retires the old link's booking, B1 above).
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let _job = queue.try_recv().expect("a fetch job");
+        let mut second = connect_queue(&mut slots, 2, A, Some(10), 8);
+        slots.conns.get_mut(&2).expect("conn").front_files = true;
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        // A file in flight on the session's current link.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let current = queue.try_recv().expect("a fetch job");
+        assert_eq!(slots.front_fetches[&current.transfer_id].conn, 2);
+        // The old link's update answer arrives: the session lives on conn 2,
+        // so only the leaving link's own files retire — none are left.
+        slots.on_update_answer(1, A, 7, UpdateOutcome::Reloading);
+        assert!(slots.conns[&1].leaving);
+        assert!(
+            slots.front_fetches.contains_key(&current.transfer_id),
+            "the live link's file continues"
+        );
+        assert!(
+            !slots.conns[&2]
+                .cancelled_files
+                .contains(current.transfer_id),
+            "the live link's writer is not marked"
+        );
+        // Its ready is granted, and its receipt settles the op.
+        slots.on_front_file_ready(2, current.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = second.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: current.transfer_id,
+                });
+        }
+        assert!(granted, "the live link's file is granted");
+        slots.on_front_file_done(2, current.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
     }
 
     /// An overdue frontend file is cancelled like a rebound one (TASK-112
