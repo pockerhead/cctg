@@ -22,6 +22,38 @@ pub fn human(at: &str) -> Option<String> {
     ))
 }
 
+/// The generated name of a pasted image (TASK-113), in the local time of
+/// the paste: `clipboard-YYYYMMDD-HHMMSS.png`. Pure; the tests drive it
+/// with a fixed instant and offset.
+pub fn clipboard_name(at: OffsetDateTime, offset: time::UtcOffset) -> String {
+    let local = at.to_offset(offset);
+    format!(
+        "clipboard-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
+        local.year(),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        local.second(),
+    )
+}
+
+/// The name for a just-pasted image. The clock is platform-split: the
+/// locked `time` has no wasm feature, so its `now_utc` would panic in the
+/// browser (std `SystemTime::now` is unimplemented there); the browser
+/// answers through `js_sys::Date`.
+pub fn clipboard_now() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    let now = OffsetDateTime::now_utc();
+    #[cfg(target_arch = "wasm32")]
+    let now = match OffsetDateTime::from_unix_timestamp_nanos((js_sys::Date::now() * 1e6) as i128) {
+        Ok(now) => now,
+        // A browser clock outside the representable range: a fixed name.
+        Err(_) => return "clipboard.png".to_owned(),
+    };
+    clipboard_name(now, local_offset_at(now))
+}
+
 /// [`human`]'s pure core: both moments already in their own local time
 /// (each with the offset of its own date), the tests drive it directly.
 pub fn label(local: OffsetDateTime, now: OffsetDateTime) -> String {
@@ -158,6 +190,19 @@ mod tests {
         assert_eq!(
             label(utc.to_offset(local_offset_at(utc)), now_local),
             label(offset.to_offset(local_offset_at(offset)), now_local),
+        );
+    }
+
+    /// TASK-113: the pasted image's name carries the paste's LOCAL stamp —
+    /// 22:30:45 UTC at +03:00 is already the next day's 01:30:45.
+    #[test]
+    fn a_pasted_image_name_carries_the_local_stamp() {
+        let at = at("2026-12-01T22:30:45Z");
+        let offset = time::UtcOffset::from_whole_seconds(3 * 3600).unwrap();
+        assert_eq!(clipboard_name(at, offset), "clipboard-20261202-013045.png");
+        assert_eq!(
+            clipboard_name(at, time::UtcOffset::UTC),
+            "clipboard-20261201-223045.png"
         );
     }
 }

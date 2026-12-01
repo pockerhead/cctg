@@ -36,6 +36,10 @@ scenes.push(
     { ...mobileSession, name: 'mob-long-answer', long: { ...long, answer: true } },
     { ...mobileSession, name: 'mob-long-text', long: { ...fullText, answer: false }, reload: true },
     { ...mobileSession, name: 'mob-storage-denied', long: { ...fullText, answer: false }, denyStorage: true },
+    // TASK-113: clipboard image paste. The only scene with the actions/files
+    // caps, so the composer mounts; the mock peer paces one upload.
+    { name: 'desk-paste', width: 1440, height: 900, slot: 2, title: '[atlas] indexer · Обновление индекса',
+        request: 'Обновить индекс заметок', paste: true, caps: ['fleet', 'items', 'actions', 'files'] },
 );
 const TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -64,6 +68,8 @@ const ws = `${base.replace('http:', 'ws:')}/v1/front`;
 const frontendId = 'decafbad';
 const secret = `cctgf_${frontendId}_${randomBytes(32).toString('hex')}`;
 const code = 'smoke-only';
+// A real 1x1 PNG for the paste scene (TASK-113).
+const PASTE_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 const runs = [
     { name: 'webgpu', cpu: 'off', args: [
@@ -198,14 +204,27 @@ try {
         const firstFrames = scene.slot ? sessionFrames : attachedFrames;
         const expectedFrames = [...firstFrames,
             ...(scene.reload || scene.denyStorage ? [...reattachFrames, '3:read_items', '3:watch'] : []),
+            // The paste scene opens a second live root mid-scene (review A1);
+            // the first feed stays watched in the LRU, so the switch is one
+            // read_items + watch pair and the switch back is silent.
+            ...(scene.paste ? ['2:read_items', '2:watch', '2:file_start', '2:file_chunk'] : []),
         ];
         const session = scene.slot ? slots[scene.slot - 1].current_session : null;
+        // The sessions the scene's read_items/watch pairs belong to, in
+        // order: the paste scene opens a second live root mid-scene (review
+        // A1); a reload re-opens the same session. Extra pairs (a reload
+        // after the switch) stay on the last listed session.
+        const feedSessions = scene.paste ? [session, slots[0].current_session] : [session];
+        let feed = -1;
+        const feedSession = () => feedSessions[Math.min(feed, feedSessions.length - 1)];
         const items = scene.long ? [...initialItems, longItem(scene.long)] : initialItems;
         const browser = await chromium.launch({ headless: true, args: run.args });
         const errors = [];
         const frames = [];
         let sockets = 0;
         let gpu = false;
+        // The paste scene's one upload, captured by the mock peer.
+        let upload = null;
         try {
             const page = await browser.newPage({
                 viewport: { width: scene.width, height: scene.height }, deviceScaleFactor: 1,
@@ -260,20 +279,36 @@ try {
                         } else if (msg.type === 'attach_frontend') {
                             assert.ok(msg.caps.includes('fleet') && msg.caps.includes('items'));
                             assert.equal(msg.client.name, 'cctg-web');
-                            socket.send(JSON.stringify({ v: 1, type: 'attached', caps: ['fleet', 'items'],
+                            socket.send(JSON.stringify({ v: 1, type: 'attached',
+                                caps: scene.caps ?? ['fleet', 'items'],
                                 frontend_id: frontendId, display_name: 'Fixture owner' }));
                             socket.send(snapshot);
                         } else if (msg.type === 'read_items') {
-                            assert.equal(msg.session, session);
+                            feed += 1;
+                            assert.equal(msg.session, feedSession());
                             assert.ok(msg.agent == null && msg.at.dir === 'before' && msg.at.to == null);
                             assert.ok(Number.isSafeInteger(msg.req) && msg.req > 0);
                             socket.send(JSON.stringify({ v: 1, type: 'items', req: msg.req,
                                 page: { from: 0, to: 20, items } }));
                         } else if (msg.type === 'watch') {
-                            assert.equal(msg.session, session);
+                            assert.equal(msg.session, feedSession());
                             assert.equal(msg.from, 20);
-                            socket.send(JSON.stringify({ v: 1, type: 'live', session,
+                            socket.send(JSON.stringify({ v: 1, type: 'live', session: msg.session,
                                 page: { from: 20, to: 40, items: [agentText(20, liveText, true)] } }));
+                        } else if (msg.type === 'file_start') {
+                            assert.ok(scene.paste, 'an unexpected upload');
+                            assert.equal(msg.session, session);
+                            // op is a u64: past 2^53 a JSON number rounds, so
+                            // the mock echoes the raw digits, never the parsed value.
+                            const rawOp = /"op":(\d+)/.exec(data)?.[1];
+                            assert.ok(rawOp, 'file_start carries an op');
+                            upload = { op: rawOp, name: msg.name, size: msg.size, text: msg.text };
+                            socket.send(`{"v":1,"type":"file_progress","op":${rawOp},"next_offset":0}`);
+                        } else if (msg.type === 'file_chunk') {
+                            assert.equal(/"op":(\d+)/.exec(data)?.[1], upload?.op);
+                            assert.equal(msg.offset, 0);
+                            upload.chunk = msg.data;
+                            socket.send(`{"v":1,"type":"action_ack","op":${upload.op},"outcome":"accepted"}`);
                         }
                     } catch (e) {
                         errors.push(`mock peer: ${e.message}`);
@@ -319,9 +354,12 @@ try {
             if (scene.reload) await checkSearchIme(page, mirror, search, click, scene);
 
             const live = mirror.getByText(liveText, { exact: true });
+            const composer = mirror.getByRole('textbox', { name: 'Сообщение в сессию', exact: true });
             const selectSession = () => click(mirror.getByRole('treeitem', { name: scene.title, exact: true }));
             const waitSession = async ({ waitLive = true } = {}) => {
-                await footer.waitFor();
+                // The paste scene's caps mount the composer instead of the read-only line.
+                if (scene.paste) await composer.waitFor();
+                else await footer.waitFor();
                 await mirror.getByText(scene.request, { exact: true }).waitFor();
                 if (waitLive) await live.waitFor();
             };
@@ -371,6 +409,83 @@ try {
                 } else {
                     await mirror.getByText(initialText, { exact: true }).waitFor();
                     await shot();
+                }
+                if (scene.paste) {
+                    // Synthetic ClipboardEvents prove the paste-handler integration
+                    // (bridge → rune → the composer's hook), not OS clipboard coverage.
+                    const pngBytes = Buffer.from(PASTE_PNG, 'base64');
+                    const waitFrames = async n => {
+                        for (let i = 0; i < 200 && frames.length < n; i++) await new Promise(r => setTimeout(r, 50));
+                        assert.equal(frames.length, n, 'the expected wire frames arrived');
+                    };
+                    await click(composer);
+                    // Review A1: a clipboard read that resolves only after a
+                    // root switch must not attach to the new root. The paste's
+                    // captured target path is scoped to the starting root (the
+                    // composer block's key carries the root), so rune drops the
+                    // deferred paste once another root's composer has focus.
+                    await page.evaluate(bytes => {
+                        const original = File.prototype.arrayBuffer;
+                        window.__pasteGate = new Promise(resolve => {
+                            window.__releasePaste = () => {
+                                File.prototype.arrayBuffer = original;
+                                resolve();
+                            };
+                        });
+                        File.prototype.arrayBuffer = function () {
+                            return this.name === 'gated.png'
+                                ? window.__pasteGate.then(() => original.call(this))
+                                : original.call(this);
+                        };
+                        const dt = new DataTransfer();
+                        dt.items.add(new File([new Uint8Array(bytes)], 'gated.png', { type: 'image/png' }));
+                        document.activeElement.dispatchEvent(
+                            new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                    }, [...pngBytes]);
+                    // Switch to another live root and focus its composer while
+                    // the read is still gated.
+                    const switched = frames.length + 2;
+                    await click(mirror.getByRole('treeitem', { name: '[atlas] notebook · Навигация в заметках', exact: true }));
+                    await waitFrames(switched);
+                    await click(composer);
+                    await page.evaluate(() => window.__releasePaste());
+                    // A leaked stage may land a beat after the release; give
+                    // it a window before declaring the paste dropped.
+                    const leaked = await mirror.getByText(/^📎 clipboard-\d{8}-\d{6}\.png$/)
+                        .waitFor({ timeout: 3000 }).then(() => true, () => false);
+                    assert.ok(!leaked, 'a paste started in another root must not stage here');
+                    // Back to the scene's own root for the real paste flow; the
+                    // feed is still watched, so the switch sends no frames — the
+                    // saved UI slot is the deterministic signal it happened.
+                    await selectSession();
+                    await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.view_v2?.slot === 2, uiPrefs);
+                    await waitSession();
+                    await click(composer);
+                    await page.keyboard.insertText('подпись из браузера');
+                    await page.evaluate(bytes => {
+                        const dt = new DataTransfer();
+                        dt.items.add(new File([new Uint8Array(bytes)], 'screenshot.png', { type: 'image/png' }));
+                        document.activeElement.dispatchEvent(
+                            new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                    }, [...pngBytes]);
+                    await mirror.getByText(/^📎 clipboard-\d{8}-\d{6}\.png$/).waitFor();
+                    await click(mirror.getByRole('button', { name: 'Отправить', exact: true }));
+                    for (let i = 0; i < 200 && !upload?.chunk; i++) await new Promise(r => setTimeout(r, 50));
+                    assert.ok(upload?.chunk, 'the upload finished');
+                    assert.match(upload.name, /^clipboard-\d{8}-\d{6}\.png$/);
+                    assert.equal(upload.size, pngBytes.length);
+                    assert.equal(upload.text, 'подпись из браузера');
+                    assert.deepEqual(Buffer.from(upload.chunk, 'base64'), pngBytes);
+                    await mirror.getByText('Отправлено агенту…', { exact: true }).waitFor();
+                    // A text-only synthetic paste is the plain paste.
+                    await click(composer);
+                    await page.evaluate(() => {
+                        const dt = new DataTransfer();
+                        dt.setData('text/plain', 'только текст');
+                        document.activeElement.dispatchEvent(
+                            new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                    });
+                    await page.waitForFunction(() => document.activeElement?.value === 'только текст');
                 }
                 if (scene.denyStorage) {
                     checkRenderer();

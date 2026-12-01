@@ -3,7 +3,7 @@ use cctg_client_core::{
     item::{Diff, Item, ItemBody, ItemPage, Origin, ToolKind},
     proto::{
         ActionOutcome, CAP_ACTIONS, CAP_FILES, CAP_FLEET, CAP_INTERRUPT, CAP_ITEMS, FrontMsg,
-        HubFrontMsg, RefusalKind, decode_up, encode,
+        HubFrontMsg, RefusalKind, decode_up, encode, file_chunk_frame,
     },
     protocol_fleet::{
         Behavior, Body, Child, ChildKind, Cursor, Event, InteractionKey, InteractionState,
@@ -13,7 +13,10 @@ use cctg_client_core::{
     test_support::{FakeTransport, MemStore, Sent},
 };
 use cctg_desktop_ui::{spec, state::State};
-use rune::{App, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
+use rune::{
+    App, ClipboardContent, ClipboardImage, ElementInfo, Env, Key, KeyEvent, Mods, Runtime,
+    prefs::Prefs,
+};
 use serde_json::json;
 
 const PARENT: &str = "abcdefgh-parent";
@@ -2190,4 +2193,1017 @@ fn the_terminal_button_passes_the_question_to_the_terminal() {
     };
     assert_eq!(key.0, "q2");
     assert_eq!(reply, cctg_client_core::proto::QuestionReply::Terminal);
+}
+
+// ---------------------------------------------------------------- TASK-113: hubs in the sidebar
+
+/// A fleet whose slots carry domains: two waiting roots on two hosts in
+/// «Флот» (g1), a waiting root in a second domain with the SAME title but a
+/// different key (g2, identity is the key), an idle private root and a
+/// domain-less finished slot. Slot 1 keeps the fixture children: a running
+/// nested and a finished subagent.
+fn hub_fleet(rt: &mut Ui) {
+    use cctg_client_core::protocol_fleet::Domain;
+    let domain = |key: &str, title: Option<&str>| Domain {
+        key: key.into(),
+        title: title.map(str::to_owned),
+    };
+    let slot = |id, host: &str, folder: &str, state, session: Option<&str>, domain| SlotView {
+        slot: id,
+        host: host.into(),
+        folder: folder.into(),
+        ordinal: 1,
+        current_session: session.map(str::to_owned),
+        state,
+        domain,
+    };
+    let session = |id: &str, slot, host: &str, children| SessionView {
+        id: id.into(),
+        slot,
+        host: host.into(),
+        kind: SessionKind::TopLevel,
+        ended: false,
+        children,
+        title: None,
+        channel: true,
+        waiting: false,
+        turn: false,
+        interrupt_sent: false,
+        running: Vec::new(),
+        compacting: None,
+        compacted: None,
+        metrics: None,
+    };
+    frame(
+        rt,
+        HubFrontMsg::Snapshot {
+            snapshot: Snapshot {
+                cursor: Cursor { epoch: 1, seq: 11 },
+                slots: vec![
+                    slot(
+                        1,
+                        "alpha",
+                        "app",
+                        SlotPhase::Waiting,
+                        Some(PARENT),
+                        Some(domain("g1", Some("Флот"))),
+                    ),
+                    slot(
+                        4,
+                        "beta",
+                        "app",
+                        SlotPhase::Waiting,
+                        Some("worker"),
+                        Some(domain("g1", Some("Флот"))),
+                    ),
+                    slot(
+                        5,
+                        "alpha",
+                        "lib",
+                        SlotPhase::Waiting,
+                        Some("second"),
+                        Some(domain("g2", Some("Флот"))),
+                    ),
+                    slot(
+                        3,
+                        "beta",
+                        "docs",
+                        SlotPhase::Alive,
+                        Some("private-root"),
+                        Some(domain("private", None)),
+                    ),
+                    SlotView {
+                        ordinal: 2,
+                        ..slot(
+                            2,
+                            "alpha",
+                            "app",
+                            SlotPhase::Dead,
+                            Some("dead-session"),
+                            None,
+                        )
+                    },
+                ],
+                sessions: vec![
+                    session(
+                        PARENT,
+                        1,
+                        "alpha",
+                        vec![
+                            Child {
+                                id: AGENT.into(),
+                                kind: ChildKind::Subagent,
+                                label: "Explore crate".into(),
+                                running: false,
+                            },
+                            Child {
+                                id: "nested-fixture".into(),
+                                kind: ChildKind::Nested,
+                                label: "nested".into(),
+                                running: true,
+                            },
+                        ],
+                    ),
+                    session("worker", 4, "beta", vec![]),
+                    session("second", 5, "alpha", vec![]),
+                    session("private-root", 3, "beta", vec![]),
+                    SessionView {
+                        ended: true,
+                        channel: false,
+                        ..session("dead-session", 2, "alpha", vec![])
+                    },
+                ],
+                interactions: vec![],
+            },
+            devices: vec![],
+        },
+    );
+}
+
+/// The number of accesskit nodes named `label` that expose the selected
+/// state (the chips are tabs: only the active one carries it).
+fn selected_nodes(rt: &Ui, label: &str) -> usize {
+    rt.accessibility_tree()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some(label))
+        .filter(|(_, node)| node.is_selected() == Some(true))
+        .count()
+}
+
+/// TASK-113 (AC1): the sidebar lists the hubs as chips — «Все хабы» first,
+/// titled domains by (title, key), «Личка» last — and a chip (pointer,
+/// Enter or Space) scopes the list to its sessions; the host stays on the
+/// row, with no standalone host headings; a legacy hub gets no switcher and
+/// the narrow layout mounts none.
+#[test]
+fn sidebar_hubs_switch_the_session_list() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    hub_fleet(&mut rt);
+    open(&mut rt, 1);
+    for key in ["hub-all", "hub-g1", "hub-g2", "hub-private"] {
+        assert!(find(&rt, key).is_some(), "{key}");
+    }
+    let order = |rt: &Ui| {
+        let mut chips: Vec<_> = ["hub-all", "hub-g1", "hub-g2", "hub-private"]
+            .into_iter()
+            .map(|key| (key, find(rt, key).unwrap().rect))
+            .collect();
+        chips.sort_by(|a, b| {
+            a.1[1]
+                .total_cmp(&b.1[1])
+                .then_with(|| a.1[0].total_cmp(&b.1[0]))
+        });
+        chips.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&rt), ["hub-all", "hub-g1", "hub-g2", "hub-private"]);
+    assert!(has(&rt, "Все хабы 5") && has(&rt, "Личка 1"));
+    assert_eq!(
+        elements(&rt)
+            .iter()
+            .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Флот ")))
+            .count(),
+        2,
+        "one chip per domain key, not per title"
+    );
+    for key in [
+        "sidebar-slot-1",
+        "sidebar-slot-4",
+        "sidebar-slot-5",
+        "sidebar-slot-3",
+        "sidebar-slot-2",
+    ] {
+        assert!(find(&rt, key).is_some(), "{key} under «Все хабы»");
+    }
+    assert_eq!(selected_nodes(&rt, "Все хабы"), 1);
+    assert_eq!(selected_nodes(&rt, "Личка"), 0);
+    // Enter on a titled hub: only its sessions, nothing else changes.
+    rt.update(|_, tx| tx.focus("hub-g2", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.sidebar_domain.as_deref(), Some("g2"));
+    assert!(find(&rt, "sidebar-slot-5").is_some());
+    for key in [
+        "sidebar-slot-1",
+        "sidebar-slot-4",
+        "sidebar-slot-3",
+        "sidebar-slot-2",
+    ] {
+        assert!(find(&rt, key).is_none(), "{key} outside g2");
+    }
+    assert_eq!(rt.state.selected, Some(1), "no conversation change");
+    assert!(find(&rt, "conversation").is_some(), "no navigation");
+    assert_eq!(selected_nodes(&rt, "Флот"), 1, "identity is the key");
+    assert_eq!(selected_nodes(&rt, "Все хабы"), 0);
+    // Space on «Личка».
+    rt.update(|_, tx| tx.focus("hub-private", true));
+    settle(&mut rt);
+    typed(&mut rt, " ");
+    assert_eq!(rt.state.sidebar_domain.as_deref(), Some("private"));
+    assert!(find(&rt, "sidebar-slot-3").is_some() && find(&rt, "sidebar-slot-5").is_none());
+    assert_eq!(selected_nodes(&rt, "Личка"), 1);
+    // A pointer press on «Все хабы» restores everything.
+    click(&mut rt, "hub-all");
+    assert_eq!(rt.state.sidebar_domain, None);
+    assert!(find(&rt, "sidebar-slot-3").is_some() && find(&rt, "sidebar-slot-1").is_some());
+    // The host stays on the row; no standalone host heading remains.
+    assert!(has(&rt, "alpha · app") && has(&rt, "beta · docs"));
+    let headings: Vec<_> = elements(&rt)
+        .into_iter()
+        .filter(|e| e.path.contains("tree-column"))
+        .filter_map(|e| e.text)
+        .filter(|t| t == "alpha" || t == "beta")
+        .collect();
+    assert!(headings.is_empty(), "host headings: {headings:?}");
+    drop(wire);
+    // A legacy hub (no slot carries a domain) gets no switcher.
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    open(&mut rt, 1);
+    assert!(
+        find(&rt, "hub-all").is_none(),
+        "no switcher for a legacy hub"
+    );
+    drop(wire);
+    // The narrow layout mounts no sidebar and no chips.
+    let (mut rt, wire) = runtime((390.0, 844.0));
+    join(&mut rt, &wire);
+    hub_fleet(&mut rt);
+    assert!(find(&rt, "hub-all").is_none(), "fleet route");
+    open(&mut rt, 1);
+    assert!(find(&rt, "hub-all").is_none(), "no sidebar when narrow");
+}
+
+/// TASK-113 (AC2): the hub chips and their counts ignore the status filter;
+/// the status chips count only the selected hub's slots.
+#[test]
+fn sidebar_hub_chips_and_status_counts() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    hub_fleet(&mut rt);
+    open(&mut rt, 1);
+    assert!(has(&rt, "Ждут 3") && has(&rt, "Все 5"), "global counts");
+    click(&mut rt, "hub-g1");
+    assert!(has(&rt, "Ждут 2") && has(&rt, "Все 2"), "scoped to g1");
+    assert!(!has(&rt, "Ждут 3"));
+    rt.update(|_, tx| tx.focus("filter-waiting", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(find(&rt, "sidebar-slot-1").is_some() && find(&rt, "sidebar-slot-4").is_some());
+    assert!(
+        has(&rt, "Все хабы 5") && has(&rt, "Флот 2") && has(&rt, "Флот 1") && has(&rt, "Личка 1"),
+        "the status filter does not change the hub counts"
+    );
+    // A waiting filter inside «Личка» (an idle root) leaves nothing.
+    click(&mut rt, "hub-private");
+    assert!(find(&rt, "sidebar-slot-3").is_none(), "idle filtered out");
+    assert!(has(&rt, "Нет совпадений"));
+}
+
+/// TASK-113 (AC2): a search widens the scope to every hub (a finished
+/// child's label matches too), hides the switcher, and clearing it restores
+/// the saved selection.
+#[test]
+fn sidebar_search_widens_to_all_hubs() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    hub_fleet(&mut rt);
+    open(&mut rt, 1);
+    click(&mut rt, "hub-g2");
+    assert!(find(&rt, "sidebar-slot-1").is_none());
+    rt.update(|_, tx| tx.focus("session-search", true));
+    settle(&mut rt);
+    rt.paste("app");
+    settle(&mut rt);
+    assert!(
+        find(&rt, "hub-all").is_none(),
+        "switcher hidden while searching"
+    );
+    assert!(find(&rt, "sidebar-slot-1").is_some(), "another hub matches");
+    assert!(find(&rt, "sidebar-slot-4").is_some() && find(&rt, "sidebar-slot-2").is_some());
+    assert!(find(&rt, "sidebar-slot-5").is_none(), "lib does not match");
+    assert!(find(&rt, "sidebar-slot-3").is_none(), "docs does not match");
+    let clear = |rt: &mut Ui| {
+        press(
+            rt,
+            Key::Command('a'),
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        );
+        key(rt, Key::Backspace);
+    };
+    clear(&mut rt);
+    rt.paste("explore");
+    settle(&mut rt);
+    assert!(
+        find(&rt, "sidebar-slot-1").is_some(),
+        "a finished child's label matches"
+    );
+    assert!(has(&rt, "↳ Explore crate"), "the match shows flat");
+    assert!(find(&rt, "sidebar-slot-4").is_none());
+    clear(&mut rt);
+    assert!(find(&rt, "hub-all").is_some(), "the switcher returns");
+    assert_eq!(
+        rt.state.sidebar_domain.as_deref(),
+        Some("g2"),
+        "selection kept"
+    );
+    assert!(find(&rt, "sidebar-slot-5").is_some() && find(&rt, "sidebar-slot-1").is_none());
+}
+
+/// TASK-113 (AC2): arrow navigation walks only the selected hub's entries,
+/// and the running/finished children rules hold inside a hub: the running
+/// child follows the parent expander, the finished one the «Завершённые»
+/// toggle.
+#[test]
+fn sidebar_hub_children_follow_the_parent() {
+    const NESTED: &str = "sidebar-child-1-Nested-nested-fixture";
+    const SUBAGENT: &str = "sidebar-child-1-Subagent-a0000000000000002";
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    hub_fleet(&mut rt);
+    open(&mut rt, 1);
+    click(&mut rt, "hub-g1");
+    assert!(
+        find(&rt, NESTED).is_none(),
+        "collapsed parent hides the child"
+    );
+    rt.update(|_, tx| tx.focus("sidebar-slot-1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, "sidebar-slot-4"));
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, "sidebar-slot-1"), "wraps inside the hub");
+    // The parent expander shows the running child; the finished one waits
+    // for its own toggle.
+    key(&mut rt, Key::Right);
+    assert!(find(&rt, NESTED).is_some(), "running child after expand");
+    assert!(find(&rt, SUBAGENT).is_none(), "finished stays collapsed");
+    assert!(find(&rt, "sidebar-finished-1").is_some());
+    rt.update(|_, tx| tx.focus("sidebar-finished-1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(
+        find(&rt, SUBAGENT).is_some(),
+        "finished child after the toggle"
+    );
+    // The arrows walk slot, running child, expander, finished child, slot.
+    rt.update(|_, tx| tx.focus("sidebar-slot-1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, NESTED));
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, "sidebar-finished-1"));
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, SUBAGENT));
+    key(&mut rt, Key::Down);
+    assert!(focused(&rt, "sidebar-slot-4"));
+    // Folding the finished child hides it again.
+    rt.update(|_, tx| tx.focus("sidebar-finished-1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(find(&rt, SUBAGENT).is_none());
+    assert!(rt.state.children_open.is_empty());
+}
+
+/// TASK-113 (AC1): an authoritative fleet update that removes the selected
+/// hub's last slot resets the sidebar to «Все хабы»; a focused chip moves to
+/// «Все хабы», or to the search field when the switcher is gone, and a
+/// focused composer is never touched.
+#[test]
+fn a_removed_hub_resets_the_sidebar_to_all() {
+    use cctg_client_core::protocol_fleet::Domain;
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, &[CAP_FLEET, CAP_ITEMS, CAP_ACTIONS]);
+    hub_fleet(&mut rt);
+    open(&mut rt, 1);
+    assert!(find(&rt, "composer").is_some());
+    click(&mut rt, "hub-g2");
+    // The composer keeps focus when the selected hub leaves.
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    let mut slot = rt.state.client.fleet().slots[&5].clone();
+    slot.domain = Some(Domain {
+        key: "g1".into(),
+        title: Some("Флот".into()),
+    });
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 12,
+            event: Event::SlotUpsert(slot),
+        },
+    );
+    assert_eq!(rt.state.sidebar_domain, None, "back to «Все хабы»");
+    // The outer dock block is "composer-block" now (Part 2), so the key
+    // names the input precisely.
+    assert!(focused(&rt, "composer"), "the composer keeps focus");
+    assert!(find(&rt, "hub-g2").is_none());
+    assert!(find(&rt, "sidebar-slot-5").is_some(), "all hubs shown");
+    // A focused chip whose domain leaves moves to «Все хабы».
+    click(&mut rt, "hub-g1");
+    rt.update(|_, tx| tx.focus("hub-g1", true));
+    settle(&mut rt);
+    for (seq, id) in [(13, 1), (14, 4), (15, 5)] {
+        let mut slot = rt.state.client.fleet().slots[&id].clone();
+        slot.domain = None;
+        frame(
+            &mut rt,
+            HubFrontMsg::Event {
+                seq,
+                event: Event::SlotUpsert(slot),
+            },
+        );
+    }
+    assert_eq!(rt.state.sidebar_domain, None);
+    assert!(focused(&rt, "hub-all"), "focus falls back to «Все хабы»");
+    assert!(
+        find(&rt, "hub-private").is_some(),
+        "«Личка» keeps the switcher"
+    );
+    // When every domain leaves, the switcher is gone and focus lands in the
+    // search field.
+    let mut slot = rt.state.client.fleet().slots[&3].clone();
+    slot.domain = None;
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 16,
+            event: Event::SlotUpsert(slot),
+        },
+    );
+    assert!(find(&rt, "hub-all").is_none(), "no domains, no switcher");
+    assert!(focused(&rt, "session-search"), "focus lands in search");
+}
+
+// ------------------------------------------------------ TASK-113: clipboard image paste
+
+const FILES: &[&str] = &[CAP_FLEET, CAP_ITEMS, CAP_ACTIONS, CAP_FILES];
+
+/// A tiny valid PNG (rune validates only the header, the IHDR tag and the
+/// dimensions) and a longer one, so a replacement shows in the size.
+fn png() -> Vec<u8> {
+    [
+        &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+        &[0, 0, 0, 2, 0, 0, 0, 3],
+    ]
+    .concat()
+}
+fn png2() -> Vec<u8> {
+    [png(), b"more".to_vec()].concat()
+}
+
+/// A clipboard image paste into the focused composer, through the real
+/// headless seam (`Runtime::paste_content` → the field's `on_input_paste`).
+fn paste_image(rt: &mut Ui, png: Vec<u8>) {
+    let image = ClipboardImage::from_png(png).expect("a valid PNG");
+    rt.paste_content(ClipboardContent::new("").with_image(image));
+    settle(rt);
+}
+
+/// The submit and file frames of the drained wire, in order.
+fn sent_frames(wire: &FakeTransport) -> Vec<FrontMsg> {
+    wire.drain()
+        .into_iter()
+        .filter_map(|s| match s {
+            Sent::Frame(bytes) => match decode_up(&bytes) {
+                Ok(
+                    msg @ (FrontMsg::Submit { .. }
+                    | FrontMsg::FileStart { .. }
+                    | FrontMsg::FileChunk { .. }),
+                ) => Some(msg),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// `clipboard-YYYYMMDD-HHMMSS.png`.
+fn generated_name(name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix("clipboard-")
+        .and_then(|name| name.strip_suffix(".png"))
+    else {
+        return false;
+    };
+    let bytes = stamp.as_bytes();
+    bytes.len() == 15
+        && bytes[8] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 8 || b.is_ascii_digit())
+}
+
+/// The staged row's filename, when the row is mounted.
+fn staged_name(rt: &Ui) -> Option<String> {
+    elements(rt)
+        .into_iter()
+        .filter_map(|e| e.text)
+        .find_map(|text| text.strip_prefix("📎 ").map(str::to_owned))
+}
+
+/// TASK-113 (AC3): an image-only paste stages under a generated name
+/// without touching the wire; Enter sends it as a file — no submit.
+#[test]
+fn an_image_only_paste_stages_and_sends_on_enter() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    paste_image(&mut rt, png());
+    let name = staged_name(&rt).expect("the staged row");
+    assert!(generated_name(&name), "{name}");
+    assert_eq!(
+        rt.state
+            .staged
+            .as_ref()
+            .map(|s| (s.root.as_str(), s.name.as_str())),
+        Some((PARENT, name.as_str()))
+    );
+    assert!(
+        sent_frames(&wire).is_empty(),
+        "no frame before an explicit send"
+    );
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [
+        FrontMsg::FileStart {
+            session,
+            name: sent,
+            size,
+            text,
+            ..
+        },
+    ] = frames.as_slice()
+    else {
+        panic!("one file_start and no submit: {frames:?}");
+    };
+    assert_eq!(
+        (session.as_str(), sent.as_str(), *size, text.as_str()),
+        (PARENT, name.as_str(), png().len() as u64, "")
+    );
+    assert!(rt.state.staged.is_none(), "the stage is consumed");
+}
+
+/// TASK-113 (AC3): the send button ships the staged image with the typed
+/// caption; the paced chunk carries the exact staged bytes; the ack lands
+/// in the composer's feedback line.
+#[test]
+fn a_staged_image_sends_with_the_caption_and_its_exact_bytes() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    typed(&mut rt, "смотри что нашёл");
+    paste_image(&mut rt, png());
+    let name = staged_name(&rt).expect("the staged row");
+    click(&mut rt, "composer-send");
+    let frames = sent_frames(&wire);
+    let [
+        FrontMsg::FileStart {
+            op,
+            session,
+            name: sent,
+            size,
+            text,
+        },
+    ] = frames.as_slice()
+    else {
+        panic!("one file_start and no submit: {frames:?}");
+    };
+    assert_eq!(
+        (session.as_str(), sent.as_str(), *size, text.as_str()),
+        (
+            PARENT,
+            name.as_str(),
+            png().len() as u64,
+            "смотри что нашёл"
+        )
+    );
+    let op = *op;
+    assert!(rt.state.staged.is_none());
+    // The hub paces the upload; the chunk carries the staged bytes.
+    frame(&mut rt, HubFrontMsg::FileProgress { op, next_offset: 0 });
+    assert_eq!(
+        sent_frames(&wire).as_slice(),
+        &[file_chunk_frame(op, 0, &png())]
+    );
+    frame(
+        &mut rt,
+        HubFrontMsg::ActionAck {
+            op,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    assert!(has(&rt, "Отправлено агенту…"));
+    // The caption was consumed with the send: a bare Enter sends nothing.
+    key(&mut rt, Key::Enter);
+    assert!(sent_frames(&wire).is_empty(), "composer and stage consumed");
+}
+
+/// TASK-113 (AC3): a paste without an image is the plain text paste — no
+/// stage, and Enter submits the text as usual.
+#[test]
+fn a_text_only_paste_stays_a_plain_paste() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    rt.paste_content(ClipboardContent::new("просто текст"));
+    settle(&mut rt);
+    assert!(rt.state.staged.is_none(), "no stage");
+    assert!(staged_name(&rt).is_none());
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::Submit { session, text, .. }] = frames.as_slice() else {
+        panic!("a submit, no file: {frames:?}");
+    };
+    assert_eq!((session.as_str(), text.as_str()), (PARENT, "просто текст"));
+}
+
+/// TASK-113: an image paste without the hub's `files` capability leaves a
+/// notice and still inserts the paste's text; no file frame goes out.
+#[test]
+fn an_image_paste_without_the_files_capability_falls_through_to_text() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    let image = ClipboardImage::from_png(png()).expect("a valid PNG");
+    rt.paste_content(ClipboardContent::new("подпись к картинке").with_image(image));
+    settle(&mut rt);
+    assert!(rt.state.staged.is_none(), "no stage without the capability");
+    assert!(has(&rt, "Этот hub не принимает файлы"), "the notice");
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::Submit { text, .. }] = frames.as_slice() else {
+        panic!("a submit, no file: {frames:?}");
+    };
+    assert_eq!(
+        text, "подпись к картинке",
+        "the paste's text still inserted"
+    );
+}
+
+/// TASK-113: one stage at a time — a new paste replaces the staged image.
+#[test]
+fn a_new_paste_replaces_the_staged_image() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    paste_image(&mut rt, png());
+    paste_image(&mut rt, png2());
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::FileStart { size, .. }] = frames.as_slice() else {
+        panic!("one file_start: {frames:?}");
+    };
+    assert_eq!(
+        *size,
+        png2().len() as u64,
+        "the second image replaced the first"
+    );
+}
+
+/// TASK-113: removing the stage keeps the caption, the next Enter is a
+/// plain submit again, and the field has focus back.
+#[test]
+fn removing_the_stage_keeps_the_caption() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    typed(&mut rt, "только текст");
+    paste_image(&mut rt, png());
+    assert!(staged_name(&rt).is_some());
+    click(&mut rt, "composer-staged-remove");
+    assert!(rt.state.staged.is_none(), "the stage is gone");
+    assert!(staged_name(&rt).is_none());
+    assert!(focused(&rt, "composer"), "focus is back on the field");
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::Submit { session, text, .. }] = frames.as_slice() else {
+        panic!("a submit, no file: {frames:?}");
+    };
+    assert_eq!((session.as_str(), text.as_str()), (PARENT, "только текст"));
+}
+
+/// TASK-113: a send while another upload is in flight is refused locally —
+/// the stage and the caption survive, and the retry after the ack goes
+/// through.
+#[test]
+fn a_busy_upload_keeps_the_stage_and_the_caption() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    paste_image(&mut rt, png());
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::FileStart { op, .. }] = frames.as_slice() else {
+        panic!("the first upload: {frames:?}");
+    };
+    let first = *op;
+    // A second image stages while the first upload is in flight.
+    typed(&mut rt, "вторая");
+    paste_image(&mut rt, png2());
+    let name = staged_name(&rt).expect("the second stage");
+    key(&mut rt, Key::Enter);
+    assert!(has(&rt, "Дождитесь конца текущей загрузки"), "the refusal");
+    assert!(sent_frames(&wire).is_empty(), "nothing was sent");
+    assert_eq!(
+        rt.state.staged.as_ref().map(|s| s.name.as_str()),
+        Some(name.as_str()),
+        "the stage is kept"
+    );
+    // The ack frees the upload; the retry sends the kept stage and caption.
+    frame(
+        &mut rt,
+        HubFrontMsg::ActionAck {
+            op: first,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [
+        FrontMsg::FileStart {
+            name: sent,
+            size,
+            text,
+            ..
+        },
+    ] = frames.as_slice()
+    else {
+        panic!("the retry: {frames:?}");
+    };
+    assert_eq!(
+        (sent.as_str(), *size, text.as_str()),
+        (name.as_str(), png2().len() as u64, "вторая")
+    );
+    assert!(
+        !has(&rt, "Дождитесь конца текущей загрузки"),
+        "the admitted retry clears the refusal notice"
+    );
+}
+
+/// TASK-113: an outbox full of unsettled ops refuses the send locally — no
+/// frame, the stage and the draft survive; once the ops settle, the same
+/// Enter sends the file.
+#[test]
+fn a_full_outbox_keeps_the_stage_and_the_draft() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    for _ in 0..64 {
+        typed(&mut rt, "x");
+        key(&mut rt, Key::Enter);
+    }
+    let ops: Vec<u64> = sent_frames(&wire)
+        .into_iter()
+        .filter_map(|frame| match frame {
+            FrontMsg::Submit { op, .. } => Some(op),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ops.len(), 64, "the outbox is full of unsettled submits");
+    typed(&mut rt, "ещё текст");
+    paste_image(&mut rt, png());
+    key(&mut rt, Key::Enter);
+    assert!(has(&rt, "Файл не отправлен"), "the refusal");
+    assert!(sent_frames(&wire).is_empty(), "the refusal sends nothing");
+    assert!(rt.state.staged.is_some(), "the stage is kept");
+    for op in ops {
+        frame(
+            &mut rt,
+            HubFrontMsg::ActionAck {
+                op,
+                outcome: ActionOutcome::Accepted,
+            },
+        );
+    }
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::FileStart { size, text, .. }] = frames.as_slice() else {
+        panic!("the send after the outbox drained: {frames:?}");
+    };
+    assert_eq!((*size, text.as_str()), (png().len() as u64, "ещё текст"));
+    assert!(
+        !has(&rt, "Файл не отправлен"),
+        "the admitted retry clears the refusal notice"
+    );
+}
+
+/// TASK-113: a staged image never retargets — navigation to another root
+/// or a replaced root in the same slot drops the stage with a notice and
+/// keeps the draft as plain text.
+#[test]
+fn a_staged_image_never_retargets_to_another_root() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    hub_fleet(&mut rt);
+    open(&mut rt, 1);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    typed(&mut rt, "подпись");
+    paste_image(&mut rt, png());
+    assert_eq!(
+        rt.state.staged.as_ref().map(|s| s.root.as_str()),
+        Some(PARENT)
+    );
+    // Navigation to another live root (slot 4): the stage drops with a
+    // notice, nothing is sent, and the draft stays plain text.
+    open(&mut rt, 4);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(has(&rt, "Сессия сменилась"), "the drop notice");
+    assert!(rt.state.staged.is_none(), "the stage is dropped");
+    assert!(sent_frames(&wire).is_empty(), "no stale payload");
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::Submit { session, text, .. }] = frames.as_slice() else {
+        panic!("the kept draft as plain text: {frames:?}");
+    };
+    assert_eq!((session.as_str(), text.as_str()), ("worker", "подпись"));
+    // A replaced root in the SAME slot: the same protection.
+    paste_image(&mut rt, png());
+    assert_eq!(
+        rt.state.staged.as_ref().map(|s| s.root.as_str()),
+        Some("worker")
+    );
+    let mut slot = rt.state.client.fleet().slots[&4].clone();
+    slot.current_session = Some("worker-2".into());
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 12,
+            event: Event::SlotUpsert(slot),
+        },
+    );
+    let mut replacement = rt.state.client.fleet().sessions["worker"].clone();
+    replacement.id = "worker-2".into();
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 13,
+            event: Event::SessionUpsert(Box::new(replacement)),
+        },
+    );
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(has(&rt, "Сессия сменилась"), "the drop notice");
+    assert!(rt.state.staged.is_none());
+    assert!(
+        sent_frames(&wire).is_empty(),
+        "nothing reached the new root"
+    );
+}
+
+/// TASK-113: the picker never overwrites a stage — a file whose read
+/// completes while an image is staged is refused before it takes the
+/// caption.
+#[test]
+fn the_picker_refuses_while_an_image_is_staged() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    typed(&mut rt, "подпись");
+    paste_image(&mut rt, png());
+    let name = staged_name(&rt).expect("the staged row");
+    // The read completing now (its dialog was up before the paste) refuses.
+    rt.update(|s, tx| {
+        s.attach_read(
+            PARENT.into(),
+            std::path::PathBuf::from("picked.txt"),
+            Ok(b"picked".to_vec()),
+            tx,
+        )
+    });
+    settle(&mut rt);
+    assert!(has(&rt, "Сначала отправьте или уберите"), "the refusal");
+    assert_eq!(
+        rt.state.staged.as_ref().map(|s| s.name.as_str()),
+        Some(name.as_str()),
+        "the stage is untouched"
+    );
+    assert!(
+        sent_frames(&wire).is_empty(),
+        "the picked file was not sent"
+    );
+    // The caption was not taken either: Enter sends the staged image with
+    // it.
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::FileStart { text, .. }] = frames.as_slice() else {
+        panic!("the staged send: {frames:?}");
+    };
+    assert_eq!(text, "подпись");
+}
+
+/// TASK-113 (review A2): a picker read that completes while a pasted
+/// image's upload is in flight is refused BEFORE it takes the caption — no
+/// second `FileStart`, and the fresh draft survives to submit as plain text
+/// once the upload's ack frees the pipe.
+#[test]
+fn a_late_picker_read_never_eats_the_draft_of_an_upload_in_flight() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    settle(&mut rt);
+    // The pasted image's upload is admitted...
+    paste_image(&mut rt, png());
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::FileStart { op, .. }] = frames.as_slice() else {
+        panic!("the image upload: {frames:?}");
+    };
+    let op = *op;
+    // ...and the user types a new draft while the picker's read (its dialog
+    // was up before the paste) is still in flight.
+    typed(&mut rt, "новый черновик");
+    rt.update(|s, tx| {
+        s.attach_read(
+            PARENT.into(),
+            std::path::PathBuf::from("picked.txt"),
+            Ok(b"picked".to_vec()),
+            tx,
+        )
+    });
+    settle(&mut rt);
+    assert!(has(&rt, "Дождитесь конца текущей загрузки"), "the refusal");
+    assert!(
+        sent_frames(&wire).is_empty(),
+        "the picked file was not sent"
+    );
+    // The draft was not taken: after the ack it submits as plain text.
+    frame(
+        &mut rt,
+        HubFrontMsg::ActionAck {
+            op,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::Submit { session, text, .. }] = frames.as_slice() else {
+        panic!("the kept draft submits: {frames:?}");
+    };
+    assert_eq!(
+        (session.as_str(), text.as_str()),
+        (PARENT, "новый черновик"),
+        "the draft survived the late read"
+    );
+}
+
+/// TASK-113 (review A1): the composer block's key carries the root, so the
+/// field's focus path — rune's identity for a deferred clipboard read — is
+/// scoped to the session the paste started in; a read that completes after
+/// a root switch finds its captured target gone and rune drops the paste.
+/// The drop itself needs a targeted paste, which only the browser drives
+/// (ci/web-smoke.mjs, the desk-paste scene); the headless seam pastes
+/// untargeted, so this test pins the wiring the drop relies on.
+#[test]
+fn the_composer_block_is_keyed_by_the_root() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, FILES);
+    hub_fleet(&mut rt);
+    open(&mut rt, 1);
+    assert!(find(&rt, &format!("composer-block-{PARENT}")).is_some());
+    open(&mut rt, 4);
+    assert!(find(&rt, "composer-block-worker").is_some());
+    assert!(
+        find(&rt, &format!("composer-block-{PARENT}")).is_none(),
+        "the previous root's block is gone"
+    );
 }

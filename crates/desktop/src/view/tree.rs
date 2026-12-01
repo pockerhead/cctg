@@ -64,16 +64,36 @@ fn child_label(child: &Child) -> String {
     }
 }
 
+/// The sidebar's effective hub scope (TASK-113): the saved selection on the
+/// Session route, widened to all hubs by a nonempty search; the Fleet
+/// dashboard is never scoped.
+fn sidebar_scope(s: &State) -> Option<&str> {
+    if s.route != Route::Session || !fleet::normalized(&s.search.text).is_empty() {
+        return None;
+    }
+    s.sidebar_domain.as_deref()
+}
+
 /// Every entry of the current filter and search, collapsed domains
 /// included (section headers need their counts).
 fn all_entries(s: &State) -> Vec<Entry<'_>> {
     let query = fleet::normalized(&s.search.text);
+    let scope = sidebar_scope(s);
     let mut entries = Vec::new();
     for card in fleet::cards(s)
         .into_iter()
         .filter(|card| s.filter.includes(card.status))
     {
         let slot = card.slot;
+        // The hub predicate goes before the child logic so children follow
+        // their parent; domain-less slots show under All/search only.
+        if scope.is_some_and(|key| {
+            slot.domain
+                .as_ref()
+                .is_none_or(|domain| domain.key.as_str() != key)
+        }) {
+            continue;
+        }
         let root_matches = query.is_empty()
             || [
                 slot.title.as_str(),
@@ -242,6 +262,102 @@ fn domain_header(t: &Tokens, key: &str, title: Option<&str>, slots: usize, colla
         })
 }
 
+/// The switcher's domains (TASK-113), deduplicated by key (identity is the
+/// key, never the title), ordered like the fleet sections: titled domains by
+/// (title, key), the private one («Личка», no title) last. `None` when the
+/// switcher is hidden: the Fleet route, an active search, or no slot
+/// carrying a domain (a legacy hub).
+fn hub_switcher(s: &State) -> Option<Vec<(String, Option<String>)>> {
+    if s.route != Route::Session || !fleet::normalized(&s.search.text).is_empty() {
+        return None;
+    }
+    let mut domains: Vec<(String, Option<String>)> = Vec::new();
+    for card in fleet::cards(s) {
+        if let Some(domain) = &card.slot.domain
+            && !domains.iter().any(|(key, _)| key == &domain.key)
+        {
+            domains.push((domain.key.clone(), domain.title.clone()));
+        }
+    }
+    domains.sort_by(|a, b| (a.1.is_none(), &a.1, &a.0).cmp(&(b.1.is_none(), &b.1, &b.0)));
+    (!domains.is_empty()).then_some(domains)
+}
+
+/// The mounted chips' keys (TASK-113), for the focus reconcile in
+/// `keys::reconcile_entries`; empty while the switcher is hidden.
+pub(crate) fn hub_keys(s: &State) -> Vec<String> {
+    hub_switcher(s).map_or_else(Vec::new, |domains| {
+        std::iter::once("hub-all".to_owned())
+            .chain(domains.into_iter().map(|(key, _)| format!("hub-{key}")))
+            .collect()
+    })
+}
+
+/// A chip press changes only the sidebar's hub (TASK-113) — no conversation
+/// selection or navigation, matching the status-filter behavior.
+fn select_hub(s: &mut State, tx: &mut rune::Tx, key: &str) {
+    let domain = if key == "hub-all" {
+        None
+    } else {
+        Some(key.strip_prefix("hub-").unwrap_or(key).to_owned())
+    };
+    keys::change_entries(s, tx, move |s| s.sidebar_domain = domain);
+}
+
+/// One switcher chip: a tab (the toolkit's exposed selected state) with the
+/// status chips' accent border as the active marker.
+fn hub_chip(t: &Tokens, key: &str, text: &str, label: &str, active: bool) -> El {
+    let select = key.to_owned();
+    let pressed = select.clone();
+    button(key, text, t)
+        .role("tab")
+        .label(label)
+        .focus_selected(active)
+        .border(1.0, if active { t.accent } else { t.line })
+        .on_key(move |s: &mut State, ev, tx| {
+            if !keys::activate(ev, tx) {
+                return false;
+            }
+            select_hub(s, tx, &select);
+            true
+        })
+        .on_press_tx(move |s: &mut State, tx| select_hub(s, tx, &pressed))
+}
+
+/// «Все хабы» plus one chip per domain (TASK-113). Counts are the unfiltered
+/// slot counts, like the status chips.
+fn hub_chips(s: &State, t: &Tokens) -> Option<El> {
+    let domains = hub_switcher(s)?;
+    let cards = fleet::cards(s);
+    let mut chips = row().key("hub-chips").wrap().gap(4.0).child(hub_chip(
+        t,
+        "hub-all",
+        &format!("Все хабы {}", cards.len()),
+        "Все хабы",
+        s.sidebar_domain.is_none(),
+    ));
+    for (key, title) in &domains {
+        let count = cards
+            .iter()
+            .filter(|card| {
+                card.slot
+                    .domain
+                    .as_ref()
+                    .is_some_and(|domain| &domain.key == key)
+            })
+            .count();
+        let label = title.as_deref().unwrap_or("Личка");
+        chips = chips.child(hub_chip(
+            t,
+            &format!("hub-{key}"),
+            &format!("{label} {count}"),
+            label,
+            s.sidebar_domain.as_deref() == Some(key.as_str()),
+        ));
+    }
+    Some(chips)
+}
+
 /// Renders `entries` into `list` with the existing status sections
 /// (1-column) or tile grid (multi-column) and returns the new list and the
 /// number of entries rendered.
@@ -270,21 +386,16 @@ fn render_entries<'a>(
                     .iter()
                     .find(|c| c.slot.slot == slot.slot)
                     .expect("visible card");
-                let rank_label = match status {
-                    Status::Ended | Status::Offline => "Завершены / нет канала",
-                    _ => status.label(),
-                };
-                if !is_fleet || columns == 1 {
-                    let section = (rank_label, if is_fleet { "" } else { card.host });
-                    if last_section != Some(section) {
-                        let title = if is_fleet {
-                            match status {
-                                Status::Waiting => "Ждут ответа",
-                                Status::Working => "Работают",
-                                _ => section.0,
-                            }
-                        } else {
-                            section.1
+                if is_fleet && columns == 1 {
+                    let rank_label = match status {
+                        Status::Ended | Status::Offline => "Завершены / нет канала",
+                        _ => status.label(),
+                    };
+                    if last_section != Some(rank_label) {
+                        let title = match status {
+                            Status::Waiting => "Ждут ответа",
+                            Status::Working => "Работают",
+                            _ => rank_label,
                         };
                         groups.push((
                             true,
@@ -293,7 +404,7 @@ fn render_entries<'a>(
                                 .color(t.muted)
                                 .pt(6.0),
                         ));
-                        last_section = Some(section);
+                        last_section = Some(rank_label);
                     }
                 }
                 let state_color = t.status(status);
@@ -581,6 +692,8 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                 .child(priority)
                 .child(text("Сессии").font(type_::BODY).color(t.muted))
                 .child(list)
+        } else if let Some(chips) = hub_chips(s, t) {
+            col().w_full().gap(4.0).child(chips).child(list)
         } else {
             list
         })
@@ -604,12 +717,25 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
         })
         .on_input_change(|s: &mut State, tx| keys::reconcile_entries(s, tx, None));
     let mut filters = row().wrap().gap(4.0);
+    let scope = sidebar_scope(s);
     for (filter, id, label) in [
         (Filter::Waiting, "filter-waiting", "Ждут"),
         (Filter::Working, "filter-working", "Работают"),
         (Filter::All, "filter-all", "Все"),
     ] {
-        let count = cards.iter().filter(|c| filter.includes(c.status)).count();
+        // Counts follow the effective hub on the Session route (TASK-113).
+        let count = cards
+            .iter()
+            .filter(|c| {
+                filter.includes(c.status)
+                    && scope.is_none_or(|key| {
+                        c.slot
+                            .domain
+                            .as_ref()
+                            .is_some_and(|domain| domain.key.as_str() == key)
+                    })
+            })
+            .count();
         filters = filters.child(
             button(id, format!("{label} {count}"), t)
                 .border(1.0, if s.filter == filter { t.accent } else { t.line })

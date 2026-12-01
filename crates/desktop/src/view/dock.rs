@@ -128,10 +128,12 @@ fn composer(s: &State, t: &Tokens) -> El {
         .focus_ring(2.0, 1.0, t.accent)
         .on_edit(|s: &mut State| &mut s.composer)
         .on_input_key(keys::composer)
+        .on_input_paste(State::composer_paste)
         .on_submit(State::send_prompt);
     let mut row_el = row().w_full().gap(8.0).center_y().child(input);
     // The attach button is native only (TASK-112, accepted PWA divergence
-    // D3): the web build mounts nothing.
+    // D3): the web build mounts nothing. A staged image (TASK-113) closes
+    // the picker: the two attachments never race.
     #[cfg(not(target_arch = "wasm32"))]
     if s.client.files_capable() {
         let session = session.clone();
@@ -139,7 +141,7 @@ fn composer(s: &State, t: &Tokens) -> El {
             "composer-attach",
             "📎",
             t,
-            !s.client.uploading(),
+            !s.client.uploading() && s.staged.is_none(),
             move |_: &mut State, tx| {
                 let options = rune::FileDialogOptions {
                     title: "Файл в сессию".into(),
@@ -164,7 +166,47 @@ fn composer(s: &State, t: &Tokens) -> El {
         true,
         State::send_prompt,
     ));
-    let mut block = col().key("composer").w_full().gap(6.0).child(row_el);
+    // The outer block is "composer-block-<root>", not "composer" (TASK-113):
+    // the input owns `keys::COMPOSER`, and a shared key made targeted focus
+    // and the tests ambiguous. The ROOT in the block's key scopes the
+    // field's focus path — rune's identity for a deferred clipboard read —
+    // to the session the paste started in: a read that completes after a
+    // switch to another root finds its captured paste target gone and rune
+    // drops the paste instead of attaching it to the wrong session.
+    let mut block = col()
+        .key(format!("composer-block-{session}"))
+        .w_full()
+        .gap(6.0);
+    // The staged image (TASK-113): the filename is the preview, the remove
+    // action drops only the stage and hands focus back to the field.
+    if let Some(staged) = &s.staged {
+        block = block.child(
+            row()
+                .key("composer-staged")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("📎 {}", staged.name))
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(press(
+                    "composer-staged-remove",
+                    "Убрать",
+                    t,
+                    true,
+                    |s, tx| {
+                        s.staged = None;
+                        tx.focus(keys::COMPOSER, true);
+                    },
+                )),
+        );
+    }
+    block = block.child(row_el);
     if let Some(notice) = &s.attach_notice {
         block = block.child(
             text(notice)

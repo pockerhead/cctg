@@ -112,6 +112,15 @@ impl DraftAnswer {
     }
 }
 
+/// A pasted image waiting for its send (TASK-113): the target root is
+/// pinned at paste time; a submit against any other root drops the stage
+/// instead of silently retargeting the upload.
+pub struct Staged {
+    pub root: String,
+    pub name: String,
+    pub png: Vec<u8>,
+}
+
 pub struct State {
     pub client: Client<Box<dyn Transport>, Box<dyn Store>>,
     pub detail: Detail,
@@ -123,6 +132,9 @@ pub struct State {
     pub(crate) details_open: bool,
     pub(crate) filter: fleet::Filter,
     pub(crate) search: TextEdit,
+    /// The sidebar's selected hub (TASK-113): a `Domain.key`, `None` =
+    /// «Все хабы». Session route only; the Fleet dashboard ignores it.
+    pub sidebar_domain: Option<String>,
     pub(crate) tree: Vec<Host>,
     pub(crate) expanded: HashSet<u32>,
     /// Collapsed fleet-domain sections on the dashboard (TASK-112), by
@@ -130,6 +142,9 @@ pub struct State {
     pub collapsed_domains: HashSet<String>,
     /// The last local attach failure (TASK-112), shown in the composer.
     pub attach_notice: Option<String>,
+    /// The composer's staged image (TASK-113), sent as a file on the next
+    /// submit; one at a time, a new paste replaces it.
+    pub staged: Option<Staged>,
     /// Posts the file read's result back from its worker thread
     /// (TASK-112); `None` in headless tests, where the read is inline.
     #[cfg(not(target_arch = "wasm32"))]
@@ -244,10 +259,12 @@ impl State {
             details_open: false,
             filter: fleet::Filter::All,
             search: TextEdit::new(""),
+            sidebar_domain: None,
             tree: Vec::new(),
             expanded: HashSet::new(),
             collapsed_domains: HashSet::new(),
             attach_notice: None,
+            staged: None,
             #[cfg(not(target_arch = "wasm32"))]
             app_handle: None,
             children_open: HashSet::new(),
@@ -327,6 +344,7 @@ impl State {
             self.tree = self.client.tree();
             if !self.client.fleet().awaiting_snapshot {
                 self.reconcile_selection(tx);
+                self.reconcile_sidebar_domain();
             }
         }
         if fleet_changed {
@@ -374,6 +392,9 @@ impl State {
             self.region = Region::Tree;
             self.filter = fleet::Filter::All;
             self.search.clear();
+            self.sidebar_domain = None;
+            self.staged = None;
+            self.attach_notice = None;
             self.cold_restore = None;
             self.selected_root = None;
             self.position = None;
@@ -487,7 +508,92 @@ impl State {
         (!root.ended).then(|| root.id.clone())
     }
 
+    /// The composer's paste hook (TASK-113): an image on the clipboard
+    /// becomes a staged attachment named by the paste's local time; a paste
+    /// without an image falls through to the plain text paste (`false`). An
+    /// image that cannot be staged leaves a fixed local notice and still
+    /// lets the paste's text in (`false` again).
+    pub(crate) fn composer_paste(&mut self, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+        let Some(image) = content.image() else {
+            return false;
+        };
+        let notice = match self.composer_session() {
+            None => Some("Прикрепить можно к живой сессии."),
+            Some(_) if !self.client.files_capable() => Some("Этот hub не принимает файлы."),
+            Some(_) if image.png().len() as u64 > cctg_client_core::proto::MAX_FRONT_FILE => {
+                Some("Картинка больше 50 МиБ: такую через клиент не отправить.")
+            }
+            Some(_) => None,
+        };
+        if let Some(notice) = notice {
+            self.attach_notice = Some(notice.to_owned());
+            self.wake(tx);
+            return false;
+        }
+        let Some(root) = self.composer_session() else {
+            return false;
+        };
+        self.staged = Some(Staged {
+            root,
+            name: crate::timefmt::clipboard_now(),
+            png: image.png().to_vec(),
+        });
+        self.attach_notice = None;
+        self.wake(tx);
+        true
+    }
+
     pub(crate) fn send_prompt(&mut self, tx: &mut Tx) {
+        // A staged image (TASK-113) sends as a file with the composer text
+        // as its caption; an image-only send is valid, so the stage branches
+        // BEFORE the empty-text check.
+        if let Some(staged) = self.staged.take() {
+            let Some(root) = self.composer_session().filter(|root| *root == staged.root) else {
+                // Navigation or a replaced root: never silently convert a
+                // failed attachment send into a text submit.
+                self.attach_notice =
+                    Some("Сессия сменилась: картинка снята, вставьте её ещё раз.".into());
+                self.wake(tx);
+                return;
+            };
+            let refusal = if !self.client.files_capable() {
+                Some("Этот hub не принимает файлы.")
+            } else if self.client.uploading() {
+                Some("Дождитесь конца текущей загрузки файла.")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                self.staged = Some(staged);
+                self.attach_notice = Some(refusal.to_owned());
+                self.wake(tx);
+                return;
+            }
+            let caption = self.composer.text.trim().to_owned();
+            self.command(
+                Command::SendFile {
+                    session: root,
+                    name: staged.name.clone(),
+                    bytes: staged.png.clone(),
+                    caption,
+                },
+                tx,
+            );
+            if self.client.uploading() {
+                // Admitted (the upload went false→true across the call):
+                // the stage and the caption are consumed, and the previous
+                // attempt's refusal notice is stale.
+                self.composer.clear();
+                self.attach_notice = None;
+            } else {
+                // Refused locally (a full outbox): keep the draft and the
+                // stage; nothing was sent.
+                self.staged = Some(staged);
+                self.attach_notice = Some("Файл не отправлен: попробуйте ещё раз.".into());
+                self.wake(tx);
+            }
+            return;
+        }
         let Some(session) = self.composer_session() else {
             return;
         };
@@ -519,6 +625,13 @@ impl State {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attach_file(&mut self, session: String, path: std::path::PathBuf, tx: &mut Tx) {
         self.attach_notice = None;
+        if self.staged.is_some() {
+            // The dialog was up while an image was pasted (TASK-113): the
+            // picker never overwrites a stage.
+            self.attach_notice = Some("Сначала отправьте или уберите вставленную картинку.".into());
+            self.wake(tx);
+            return;
+        }
         if self.composer_session().as_deref() != Some(session.as_str()) {
             self.attach_notice =
                 Some("Сессия сменилась, пока выбирали файл: отправьте его ещё раз.".into());
@@ -547,15 +660,23 @@ impl State {
 
     /// The worker's answer (TASK-112): the session is re-checked — the
     /// user may have switched tabs during the read — then the caption goes
-    /// with the file.
+    /// with the file. Public for the headless tests, which drive the seam
+    /// directly (no dialog there).
     #[cfg(not(target_arch = "wasm32"))]
-    fn attach_read(
+    pub fn attach_read(
         &mut self,
         session: String,
         path: std::path::PathBuf,
         read: Result<Vec<u8>, String>,
         tx: &mut Tx,
     ) {
+        if self.staged.is_some() {
+            // An image was pasted while the file was read (TASK-113):
+            // refuse BEFORE the completion takes the caption.
+            self.attach_notice = Some("Сначала отправьте или уберите вставленную картинку.".into());
+            self.wake(tx);
+            return;
+        }
         if self.composer_session().as_deref() != Some(session.as_str()) {
             self.attach_notice =
                 Some("Сессия сменилась, пока читали файл: отправьте его ещё раз.".into());
@@ -580,8 +701,15 @@ impl State {
                 return;
             }
         };
+        if self.client.uploading() {
+            // A pasted image (or another file) is mid-upload (TASK-113):
+            // refuse BEFORE the completion takes the caption, so the draft
+            // survives for a retry after the upload's ack.
+            self.attach_notice = Some("Дождитесь конца текущей загрузки файла.".into());
+            self.wake(tx);
+            return;
+        }
         let caption = self.composer.text.trim().to_owned();
-        self.composer.clear();
         self.command(
             Command::SendFile {
                 session,
@@ -591,6 +719,17 @@ impl State {
             },
             tx,
         );
+        if self.client.uploading() {
+            // Admitted: the caption went with the file, and the previous
+            // attempt's refusal notice is stale.
+            self.composer.clear();
+            self.attach_notice = None;
+        } else {
+            // Refused locally (a full outbox): keep the draft; nothing was
+            // sent.
+            self.attach_notice = Some("Файл не отправлен: попробуйте ещё раз.".into());
+            self.wake(tx);
+        }
     }
 
     pub(crate) fn decide(&mut self, key: InteractionKey, behavior: Behavior, tx: &mut Tx) {
@@ -639,6 +778,28 @@ impl State {
             .into_iter()
             .rev()
             .find(|op| matches(&op.kind))
+    }
+
+    /// A hub selection lives while some slot still carries its domain
+    /// (TASK-113); an authoritative fleet update that removes the last one
+    /// resets the sidebar to «Все хабы».
+    fn reconcile_sidebar_domain(&mut self) {
+        let Some(key) = &self.sidebar_domain else {
+            return;
+        };
+        let present = self
+            .tree
+            .iter()
+            .flat_map(|host| &host.folders)
+            .flat_map(|folder| &folder.slots)
+            .any(|slot| {
+                slot.domain
+                    .as_ref()
+                    .is_some_and(|domain| &domain.key == key)
+            });
+        if !present {
+            self.sidebar_domain = None;
+        }
     }
 
     fn reconcile_selection(&mut self, tx: &mut Tx) {
