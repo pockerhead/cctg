@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -82,6 +83,34 @@ pub struct Job {
     pub content: String,
     pub meta: BTreeMap<String, String>,
     pub to_agent: mpsc::Sender<HubMsg>,
+    /// Set by the slots actor when the job must not go out anymore: its
+    /// session generation ended while it waited (a frontend file and a
+    /// `/clear`, TASK-112). Checked before the first frame; a job caught
+    /// mid-send finishes, its outcome is ignored anyway.
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    /// A job nobody cancels (the topic's files: their session binding is
+    /// re-checked at the hand-over by the slots actor itself).
+    pub fn uncancellable(
+        slot: SlotId,
+        transfer_id: u64,
+        source: Source,
+        content: String,
+        meta: BTreeMap<String, String>,
+        to_agent: mpsc::Sender<HubMsg>,
+    ) -> Self {
+        Self {
+            slot,
+            transfer_id,
+            source,
+            content,
+            meta,
+            to_agent,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 /// Where a job's bytes come from (TASK-112).
@@ -120,17 +149,29 @@ pub async fn serve<F: Fetch>(
     done: impl Fn(SlotId, u64, Fetched) + Send + 'static,
 ) {
     while let Some(job) = jobs.recv().await {
-        let outcome = hand(fetch.as_ref(), &job).await;
-        done(job.slot, job.transfer_id, outcome);
+        let (slot, transfer_id) = (job.slot, job.transfer_id);
+        let outcome = hand(fetch.as_ref(), job).await;
+        done(slot, transfer_id, outcome);
     }
 }
 
-async fn hand<F: Fetch>(fetch: &F, job: &Job) -> Fetched {
-    // Nothing is downloaded or sent for an agent that is gone.
-    if job.to_agent.is_closed() {
+async fn hand<F: Fetch>(fetch: &F, job: Job) -> Fetched {
+    // Nothing is downloaded or sent for an agent that is gone, or for a job
+    // whose session generation ended while it waited in the queue.
+    if job.to_agent.is_closed() || job.cancel.load(Ordering::Relaxed) {
         return Fetched::LinkClosed;
     }
-    match &job.source {
+    // The job's parts move: a 50 MiB upload is sent from its one buffer,
+    // never from a copy of it (the hub's budget counts one).
+    let Job {
+        transfer_id,
+        source,
+        content,
+        meta,
+        to_agent,
+        ..
+    } = job;
+    match source {
         Source::Telegram { file } => {
             let kind = file.kind;
             let download = match download(fetch, &file.file_id, files::MAX_DOWNLOAD).await {
@@ -152,17 +193,41 @@ async fn hand<F: Fetch>(fetch: &F, job: &Job) -> Fetched {
                 .clone()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| files::default_name(kind, download.path.as_deref()));
-            send_file(job, name, kind, false, download.bytes).await
+            send_file(
+                &to_agent,
+                transfer_id,
+                &content,
+                &meta,
+                name,
+                kind,
+                false,
+                download.bytes,
+            )
+            .await
         }
         Source::Bytes {
-            name, bytes, front, ..
+            name,
+            bytes,
+            front,
+            // The hub's upload budget stays reserved until the send is over.
+            _permit,
         } => {
-            let kind = if files::is_photo(bytes) {
+            let kind = if files::is_photo(&bytes) {
                 crate::wire::FileKind::Photo
             } else {
                 crate::wire::FileKind::Document
             };
-            send_file(job, name.clone(), kind, *front, bytes.clone()).await
+            send_file(
+                &to_agent,
+                transfer_id,
+                &content,
+                &meta,
+                name,
+                kind,
+                front,
+                bytes,
+            )
+            .await
         }
     }
 }
@@ -171,8 +236,12 @@ async fn hand<F: Fetch>(fetch: &F, job: &Job) -> Fetched {
 /// paced by [`files::room`] (TASK-112: the shared send half of both
 /// sources; the one sequential [`serve`] loop is what keeps two transfers
 /// from ever interleaving on one agent link).
+#[allow(clippy::too_many_arguments)]
 async fn send_file(
-    job: &Job,
+    to_agent: &mpsc::Sender<HubMsg>,
+    transfer_id: u64,
+    content: &str,
+    meta: &BTreeMap<String, String>,
     name: String,
     kind: crate::wire::FileKind,
     front: bool,
@@ -180,17 +249,17 @@ async fn send_file(
 ) -> Fetched {
     let size = bytes.len() as u64;
     let start = HubMsg::FileStart {
-        transfer_id: job.transfer_id,
+        transfer_id,
         name,
         size,
         kind,
-        content: job.content.clone(),
-        meta: job.meta.clone(),
+        content: content.to_owned(),
+        meta: meta.clone(),
         front,
     };
-    let chunks = files::chunks(job.transfer_id, &bytes).map(HubMsg::FileChunk);
+    let chunks = files::chunks(transfer_id, &bytes).map(HubMsg::FileChunk);
     for message in std::iter::once(start).chain(chunks) {
-        if !files::room(&job.to_agent).await || job.to_agent.send(message).await.is_err() {
+        if !files::room(to_agent).await || to_agent.send(message).await.is_err() {
             return Fetched::LinkClosed;
         }
     }
@@ -259,10 +328,10 @@ mod tests {
     }
 
     fn job(file_id: &str, to_agent: mpsc::Sender<HubMsg>) -> Job {
-        Job {
-            slot: SlotId(2),
-            transfer_id: 7,
-            source: Source::Telegram {
+        Job::uncancellable(
+            SlotId(2),
+            7,
+            Source::Telegram {
                 file: Attachment {
                     kind: FileKind::Voice,
                     file_id: file_id.into(),
@@ -270,10 +339,10 @@ mod tests {
                     size: None,
                 },
             },
-            content: "words".into(),
-            meta: [("message_id".to_owned(), "5".to_owned())].into(),
+            "words".into(),
+            [("message_id".to_owned(), "5".to_owned())].into(),
             to_agent,
-        }
+        )
     }
 
     #[tokio::test]
@@ -291,7 +360,7 @@ mod tests {
             }
             got
         });
-        let outcome = hand(&fetch, &job("f", to_agent)).await;
+        let outcome = hand(&fetch, job("f", to_agent)).await;
         assert_eq!(
             outcome,
             Fetched::Handed {
@@ -330,18 +399,35 @@ mod tests {
         };
         let (to_agent, from_hub) = mpsc::channel(8);
         assert_eq!(
-            hand(&fetch, &job("big", to_agent.clone())).await,
+            hand(&fetch, job("big", to_agent.clone())).await,
             Fetched::TooBig
         );
         assert_eq!(
-            hand(&fetch, &job("gone", to_agent.clone())).await,
+            hand(&fetch, job("gone", to_agent.clone())).await,
             Fetched::Failed
         );
         drop(from_hub);
         // A closed link is not downloaded for.
         let calls = *fetch.calls.lock().unwrap();
-        assert_eq!(hand(&fetch, &job("f", to_agent)).await, Fetched::LinkClosed);
+        assert_eq!(hand(&fetch, job("f", to_agent)).await, Fetched::LinkClosed);
         assert_eq!(*fetch.calls.lock().unwrap(), calls);
+    }
+
+    /// A job cancelled while it waited (its session generation ended,
+    /// TASK-112) sends no frame at all.
+    #[tokio::test]
+    async fn a_cancelled_job_sends_nothing() {
+        let fetch = OneFile {
+            bytes: b"x".to_vec(),
+            calls: Mutex::new(0),
+        };
+        let (to_agent, mut from_hub) = mpsc::channel(8);
+        let cancelled = job("f", to_agent);
+        cancelled
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(hand(&fetch, cancelled).await, Fetched::LinkClosed);
+        assert!(from_hub.try_recv().is_err(), "no frame went out");
     }
 
     #[tokio::test]
@@ -357,7 +443,7 @@ mod tests {
             panic!("a telegram source");
         };
         file.name = Some("отчёт.pdf".into());
-        let handing = tokio::spawn(async move { hand(&fetch, &named).await });
+        let handing = tokio::spawn(async move { hand(&fetch, named).await });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         // Nobody reads: at most AHEAD lines wait in the link queue.
         assert!(to_agent.max_capacity() - to_agent.capacity() <= files::AHEAD);
@@ -404,7 +490,7 @@ mod tests {
             error: || ApiError::RetryAfter(std::time::Duration::from_secs(3)),
         };
         assert_eq!(
-            hand(&flood, &job("f", link())).await,
+            hand(&flood, job("f", link())).await,
             Fetched::Handed { size: 2 }
         );
         let outage = Flaky {
@@ -415,7 +501,7 @@ mod tests {
             },
         };
         assert_eq!(
-            hand(&outage, &job("f", link())).await,
+            hand(&outage, job("f", link())).await,
             Fetched::Handed { size: 2 }
         );
         // A refusal is final; so is an outage that does not end.
@@ -426,7 +512,7 @@ mod tests {
                 description: "Bad Request: wrong file_id".into(),
             },
         };
-        assert_eq!(hand(&refusal, &job("f", link())).await, Fetched::Failed);
+        assert_eq!(hand(&refusal, job("f", link())).await, Fetched::Failed);
         let down = Flaky {
             failures: Mutex::new(u32::MAX),
             error: || ApiError::Telegram {
@@ -434,6 +520,6 @@ mod tests {
                 description: "Internal Server Error".into(),
             },
         };
-        assert_eq!(hand(&down, &job("f", link())).await, Fetched::Failed);
+        assert_eq!(hand(&down, job("f", link())).await, Fetched::Failed);
     }
 }

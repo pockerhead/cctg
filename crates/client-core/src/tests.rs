@@ -95,6 +95,7 @@ fn session(id: &str) -> SessionView {
         interrupt_sent: false,
         running: vec![],
         compacting: None,
+        compacted: None,
         metrics: None,
         children: vec![],
     }
@@ -2140,10 +2141,24 @@ fn ack(core: &mut Core, op: u64, outcome: ActionOutcome) {
     frame(core, HubFrontMsg::ActionAck { op, outcome });
 }
 
-/// Attached with `items` and `actions`, one watched session.
+/// Attached with `items` and `actions`, one session whose feed is really
+/// watched: the initial read is answered, so the hub's `live` pages are
+/// accepted — and only an item a page really put into the feed confirms an
+/// echo (TASK-112).
 fn echo_online() -> (Core, FakeTransport) {
     let (mut core, wire) = actions_online();
-    let _req = open(&mut core, &wire, ID);
+    let req = open(&mut core, &wire, ID);
+    frame(
+        &mut core,
+        HubFrontMsg::Items {
+            req,
+            page: ItemPage {
+                from: 0,
+                to: 0,
+                ..Default::default()
+            },
+        },
+    );
     wire.drain();
     (core, wire)
 }
@@ -2288,11 +2303,129 @@ fn the_echo_book_is_bounded_and_never_drops_an_unfinished_echo_silently() {
         "the oldest unfinished one is marked, not dropped"
     );
     assert_eq!(echoes[32].state, EchoState::Pending);
-    // The next push evicts the finished oldest.
+    // The next push does NOT evict the record the overflow just marked: it
+    // is spared while it is the newest mark, and a new mark takes its
+    // place (TASK-112: two quick submits cannot make it vanish unseen).
     core.command(submit_echo("hi", "bbbb0000000fff"), 0, 0);
     let echoes = core.echoes(ID);
-    assert_eq!(echoes.len(), 33);
+    assert_eq!(echoes.len(), 34);
+    assert_eq!(echoes[0].echo, "bbbb000000000000");
+    assert_eq!(echoes[0].state, EchoState::Unknown);
+    assert_eq!(echoes[1].state, EchoState::Unknown, "the new mark");
+    // The push after that evicts the older mark; the book oscillates just
+    // over the cap (the two newest marks plus the cap's pending ones)
+    // instead of growing without bound.
+    core.command(submit_echo("hi", "bbbb0000000ffe"), 0, 0);
+    let echoes = core.echoes(ID);
+    assert_eq!(echoes.len(), 34);
     assert_eq!(echoes[0].echo, "bbbb000000000001");
+    assert_eq!(echoes[0].state, EchoState::Unknown);
+    assert_eq!(
+        echoes[1].state,
+        EchoState::Unknown,
+        "the newest mark spared"
+    );
+}
+
+/// A page the reducer rejects confirms nothing (TASK-112): a `live` page
+/// for a session without a watch, and an `items` page of an unknown read.
+#[test]
+fn a_rejected_page_never_confirms_an_echo() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("hi", "aaaa00000000ff01"), 0, 0);
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    // No feed for this session: the page is dropped by the reducer.
+    frame(
+        &mut core,
+        HubFrontMsg::Live {
+            session: "bbbbbbbb-0000-4000-8000-000000000009".into(),
+            page: ItemPage {
+                from: 0,
+                to: 1,
+                items: vec![echo_message(0, Some("aaaa00000000ff01"))],
+                ..Default::default()
+            },
+        },
+    );
+    // An items page nobody asked for.
+    frame(
+        &mut core,
+        HubFrontMsg::Items {
+            req: 9999,
+            page: ItemPage {
+                from: 0,
+                to: 1,
+                items: vec![echo_message(0, Some("aaaa00000000ff01"))],
+                ..Default::default()
+            },
+        },
+    );
+    // A gap page of the watched session: from is ahead of the feed.
+    live_page(
+        &mut core,
+        40,
+        41,
+        vec![echo_message(40, Some("aaaa00000000ff01"))],
+    );
+    assert_eq!(
+        core.echoes(ID)[0].state,
+        EchoState::Sent,
+        "only an accepted page confirms"
+    );
+    // The accepted page does.
+    live_page(
+        &mut core,
+        0,
+        1,
+        vec![echo_message(0, Some("aaaa00000000ff01"))],
+    );
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Delivered);
+}
+
+/// A full outbox of only unsettled entries refuses a new action instead of
+/// evicting one that still owes its timeout, its late ack and its echo
+/// (TASK-112).
+#[test]
+fn a_full_outbox_of_unsettled_entries_refuses_new_actions() {
+    let (mut core, wire) = echo_online();
+    for n in 0..64 {
+        core.command(submit_echo("hi", &format!("cccc{n:012x}")), 0, 0);
+    }
+    wire.drain();
+    core.command(submit_echo("hi", "cccc0000000fff"), 0, 0);
+    assert!(
+        frames(&wire).is_empty(),
+        "the 65th action is a local refusal, no frame"
+    );
+    assert_eq!(core.status().last_error, Some(ErrorCode::Unsupported));
+    assert_eq!(
+        core.echoes(ID)
+            .iter()
+            .filter(|echo| echo.state == EchoState::Pending)
+            .count(),
+        32,
+        "no echo without its outbox owner"
+    );
+    // A settled entry makes room again.
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    core.command(submit_echo("hi", "cccc0000000ffe"), 1, 0);
+    assert_eq!(frames(&wire).len(), 1, "room after an ack");
+}
+
+/// The client announces `files` in its own `attach_frontend` (TASK-112
+/// A1): the hub's two-way handshake answers with the capability only to a
+/// link that asked, so a client that never declares it can never upload.
+#[test]
+fn the_attach_declares_the_files_capability() {
+    let (mut core, wire) = client(MemStore::with_saved(saved(tcp())));
+    core.on_link(LinkEvent::Up, 0);
+    let sent = frames(&wire);
+    let [FrontMsg::AttachFrontend { caps, .. }] = sent.as_slice() else {
+        panic!("one attach_frontend, got {sent:?}");
+    };
+    for cap in ["fleet", "devices", "items", "limit_windows", "files"] {
+        assert!(caps.iter().any(|c| c == cap), "{cap} declared: {caps:?}");
+    }
 }
 
 /// TASK-112: a file upload sends `file_start`, then one chunk per
@@ -2420,6 +2553,40 @@ fn a_file_upload_is_paced_by_progress_and_never_resent() {
         OpState::Acked(ActionOutcome::Unknown)
     );
     assert!(!core.uploading());
+}
+
+/// A Forget (or a Join over the account) tears an unfinished upload down
+/// (TASK-112): its bytes are freed and `uploading()` no longer blocks the
+/// next attach's sends.
+#[test]
+fn forget_frees_an_unfinished_upload() {
+    let (mut core, wire) = client(MemStore::with_saved(saved(tcp())));
+    core.on_link(LinkEvent::Up, 0);
+    frame(
+        &mut core,
+        HubFrontMsg::Attached {
+            caps: vec!["items".into(), "actions".into(), "files".into()],
+            frontend_id: "0123abcd".into(),
+            display_name: "Tester".into(),
+        },
+    );
+    snapshot(&mut core, vec![session(ID)]);
+    wire.drain();
+    core.command(
+        Command::SendFile {
+            session: ID.into(),
+            name: "a.bin".into(),
+            bytes: vec![1, 2, 3],
+            caption: String::new(),
+        },
+        0,
+        0,
+    );
+    assert!(core.uploading());
+    core.command(Command::Forget, 1, 0);
+    assert!(!core.uploading(), "the upload died with the account");
+    assert!(core.outbox().is_empty());
+    assert!(core.echoes(ID).is_empty());
 }
 
 #[test]

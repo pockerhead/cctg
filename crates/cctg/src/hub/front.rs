@@ -527,7 +527,8 @@ fn push_chunk(link: &mut Link, op: u64, offset: u64, data: &str) -> ChunkStep {
 }
 
 /// The finished assembly as the action for the slots actor (TASK-112): the
-/// digest dedups a repeated op, the permit rides to the fetch job.
+/// full digest and the caption dedup a repeated op, the permit rides to
+/// the fetch job.
 fn finish_upload(upload: Upload) -> Action {
     let bytes = upload.assembly.into_bytes();
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
@@ -535,7 +536,7 @@ fn finish_upload(upload: Upload) -> Action {
         session: upload.session,
         name: upload.name,
         size: bytes.len() as u64,
-        digest: hex(&digest.as_ref()[..8]),
+        digest: hex(digest.as_ref()),
         bytes,
         text: upload.text,
         permit: upload._permit,
@@ -1492,6 +1493,7 @@ mod tests {
             interrupt_sent: false,
             running: vec![],
             compacting: None,
+            compacted: None,
             metrics: Some(MetricsView {
                 model: Some("Kimi".into()),
                 effort: None,
@@ -2013,6 +2015,9 @@ mod tests {
                 })
                 .collect(),
             compacting: None,
+            // The compacted line is computed from numbers only; 80 bytes
+            // covers its longest wording.
+            compacted: Some("c".repeat(80)),
             metrics: None,
             children: vec![Child {
                 id: format!("a{n:016x}"),

@@ -107,6 +107,40 @@ fn an_unknown_second_window_tag_never_kills_the_reader() {
     );
 }
 
+/// v0.1.42 `fleet::SessionView`, frozen to the fields the new `compacted`
+/// summary must not break.
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+#[serde(rename_all = "snake_case")]
+struct OldSessionView {
+    id: String,
+    slot: u32,
+    ended: bool,
+}
+
+#[test]
+fn v0142_readers_parse_a_session_with_a_compaction_summary() {
+    let raw = json!({
+        "id": "s", "slot": 1, "host": "box", "kind": "top_level",
+        "title": null, "ended": false, "channel": true, "waiting": false,
+        "turn": false, "interrupt_sent": false, "running": [],
+        "compacting": null, "compacted": "Контекст сжат за 59 с: 20% → 0%",
+        "metrics": null, "children": [],
+    });
+    let new: cctg_front::fleet::SessionView = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(
+        new.compacted.as_deref(),
+        Some("Контекст сжат за 59 с: 20% → 0%")
+    );
+    let old: OldSessionView = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!((old.id.as_str(), old.slot, old.ended), ("s", 1, false));
+    // And the field absent (an old hub) is None.
+    let mut bare = raw;
+    bare.as_object_mut().unwrap().remove("compacted");
+    let new: cctg_front::fleet::SessionView = serde_json::from_value(bare).unwrap();
+    assert_eq!(new.compacted, None);
+}
+
 /// v0.1.42 `item::ItemBody::UserMessage`, frozen (the `echo` field of
 /// TASK-112 must not break it).
 #[derive(Debug, Deserialize)]

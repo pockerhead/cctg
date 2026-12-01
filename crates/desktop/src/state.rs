@@ -130,6 +130,10 @@ pub struct State {
     pub collapsed_domains: HashSet<String>,
     /// The last local attach failure (TASK-112), shown in the composer.
     pub attach_notice: Option<String>,
+    /// Posts the file read's result back from its worker thread
+    /// (TASK-112); `None` in headless tests, where the read is inline.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) app_handle: Option<rune::AppHandle<State>>,
     /// Root sessions whose finished children are unfolded in the tree
     /// (TASK-112), by session id (never the reusable slot number).
     pub children_open: HashSet<String>,
@@ -165,7 +169,7 @@ pub struct State {
     selected_root: Option<String>,
     position: Option<Position>,
     generation: Option<u64>,
-    row_ids: Arc<[RowId]>,
+    pub(crate) row_ids: Arc<[RowId]>,
     rng: u64,
     started: time::Instant,
 }
@@ -244,6 +248,8 @@ impl State {
             expanded: HashSet::new(),
             collapsed_domains: HashSet::new(),
             attach_notice: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            app_handle: None,
             children_open: HashSet::new(),
             tree_cursor: None,
             region: Region::Tree,
@@ -505,12 +511,13 @@ impl State {
 
     /// A picked file goes to `session` (TASK-112, native only): the
     /// session is re-checked (the user may have switched tabs while the
-    /// dialog was up), the file is read capped at the wire's limit, and
-    /// the composer's text rides as the caption. Local failures land in
-    /// `attach_notice`; the caption is kept.
+    /// dialog was up), the file is read OFF the UI thread — a network or
+    /// cloud drive can stall a read for as long as it likes, and the byte
+    /// cap bounds memory, not time — and the completion re-checks the
+    /// session again. Local failures land in `attach_notice`; the caption
+    /// is kept.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attach_file(&mut self, session: String, path: std::path::PathBuf, tx: &mut Tx) {
-        use std::io::Read;
         self.attach_notice = None;
         if self.composer_session().as_deref() != Some(session.as_str()) {
             self.attach_notice =
@@ -518,22 +525,49 @@ impl State {
             self.wake(tx);
             return;
         }
+        let Some(handle) = self.app_handle.clone() else {
+            // Headless: no app host to post to, read inline.
+            let read = read_capped(&path);
+            self.attach_read(session, path, read, tx);
+            return;
+        };
+        let posted = std::thread::Builder::new()
+            .name("cctg-attach".into())
+            .spawn(move || {
+                let read = read_capped(&path);
+                handle.update(move |s: &mut State, tx| {
+                    s.attach_read(session, path, read, tx);
+                });
+            });
+        if let Err(error) = posted {
+            self.attach_notice = Some(format!("Не удалось прочитать файл: {error}"));
+            self.wake(tx);
+        }
+    }
+
+    /// The worker's answer (TASK-112): the session is re-checked — the
+    /// user may have switched tabs during the read — then the caption goes
+    /// with the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn attach_read(
+        &mut self,
+        session: String,
+        path: std::path::PathBuf,
+        read: Result<Vec<u8>, String>,
+        tx: &mut Tx,
+    ) {
+        if self.composer_session().as_deref() != Some(session.as_str()) {
+            self.attach_notice =
+                Some("Сессия сменилась, пока читали файл: отправьте его ещё раз.".into());
+            self.wake(tx);
+            return;
+        }
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        let limit = cctg_client_core::proto::MAX_FRONT_FILE;
-        let read = std::fs::File::open(&path)
-            .map_err(|error| error.to_string())
-            .and_then(|file| {
-                let mut bytes = Vec::new();
-                file.take(limit + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| error.to_string())?;
-                Ok(bytes)
-            });
         let bytes = match read {
-            Ok(bytes) if bytes.len() as u64 <= limit => bytes,
+            Ok(bytes) if bytes.len() as u64 <= cctg_client_core::proto::MAX_FRONT_FILE => bytes,
             Ok(_) => {
                 self.attach_notice =
                     Some("Файл больше 50 МиБ: такой через клиент не отправить.".into());
@@ -1001,6 +1035,23 @@ impl State {
         tx.wake_after(Duration::ZERO);
         true
     }
+}
+
+/// The picked file, at most one byte over the wire's limit (TASK-112): the
+/// caller tells "too big" from the rest; runs on the attach worker.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_capped(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let limit = cctg_client_core::proto::MAX_FRONT_FILE;
+    std::fs::File::open(path)
+        .map_err(|error| error.to_string())
+        .and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            Ok(bytes)
+        })
 }
 
 // Row keys also serve as path selectors for Rune, so escape separators.

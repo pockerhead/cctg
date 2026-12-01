@@ -202,6 +202,23 @@ impl Feed {
     }
 }
 
+/// The echo tokens of `items` as `(root session, token)` pairs (TASK-112);
+/// a child feed (`root` false) confirms nothing.
+fn echo_tokens(root: bool, session: &str, items: &[Item]) -> Vec<(String, String)> {
+    if !root {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::UserMessage {
+                echo: Some(token), ..
+            } => Some((session.to_owned(), token.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 fn weight(item: &Item) -> usize {
     let body = match &item.body {
         ItemBody::UserMessage { text, .. }
@@ -530,12 +547,21 @@ impl Feeds {
         frames
     }
 
-    pub(crate) fn read(&mut self, req: u64, page: ItemPage, fleet: &Fleet) -> Vec<FrontMsg> {
+    /// The frames to send and the echo tokens of the items the page really
+    /// put into a ROOT feed (TASK-112): a rejected page (an unknown or
+    /// retired `req`, a reset that only clears) confirms nothing, and a
+    /// child feed's page never confirms the root session's echo.
+    pub(crate) fn read(
+        &mut self,
+        req: u64,
+        page: ItemPage,
+        fleet: &Fleet,
+    ) -> (Vec<FrontMsg>, Vec<(String, String)>) {
         let Some(Read { key, work, .. }) = self.reads.remove(&req).flatten() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Some(feed) = self.entries.get_mut(&key) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         feed.pending = None;
         if page.reset {
@@ -546,7 +572,7 @@ impl Feeds {
             feed.clear(new_generation(&mut self.next_generation));
             feed.queued.clear();
             feed.queue(Work::Initial);
-            return unwatch.into_iter().collect();
+            return (unwatch.into_iter().collect(), Vec::new());
         }
         match work {
             Work::Initial => {
@@ -564,7 +590,7 @@ impl Feeds {
             Work::Older => {
                 if !feed.can_load_older() {
                     feed.success(work);
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 }
                 feed.low = page.from;
                 feed.more_before = page.more;
@@ -575,23 +601,26 @@ impl Feeds {
                     feed.queue(Work::Follow);
                 }
             }
-            Work::Watch => return Vec::new(),
+            Work::Watch => return (Vec::new(), Vec::new()),
         }
         feed.missing = page.missing;
         feed.success(work);
+        let tokens = echo_tokens(key.agent.is_none(), &key.session, &page.items);
         feed.insert(page.items);
-        Vec::new()
+        (Vec::new(), tokens)
     }
 
-    pub(crate) fn live(&mut self, session: String, mut page: ItemPage) {
+    /// The echo tokens of the items the page really put into the root feed
+    /// (TASK-112); a rejected page (no watch, a gap) confirms nothing.
+    pub(crate) fn live(&mut self, session: String, mut page: ItemPage) -> Vec<(String, String)> {
         let Some(feed) = self.entries.get_mut(&FeedKey {
-            session,
+            session: session.clone(),
             agent: None,
         }) else {
-            return;
+            return Vec::new();
         };
         if !feed.watching {
-            return;
+            return Vec::new();
         }
         if page.reset {
             feed.clear(new_generation(&mut self.next_generation));
@@ -606,13 +635,15 @@ impl Feeds {
         // Old and new watches share the wire id. Never skip a gap or rewind
         // the cursor on an old page; the replacement watch fills the gap.
         if !page.reset && page.from > feed.high {
-            return;
+            return Vec::new();
         }
         feed.high = feed.high.max(page.to);
         feed.missing = page.missing;
         page.items.retain(|item| item.offset >= feed.low);
         feed.success(Work::Watch);
+        let tokens = echo_tokens(true, &session, &page.items);
         feed.insert(page.items);
+        tokens
     }
 
     pub(crate) fn failed(

@@ -1444,13 +1444,17 @@ impl Shown {
 }
 
 /// A frontend's file between the fetch queue and the agent's receipt
-/// (TASK-112): where its one `action_ack` goes.
+/// (TASK-112): where its one `action_ack` goes. `cancel` stops the queued
+/// job when the session generation it was accepted for ends (a `/clear`
+/// moves the same agent link to a successor): the file must not reach the
+/// successor, and the op never replays the successor's receipt.
 struct FrontFetch {
     frontend: String,
     op: u64,
     session: String,
     conn: u64,
     until: Instant,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// How long a queued frontend file may wait for its fetch (TASK-112).
@@ -1573,12 +1577,14 @@ enum ActionShape {
         session: String,
     },
     /// A file by its target and identity (TASK-112): a repeated op with
-    /// another name, caption, size or digest is a client bug.
+    /// another name, caption, size or digest is a client bug — the caption
+    /// is part of the identity, a changed one was never delivered.
     File {
         session: String,
         name: String,
         size: u64,
         digest: String,
+        text: String,
     },
 }
 
@@ -1599,12 +1605,14 @@ impl ActionShape {
                 name,
                 size,
                 digest,
+                text,
                 ..
             } => Self::File {
                 session: session.clone(),
                 name: name.clone(),
                 size: *size,
                 digest: digest.clone(),
+                text: text.clone(),
             },
         }
     }
@@ -2398,6 +2406,10 @@ pub struct Slots {
     /// Compactions of live top-level sessions, running or ended and waiting
     /// for their numbers.
     compactions: HashMap<String, Compaction>,
+    /// The summary line of each session's last ended compaction, exactly as
+    /// its topic got it (TASK-112): projected to frontends, never
+    /// synthesized from a running state that expired.
+    compacted: HashMap<String, String>,
     /// Status messages by slot.
     shown: HashMap<SlotId, Shown>,
     /// The bottom of each topic the hub posts into (TASK-062).
@@ -2696,6 +2708,7 @@ impl Slots {
             reactions: 0,
             activity: HashMap::new(),
             compactions: HashMap::new(),
+            compacted: HashMap::new(),
             shown: HashMap::new(),
             bottoms: HashMap::new(),
             key_asks: HashMap::new(),
@@ -2970,6 +2983,7 @@ impl Slots {
             questions: &self.questions,
             activity: &self.activity,
             compacting,
+            compacted: &self.compacted,
             started_agents: &self.started_agents,
             now,
         };
@@ -3606,6 +3620,7 @@ impl Slots {
         let rebound_at = StdInstant::now();
         let old = std::mem::replace(&mut bound.session, session.clone());
         bound.bindings.push((rebound_at, session.clone()));
+        self.cancel_front_fetches(conn, &old);
         self.registry.agent_disconnected(&old, conn);
         if self.pending.get(&old) == Some(&conn) {
             self.pending.remove(&old);
@@ -3894,6 +3909,9 @@ impl Slots {
             return;
         };
         let line = status::compacted_line(took, compaction.before, after);
+        // The frontends get the same computed line (TASK-112), additively;
+        // a compaction whose start no topic saw tells no end anywhere.
+        self.compacted.insert(session.to_owned(), line.clone());
         self.send_messages(vec![message_op(place, line)]);
     }
 
@@ -3924,6 +3942,9 @@ impl Slots {
         for session in late {
             self.compact_told(&session, None);
         }
+        // A session the registry forgot takes its summary with it.
+        self.compacted
+            .retain(|session, _| self.registry.sessions.contains_key(session));
     }
 
     /// When the compactions need the actor next: the wait for numbers, the
@@ -6561,14 +6582,14 @@ impl Slots {
             return FileStep::Gone { delivered: words };
         };
         let transfer_id = self.transfers + 1;
-        let job = fetch::Job {
+        let job = fetch::Job::uncancellable(
             slot,
             transfer_id,
-            source: fetch::Source::Telegram { file },
-            content: parked.content(),
-            meta: self.inbound_meta(session, parked),
-            to_agent: bound.to_agent.clone(),
-        };
+            fetch::Source::Telegram { file },
+            parked.content(),
+            self.inbound_meta(session, parked),
+            bound.to_agent.clone(),
+        );
         if fetcher.try_send(job).is_err() {
             debug!(ordinal, "download queue full; the file waits in the slot");
             return FileStep::Wait;
@@ -11833,6 +11854,7 @@ impl Slots {
             crate::wire::FileKind::Document
         };
         let content = text.to_owned();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let job = fetch::Job {
             slot,
             transfer_id,
@@ -11848,6 +11870,7 @@ impl Slots {
                 ("frontend".to_owned(), frontend.to_owned()),
             ]),
             to_agent,
+            cancel: std::sync::Arc::clone(&cancel),
         };
         if fetcher.try_send(job).is_err() {
             return Exec::Done(refused(RefusalKind::Busy, FILE_FAILED_NOTICE));
@@ -11861,6 +11884,7 @@ impl Slots {
                 session: session.clone(),
                 conn,
                 until: Instant::now() + FRONT_FETCH_FOR,
+                cancel,
             },
         );
         info!(
@@ -11870,6 +11894,33 @@ impl Slots {
             "frontend file queued for the session agent"
         );
         Exec::Pending
+    }
+
+    /// The agent link `conn` moved from session `old` to a successor
+    /// (`/clear`, TASK-112): frontend files accepted for `old` must not
+    /// reach the successor. A queued job is cancelled before its first
+    /// frame (its late outcome finds no book entry); one already handed to
+    /// the agent cannot be recalled, so its op ends `Unknown` — never
+    /// `Accepted` off the successor's receipt.
+    fn cancel_front_fetches(&mut self, conn: u64, old: &str) {
+        let stale: Vec<u64> = self
+            .front_fetches
+            .iter()
+            .filter(|(_, fetch)| fetch.conn == conn && fetch.session == old)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in stale {
+            let fetch = self.front_fetches.remove(&transfer_id).expect("listed");
+            fetch
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            debug!(
+                conn,
+                session = short(old),
+                "frontend file of the previous session generation cancelled"
+            );
+            self.complete_action(&fetch.frontend, fetch.op, ActionOutcome::Unknown);
+        }
     }
 
     /// The fetch task is done with a frontend's file (TASK-112): handed to
@@ -20198,6 +20249,11 @@ again"
             ]
         );
         assert!(slots.compactions.is_empty());
+        // The frontends got the same computed line (TASK-112 A2).
+        assert_eq!(
+            slots.compacted.get(A).map(String::as_str),
+            Some("🗜 Контекст сжат за 0 с: 83% → 12%")
+        );
         // A second SessionStart(compact) with nothing running says nothing.
         slots.on_hook(&hook(A, compacted(10)));
         assert_eq!(compact_lines(&fake).await.len(), 2);
@@ -20220,6 +20276,12 @@ again"
         slots.check_compactions(Instant::now() + COMPACT_MAX);
         assert!(slots.compactions.is_empty());
         assert_eq!(status_head(&slots, A, Instant::now()), "💤 Ждёт вас");
+        // No false summary from the expiry (TASK-112 A2): the frontends
+        // keep the last COMPUTED line, nothing is synthesized.
+        assert_eq!(
+            slots.compacted.get(A).map(String::as_str),
+            Some("🗜 Контекст сжат за 0 с")
+        );
         // And one cut by the session's end leaves no line either.
         slots.on_hook(&hook(A, compact("auto")));
         slots.on_hook(&hook(
@@ -29819,17 +29881,22 @@ again"
     // ---- TASK-112: a file from a frontend ----
 
     fn front_file(session: &str, name: &str, bytes: &[u8]) -> Action {
+        front_file_text(session, name, bytes, "подпись")
+    }
+
+    fn front_file_text(session: &str, name: &str, bytes: &[u8], text: &str) -> Action {
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
         Action::File {
             session: session.into(),
             name: name.into(),
             size: bytes.len() as u64,
-            digest: digest.as_ref()[..8]
+            digest: digest
+                .as_ref()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
             bytes: bytes.to_vec(),
-            text: "подпись".into(),
+            text: text.into(),
             permit: super::super::front::UploadPermit::for_tests(),
         }
     }
@@ -29910,6 +29977,62 @@ again"
             refusal(&outcome(rx).await),
             (RefusalKind::Unsupported, FILE_OLD_AGENT_NOTICE)
         );
+    }
+
+    /// A5: the caption is part of the operation's identity — a repeated op
+    /// with another caption was never delivered, so it is `Invalid`, not a
+    /// replay of the old `Accepted`.
+    #[tokio::test]
+    async fn a_repeated_file_op_with_another_caption_is_a_client_bug() {
+        let dir = TempDir::new("slots-front-file-caption");
+        let (mut slots, mut queue) = front_file_slots(&dir);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_front_file_done(1, job.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let rx = act(
+            &mut slots,
+            None,
+            1,
+            front_file_text(A, "a.bin", b"x", "другая подпись"),
+        );
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+        // The same caption still replays.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    /// A4: a `/clear` moves the agent link to a successor while the file
+    /// job still waits in the fetch queue: the job is cancelled before its
+    /// first frame, the op ends `Unknown`, and neither the job's late
+    /// outcome nor a receipt settles it `Accepted`.
+    #[tokio::test]
+    async fn a_queued_frontend_file_never_reaches_the_successor_session() {
+        let dir = TempDir::new("slots-front-file-clear");
+        let (mut slots, mut queue) = front_file_slots(&dir);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        // /clear: the same claude process (pid 10) now runs session B, and
+        // the hook moves conn 1 with it.
+        slots.on_hook(&start(B, 10));
+        assert_eq!(
+            slots.conns.get(&1).map(|bound| bound.session.as_str()),
+            Some(B),
+            "the link followed its process"
+        );
+        assert_eq!(
+            outcome(rx).await,
+            ActionOutcome::Unknown,
+            "never Accepted off the successor"
+        );
+        assert!(
+            job.cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "the queued job is stopped before its first frame"
+        );
+        assert!(slots.front_fetches.is_empty());
+        // The cancelled job's outcome and a late receipt change nothing.
+        slots.on_fetched(job.slot, job.transfer_id, Fetched::LinkClosed);
+        slots.on_front_file_done(1, job.transfer_id, true);
     }
 
     // ---- TASK-112: interrupt from a frontend ----

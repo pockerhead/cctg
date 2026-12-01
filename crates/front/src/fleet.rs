@@ -141,6 +141,12 @@ pub struct SessionView {
     pub interrupt_sent: bool,
     pub running: Vec<ToolRun>,
     pub compacting: Option<Compacting>,
+    /// The summary of the last compaction that ended, the exact line the
+    /// session's topic got (TASK-112); absent before the first one and from
+    /// a hub that does not tell. Never synthesized from a running state
+    /// that expired: only a computed result lands here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted: Option<String>,
     pub metrics: Option<MetricsView>,
     /// Running children first, finished ones after, newest-first by the
     /// hub's registration order (TASK-112; "порядок учёта", not a

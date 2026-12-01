@@ -218,6 +218,8 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
+ "cctg-client-core",
+ "cctg-client-net",
  "cctg-front",
  "cctg-pin",
  "clap",

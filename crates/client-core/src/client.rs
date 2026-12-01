@@ -37,19 +37,6 @@ fn backoff_limit(config: ClientConfig, attempt: u32) -> u64 {
         .min(config.backoff_base_ms.saturating_mul(1 << attempt.min(5)))
 }
 
-/// The echo tokens a page's user messages carry (TASK-112).
-fn echo_tokens(page: &crate::item::ItemPage) -> Vec<String> {
-    page.items
-        .iter()
-        .filter_map(|item| match &item.body {
-            crate::item::ItemBody::UserMessage {
-                echo: Some(token), ..
-            } => Some(token.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 pub(crate) fn backoff(config: ClientConfig, attempt: u32, jitter: u32) -> u64 {
     u64::from(jitter) % backoff_limit(config, attempt).saturating_add(1)
 }
@@ -273,6 +260,9 @@ pub struct Client<T, S> {
     outbox: VecDeque<PendingOp>,
     upload: Option<Upload>,
     echoes: VecDeque<Echo>,
+    /// The echo the overflow last marked `Unknown` (TASK-112): spared from
+    /// eviction while it is the newest such mark ([`Self::push_echo`]).
+    echo_spared: Option<(String, String)>,
     next_op: u64,
     attempt: u32,
     last_heard: u64,
@@ -310,6 +300,7 @@ impl<T: Transport, S: Store> Client<T, S> {
             outbox: VecDeque::new(),
             upload: None,
             echoes: VecDeque::new(),
+            echo_spared: None,
             next_op: seed,
             attempt: 0,
             last_heard: now_ms,
@@ -521,10 +512,16 @@ impl<T: Transport, S: Store> Client<T, S> {
 
     /// Queues one action and sends it; `true` when it was queued. Without
     /// the hub's `actions` capability the command is a local no-op
-    /// (`Unsupported`): an old hub stays read-only.
+    /// (`Unsupported`): an old hub stays read-only. A full outbox of only
+    /// unacked entries refuses too: evicting a `Sending` entry would orphan
+    /// its echo and its late ack (TASK-112).
     fn act(&mut self, now_ms: u64, kind: OpKind, frame: impl FnOnce(u64) -> FrontMsg) -> bool {
         if !matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_ACTIONS))
         {
+            self.status.last_error = Some(ErrorCode::Unsupported);
+            return false;
+        }
+        if !self.make_outbox_room() {
             self.status.last_error = Some(ErrorCode::Unsupported);
             return false;
         }
@@ -539,8 +536,16 @@ impl<T: Transport, S: Store> Client<T, S> {
             deadline: now_ms.saturating_add(self.config.action_timeout_ms),
             state: OpState::Sending,
         });
-        while self.outbox.len() > MAX_OUTBOX {
-            let oldest = self
+        true
+    }
+
+    /// Room for one more outbox entry: the oldest settled entries go first;
+    /// a `Sending`/`Unknown`-deadline entry is never evicted (it still owes
+    /// its timeout, its late ack and its echo). `false`: the outbox is all
+    /// unsettled, the caller refuses the new action.
+    fn make_outbox_room(&mut self) -> bool {
+        while self.outbox.len() >= MAX_OUTBOX {
+            let settled = self
                 .outbox
                 .iter()
                 .position(|entry| matches!(entry.state, OpState::Acked(_)))
@@ -548,15 +553,25 @@ impl<T: Transport, S: Store> Client<T, S> {
                     self.outbox
                         .iter()
                         .position(|entry| entry.state == OpState::Unknown)
-                })
-                .unwrap_or(0);
-            self.outbox.remove(oldest);
+                });
+            match settled {
+                Some(at) => {
+                    self.outbox.remove(at);
+                }
+                None => return false,
+            }
         }
         true
     }
 
     /// Books the echo of a queued submit (TASK-112), enforcing
-    /// [`MAX_ECHOES`] per session.
+    /// [`MAX_ECHOES`] per session. The overflow policy, explicitly:
+    /// finished echoes leave oldest-first; when only unfinished ones are
+    /// left, the oldest is MARKED `Unknown` (visible) — never dropped — and
+    /// the book may run over the cap until a later push. A record the
+    /// overflow marked is spared while it is the newest such mark: it
+    /// survives the push that marked it and the next one, so two quick
+    /// submits cannot make it vanish unseen.
     fn push_echo(&mut self, echo: Echo) {
         let session = echo.session.clone();
         self.echoes.push_back(echo);
@@ -569,18 +584,27 @@ impl<T: Transport, S: Store> Client<T, S> {
             if count <= MAX_ECHOES {
                 break;
             }
-            if let Some(at) = self
-                .echoes
-                .iter()
-                .position(|echo| echo.session == session && echo.finished())
-            {
+            if let Some(at) = self.echoes.iter().position(|echo| {
+                echo.session == session
+                    && echo.finished()
+                    && self
+                        .echo_spared
+                        .as_ref()
+                        .is_none_or(|(of, token)| of != &echo.session || token != &echo.echo)
+            }) {
                 self.echoes.remove(at);
                 continue;
             }
-            // Only unfinished ones: the oldest becomes `Unknown` (visible);
-            // the next push evicts it. Never dropped silently.
-            if let Some(oldest) = self.echoes.iter_mut().find(|echo| echo.session == session) {
+            // Nothing evictable: mark the oldest unfinished one and stop.
+            // Further marks this push would buy nothing (the marked record
+            // is spared), they would only hide more pending prompts.
+            if let Some(oldest) = self
+                .echoes
+                .iter_mut()
+                .find(|echo| echo.session == session && !echo.finished())
+            {
                 oldest.state = EchoState::Unknown;
+                self.echo_spared = Some((oldest.session.clone(), oldest.echo.clone()));
             }
             break;
         }
@@ -628,7 +652,11 @@ impl<T: Transport, S: Store> Client<T, S> {
         caption: String,
     ) {
         let capable = matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_ACTIONS) && caps.iter().any(|cap| cap == CAP_FILES));
-        if !capable || self.upload.is_some() || bytes.len() as u64 > proto::MAX_FRONT_FILE {
+        if !capable
+            || self.upload.is_some()
+            || bytes.len() as u64 > proto::MAX_FRONT_FILE
+            || !self.make_outbox_room()
+        {
             self.status.last_error = Some(ErrorCode::Unsupported);
             return;
         }
@@ -677,19 +705,25 @@ impl<T: Transport, S: Store> Client<T, S> {
         }
     }
 
-    /// The transcript mirror showed these tokens: their echoes are
-    /// delivered, whatever the ack said or will say (TASK-112). A token is
-    /// 16 random hex digits generated per submit, so an exact match is
-    /// proof; text is never compared.
-    fn confirm_echoes(&mut self, tokens: &[String]) {
-        for echo in &mut self.echoes {
-            if tokens.contains(&echo.echo)
-                && matches!(
-                    echo.state,
-                    EchoState::Pending | EchoState::Sent | EchoState::Unknown
-                )
-            {
-                echo.state = EchoState::Delivered;
+    /// The transcript mirror really took these tokens into a ROOT feed:
+    /// their echoes are delivered, whatever the ack said or will say
+    /// (TASK-112). The pairs come from the feeds AFTER a page was accepted
+    /// ([`Feeds::read`]/[`Feeds::live`]): a rejected or child page never
+    /// confirms, and the match is the exact `(root session, token)` — a
+    /// token is 16 random hex digits generated per submit, so an exact
+    /// match is proof; text is never compared.
+    fn confirm_echoes(&mut self, confirmed: &[(String, String)]) {
+        for (session, token) in confirmed {
+            for echo in &mut self.echoes {
+                if echo.session == *session
+                    && echo.echo == *token
+                    && matches!(
+                        echo.state,
+                        EchoState::Pending | EchoState::Sent | EchoState::Unknown
+                    )
+                {
+                    echo.state = EchoState::Delivered;
+                }
             }
         }
     }
@@ -712,9 +746,15 @@ impl<T: Transport, S: Store> Client<T, S> {
                 ));
                 self.send(&FrontMsg::AttachFrontend {
                     since: self.fleet.cursor(),
-                    caps: [CAP_FLEET, CAP_DEVICES, CAP_ITEMS, CAP_LIMIT_WINDOWS]
-                        .map(str::to_owned)
-                        .to_vec(),
+                    caps: [
+                        CAP_FLEET,
+                        CAP_DEVICES,
+                        CAP_ITEMS,
+                        CAP_LIMIT_WINDOWS,
+                        CAP_FILES,
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
                     client: self.info.clone(),
                 });
             }
@@ -858,6 +898,10 @@ impl<T: Transport, S: Store> Client<T, S> {
                 self.status.last_error = None;
                 self.attempt = 0;
                 self.feeds.attached(&self.fleet);
+                // An upload never survives its link (the hub aborted the
+                // assembly with it): free its bytes whatever the outbox
+                // still remembers; the loop below ends the op `Unknown`.
+                self.upload = None;
                 // At-least-once: unacked actions go again with the same op
                 // id; the hub's dedup book makes them exactly-once.
                 let timeout = self.config.action_timeout_ms;
@@ -866,18 +910,10 @@ impl<T: Transport, S: Store> Client<T, S> {
                     if matches!(entry.state, OpState::Acked(_)) {
                         continue;
                     }
-                    // An upload does not survive its link (the hub aborted
-                    // the assembly): no silent restart, the op ends
-                    // `Unknown` and a retry is the user's (TASK-112).
+                    // No silent restart of an upload: the op ends `Unknown`
+                    // and a retry is the user's (TASK-112).
                     if matches!(entry.kind, OpKind::File { .. }) {
                         entry.state = OpState::Acked(ActionOutcome::Unknown);
-                        if self
-                            .upload
-                            .as_ref()
-                            .is_some_and(|upload| upload.op == entry.op)
-                        {
-                            self.upload = None;
-                        }
                         continue;
                     }
                     entry.state = OpState::Sending;
@@ -954,16 +990,14 @@ impl<T: Transport, S: Store> Client<T, S> {
             } => self.needs_link(LinkFailure::Bye(reason)),
             HubFrontMsg::Bye { reason } => self.wait(now, LinkFailure::Bye(reason)),
             HubFrontMsg::Items { req, page } => {
-                let tokens = echo_tokens(&page);
-                self.confirm_echoes(&tokens);
-                let frames = self.feeds.read(req, page, &self.fleet);
+                let (frames, confirmed) = self.feeds.read(req, page, &self.fleet);
                 self.send_many(frames);
+                self.confirm_echoes(&confirmed);
             }
             HubFrontMsg::ItemsFailed { req, why } => self.feeds.failed(req, why, wake),
             HubFrontMsg::Live { session, page } => {
-                let tokens = echo_tokens(&page);
-                self.confirm_echoes(&tokens);
-                self.feeds.live(session, page);
+                let confirmed = self.feeds.live(session, page);
+                self.confirm_echoes(&confirmed);
             }
             HubFrontMsg::WatchEnded { session, why } => self.feeds.watch_ended(session, why, wake),
             HubFrontMsg::FileProgress { op, next_offset } => {
@@ -1013,6 +1047,9 @@ impl<T: Transport, S: Store> Client<T, S> {
     fn stop(&mut self) {
         self.transport.close();
         self.feeds.disconnected();
+        // The hub aborted the link's upload assembly with the link; its
+        // bytes are dead weight from here on (TASK-112).
+        self.upload = None;
     }
 
     fn needs_link(&mut self, why: LinkFailure) {
@@ -1060,7 +1097,9 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.fleet = Fleet::default();
         self.feeds = self.feeds.empty_account();
         self.outbox.clear();
+        self.upload = None;
         self.echoes.clear();
+        self.echo_spared = None;
         self.status = Status::default();
     }
 

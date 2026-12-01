@@ -45,6 +45,9 @@ pub struct Inputs<'a> {
     /// Session -> `auto` of a compaction that runs (done and settled are
     /// not here).
     pub compacting: HashMap<&'a str, Option<bool>>,
+    /// Session -> the summary line of its last ended compaction, exactly
+    /// as the topic got it (TASK-112).
+    pub compacted: &'a HashMap<String, String>,
     /// `Slots::started_agents`: agent id -> (owner session, until).
     pub started_agents: &'a HashMap<String, (String, Instant)>,
     pub now: Instant,
@@ -215,6 +218,7 @@ fn session_view(inputs: &Inputs, id: &str, entry: &SessionEntry, slot: u32) -> S
             .compacting
             .get(id)
             .map(|auto| Compacting { auto: *auto }),
+        compacted: inputs.compacted.get(id).cloned(),
         metrics: entry.metrics.as_ref().map(|metrics| {
             // Cache-derived limits (TASK-110) carry `limits_stale: Some(_)`;
             // only `substitute_limits` sets the two fields. The projection
@@ -869,6 +873,7 @@ mod tests {
         questions: Asks,
         activity: HashMap<String, Activity>,
         compacting: HashMap<String, Option<bool>>,
+        compacted: HashMap<String, String>,
         started_agents: HashMap<String, (String, Instant)>,
     }
 
@@ -927,6 +932,7 @@ mod tests {
                     .iter()
                     .map(|(session, auto)| (session.as_str(), *auto))
                     .collect(),
+                compacted: &self.compacted,
                 started_agents: &self.started_agents,
                 now,
             };
@@ -1372,6 +1378,9 @@ mod tests {
         activity.interrupt_written();
         activity.tool_start("t1", "Bash: ls");
         world.compacting.insert(A.into(), Some(true));
+        world
+            .compacted
+            .insert(A.into(), "Контекст сжат за 59 с: 20% → 0%".into());
 
         let projection = world.project(&Projection::default());
         let snapshot = projection.snapshot_for(Viewer::Owner, Cursor { epoch: 1, seq: 0 });
@@ -1398,6 +1407,7 @@ mod tests {
                     line: "Bash: ls".into(),
                 }],
                 compacting: Some(Compacting { auto: Some(true) }),
+                compacted: Some("Контекст сжат за 59 с: 20% → 0%".into()),
                 metrics: Some(MetricsView {
                     model: Some("Opus".into()),
                     effort: Some("high".into()),

@@ -4944,6 +4944,13 @@ mod tests {
             *front = true;
         }
         wire::write_msg(&mut write, &too_big).await.unwrap();
+        // Over the legacy (topic) limit: dropped the same way — the one
+        // receipt below proves neither start was taken.
+        let mut legacy_big = file_start(3, "legacy.bin", 1);
+        if let HubMsg::FileStart { size, .. } = &mut legacy_big {
+            *size = files::MAX_DOWNLOAD + 1;
+        }
+        wire::write_msg(&mut write, &legacy_big).await.unwrap();
         // A whole frontend file.
         let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
         let mut start = file_start(2, "отчёт.pdf", bytes.len());

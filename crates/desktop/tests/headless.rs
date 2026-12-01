@@ -176,6 +176,7 @@ fn fleet(rt: &mut Ui, removed: bool) {
         interrupt_sent: false,
         running: Vec::new(),
         compacting: None,
+        compacted: None,
         metrics: None,
     };
     let mut slots = vec![

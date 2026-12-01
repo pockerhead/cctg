@@ -39,6 +39,15 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff25
 cctg-client-net = { path = "../client-net" }
 cctg-pin = { path = "../pin" }
 
+# The local offset of a record's OWN date (TASK-112 A3): `time` only knows
+# today's offset; the platform APIs apply that date's DST rules. Both are
+# already in the dependency tree (winit/rune), no new download.
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Time"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["webgl"] }
 wasm-bindgen = "=0.2.129"

@@ -65,8 +65,9 @@ pub(super) fn activity(s: &State, t: &Tokens, narrow: bool) -> Option<El> {
         None
     };
     let mut labels = Vec::new();
-    // The compaction the hub tracks (TASK-112): the running state here, the
-    // finished summary is the transcript's own service row.
+    // The compaction the hub tracks (TASK-112): the running state while it
+    // runs, then the hub's own computed summary — the exact line the topic
+    // got. It is never synthesized from a running state that expired.
     if let Some(compacting) = &session.compacting {
         labels.push(
             match compacting.auto {
@@ -76,6 +77,8 @@ pub(super) fn activity(s: &State, t: &Tokens, narrow: bool) -> Option<El> {
             }
             .to_owned(),
         );
+    } else if let Some(compacted) = &session.compacted {
+        labels.push(compacted.clone());
     }
     if let Some(metrics) = &session.metrics {
         labels.extend(metrics.model.iter().cloned());
@@ -255,6 +258,8 @@ pub(super) fn panel(s: &State, t: &Tokens, compact: bool) -> El {
             }
             if session.compacting.is_some() {
                 body = body.child(text("Компакция").font(type_::BODY).color(t.accent));
+            } else if let Some(compacted) = &session.compacted {
+                body = body.child(field("Компакция", compacted));
             }
             for tool in &session.running {
                 body = body.child(field("В работе", &tool.line));
