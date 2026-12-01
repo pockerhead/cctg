@@ -85,8 +85,9 @@ pub struct Job {
     pub to_agent: mpsc::Sender<HubMsg>,
     /// Set by the slots actor when the job must not go out anymore: its
     /// session generation ended while it waited (a frontend file and a
-    /// `/clear`, TASK-112). Checked before the first frame; a job caught
-    /// mid-send finishes, its outcome is ignored anyway.
+    /// `/clear`, TASK-112). Checked before the first frame and again before
+    /// every next one (TASK-112 QA): a job caught mid-send stops, and the
+    /// frames already queued are dropped unsent by the link's writer.
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -139,6 +140,9 @@ pub enum Fetched {
     Failed,
     /// The agent's link closed first; the message waits for the next agent.
     LinkClosed,
+    /// The job's session generation ended mid-send (TASK-112): the frames
+    /// not yet queued are never sent, so the agent cannot complete the file.
+    Cancelled,
 }
 
 /// Runs the jobs one at a time until the actor drops the sender; `done`
@@ -158,8 +162,11 @@ pub async fn serve<F: Fetch>(
 async fn hand<F: Fetch>(fetch: &F, job: Job) -> Fetched {
     // Nothing is downloaded or sent for an agent that is gone, or for a job
     // whose session generation ended while it waited in the queue.
-    if job.to_agent.is_closed() || job.cancel.load(Ordering::Relaxed) {
+    if job.to_agent.is_closed() {
         return Fetched::LinkClosed;
+    }
+    if job.cancel.load(Ordering::Relaxed) {
+        return Fetched::Cancelled;
     }
     // The job's parts move: a 50 MiB upload is sent from its one buffer,
     // never from a copy of it (the hub's budget counts one).
@@ -169,6 +176,7 @@ async fn hand<F: Fetch>(fetch: &F, job: Job) -> Fetched {
         content,
         meta,
         to_agent,
+        cancel,
         ..
     } = job;
     match source {
@@ -202,6 +210,7 @@ async fn hand<F: Fetch>(fetch: &F, job: Job) -> Fetched {
                 kind,
                 false,
                 download.bytes,
+                &cancel,
             )
             .await
         }
@@ -226,6 +235,7 @@ async fn hand<F: Fetch>(fetch: &F, job: Job) -> Fetched {
                 kind,
                 front,
                 bytes,
+                &cancel,
             )
             .await
         }
@@ -235,7 +245,10 @@ async fn hand<F: Fetch>(fetch: &F, job: Job) -> Fetched {
 /// `FileStart` and the ordered chunks of one file into the agent's queue,
 /// paced by [`files::room`] (TASK-112: the shared send half of both
 /// sources; the one sequential [`serve`] loop is what keeps two transfers
-/// from ever interleaving on one agent link).
+/// from ever interleaving on one agent link). The cancel flag is checked
+/// before every frame (TASK-112 QA): a job whose session generation ended
+/// mid-send stops here, so the frames that would complete the file are
+/// never queued behind the full link queue.
 #[allow(clippy::too_many_arguments)]
 async fn send_file(
     to_agent: &mpsc::Sender<HubMsg>,
@@ -246,6 +259,7 @@ async fn send_file(
     kind: crate::wire::FileKind,
     front: bool,
     bytes: Vec<u8>,
+    cancel: &AtomicBool,
 ) -> Fetched {
     let size = bytes.len() as u64;
     let start = HubMsg::FileStart {
@@ -259,6 +273,10 @@ async fn send_file(
     };
     let chunks = files::chunks(transfer_id, &bytes).map(HubMsg::FileChunk);
     for message in std::iter::once(start).chain(chunks) {
+        if cancel.load(Ordering::Relaxed) {
+            debug!("file of a cancelled transfer not sent on");
+            return Fetched::Cancelled;
+        }
         if !files::room(to_agent).await || to_agent.send(message).await.is_err() {
             return Fetched::LinkClosed;
         }
@@ -426,8 +444,48 @@ mod tests {
         cancelled
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(hand(&fetch, cancelled).await, Fetched::LinkClosed);
+        assert_eq!(hand(&fetch, cancelled).await, Fetched::Cancelled);
         assert!(from_hub.try_recv().is_err(), "no frame went out");
+    }
+
+    /// A job cancelled mid-send (TASK-112 QA: the rebind came while its
+    /// frames filled the link queue) stops at the next frame: the chunks
+    /// that would complete the file are never queued.
+    #[tokio::test]
+    async fn a_job_cancelled_mid_send_sends_no_more_frames() {
+        let bytes = vec![7u8; files::CHUNK * 4];
+        let fetch = OneFile {
+            bytes,
+            calls: Mutex::new(0),
+        };
+        // Room for one frame: the worker is paced by the reading test.
+        let (to_agent, mut from_hub) = mpsc::channel(1);
+        let cancelled = job("f", to_agent);
+        let flag = cancelled.cancel.clone();
+        let handing = tokio::spawn(async move { hand(&fetch, cancelled).await });
+        assert!(matches!(
+            from_hub.recv().await,
+            Some(HubMsg::FileStart { .. })
+        ));
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        // A frame already past its check may still go out; the worker then
+        // stops, and the file can never complete on the agent. The channel
+        // is drained while the worker finishes: its last send may be
+        // blocked on the full one-frame queue.
+        let mut handing = handing;
+        let mut chunks = 0;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut handing => break outcome.unwrap(),
+                msg = from_hub.recv() => {
+                    if msg.is_some() {
+                        chunks += 1;
+                    }
+                }
+            }
+        };
+        assert_eq!(outcome, Fetched::Cancelled);
+        assert!(chunks < 4, "the file was not completed ({chunks} chunks)");
     }
 
     #[tokio::test]

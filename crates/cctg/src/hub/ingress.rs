@@ -261,6 +261,51 @@ async fn open(
     }
 }
 
+/// Transfer ids of frontend files the slots actor cancelled while their
+/// frames sat in the link queue (TASK-112): a full queue holds the
+/// `file_cancel` back (the actor's `cancel_untold` retry), but the frames
+/// queued ahead of it would still complete the file on the agent, which
+/// would then publish it into the rebound session. The connection's writer
+/// consults this set out of band and drops those frames unsent, so a
+/// cancelled file's last chunk never reaches the agent after the cancel
+/// decision. An id is forgotten once its `file_cancel` is written; frames
+/// of it sent later are dropped by the agent itself.
+#[derive(Debug, Clone, Default)]
+pub struct CancelledFiles(Arc<Mutex<HashSet<u64>>>);
+
+impl CancelledFiles {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<u64>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The slots actor's cancel decision; made before the `file_cancel` is
+    /// queued so no frame of the transfer written from then on goes out.
+    pub fn cancel(&self, transfer_id: u64) {
+        self.lock().insert(transfer_id);
+    }
+
+    /// Whether the writer drops `msg` unsent. A `file_cancel` itself always
+    /// goes out and forgets its id: the transfer's frames are all behind it
+    /// now, and a straggler the worker sent past its cancel flag is dropped
+    /// on the agent.
+    pub fn drop_frame(&self, msg: &HubMsg) -> bool {
+        match msg {
+            HubMsg::FileStart { transfer_id, .. } => self.lock().contains(transfer_id),
+            HubMsg::FileChunk(chunk) => self.lock().contains(&chunk.transfer_id),
+            HubMsg::FileCancel { transfer_id } => {
+                self.lock().remove(transfer_id);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, transfer_id: u64) -> bool {
+        self.lock().contains(&transfer_id)
+    }
+}
+
 /// What the agent link hands to the hub. `conn` numbers are unique per hub run.
 #[derive(Debug)]
 pub enum AgentEvent {
@@ -269,6 +314,8 @@ pub enum AgentEvent {
         register: Register,
         /// Dropping it stops outbound traffic, not the connection.
         to_agent: mpsc::Sender<HubMsg>,
+        /// Shared with the connection's writer ([`CancelledFiles`]).
+        cancelled_files: CancelledFiles,
     },
     /// A `reply`, `permission_request` or `permission_ack` after registration.
     Message {
@@ -598,10 +645,12 @@ async fn agent_session(
     let session = short(&register.session_id).to_owned();
     let mut liveness = Liveness::new(register.heartbeat.then_some(heartbeat));
     let (to_agent, mut outbound) = mpsc::channel(TO_AGENT_QUEUE);
+    let cancelled_files = CancelledFiles::default();
     let registered = AgentEvent::Registered {
         conn,
         register,
         to_agent,
+        cancelled_files: cancelled_files.clone(),
     };
     // This hub takes files from agents (TASK-032), also as albums (TASK-059),
     // and keeps a heartbeat with those that want one (TASK-049).
@@ -663,6 +712,14 @@ async fn agent_session(
             }
             msg = outbound.recv(), if outbound_open => match msg {
                 Some(msg) => {
+                    // Frames of a transfer the slots actor cancelled while
+                    // they waited here never go out (TASK-112): the agent
+                    // must not complete a file whose session generation is
+                    // over.
+                    if cancelled_files.drop_frame(&msg) {
+                        debug!(conn, "frame of a cancelled file dropped");
+                        continue;
+                    }
                     if write_hub_msg(&mut write, &msg).await.is_err() {
                         break;
                     }
@@ -1679,6 +1736,7 @@ mod tests {
             conn,
             register: got,
             to_agent,
+            ..
         }) = within(events.recv()).await
         else {
             panic!("expected registration");
@@ -1713,6 +1771,60 @@ mod tests {
             Some(AgentEvent::Disconnected { conn: gone }) => assert_eq!(gone, conn),
             other => panic!("expected disconnect, got {other:?}"),
         }
+    }
+
+    /// TASK-112 QA: frames of a transfer the slots actor cancelled while
+    /// they waited in the link queue are dropped by the writer unsent — the
+    /// agent must never complete a file whose session generation is over.
+    /// The `file_cancel` itself goes out and forgets the id.
+    #[tokio::test]
+    async fn frames_of_a_cancelled_file_are_dropped_unsent() {
+        let (addr, mut events, _hub) = agents_hub().await;
+        let mut peer = Peer::connect(addr).await;
+        peer.send(&AgentMsg::Hello { secret: secret() }).await;
+        peer.send(&AgentMsg::Register(register())).await;
+        assert!(matches!(peer.recv().await, Ok(HubMsg::Registered { .. })));
+        let Some(AgentEvent::Registered {
+            to_agent,
+            cancelled_files,
+            ..
+        }) = within(events.recv()).await
+        else {
+            panic!("expected registration");
+        };
+        let start = |transfer_id: u64| HubMsg::FileStart {
+            transfer_id,
+            name: "a.bin".into(),
+            size: 1,
+            kind: wire::FileKind::Document,
+            content: String::new(),
+            meta: Default::default(),
+            front: true,
+        };
+        let chunk = |transfer_id: u64| {
+            HubMsg::FileChunk(wire::FileChunk {
+                transfer_id,
+                offset: 0,
+                data: "eA==".into(),
+            })
+        };
+        // The cancel decision came while the frames waited in the queue.
+        cancelled_files.cancel(7);
+        to_agent.send(start(7)).await.unwrap();
+        to_agent.send(chunk(7)).await.unwrap();
+        to_agent
+            .send(HubMsg::FileCancel { transfer_id: 7 })
+            .await
+            .unwrap();
+        to_agent.send(start(8)).await.unwrap();
+        // The peer's first frames are the cancel and the unrelated start:
+        // the cancelled transfer's frames never went out.
+        assert_eq!(peer.recv().await, Ok(HubMsg::FileCancel { transfer_id: 7 }));
+        assert_eq!(peer.recv().await, Ok(start(8)));
+        // The written cancel forgot the id; a straggler goes out and is
+        // dropped on the agent instead.
+        to_agent.send(start(7)).await.unwrap();
+        assert_eq!(peer.recv().await, Ok(start(7)));
     }
 
     /// Short heartbeat for the TASK-049 tests.

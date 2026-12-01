@@ -1812,6 +1812,35 @@ fn finished_children_live_under_a_collapsed_expander() {
     assert!(rt.state.children_open.is_empty());
 }
 
+/// A pointer press in the middle of the element `key`.
+fn click(rt: &mut Ui, key: &str) {
+    let rect = find(rt, key).expect("the element").rect;
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+/// TASK-112 QA round 3: the «Завершённые» expander answers a pointer
+/// press, not only Enter.
+#[test]
+fn the_finished_expander_opens_on_a_click() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    focus_first_slot(&mut rt);
+    press(&mut rt, Key::Right, Mods::default());
+    settle(&mut rt);
+    assert!(find(&rt, "finished-1").is_some(), "the expander");
+    assert!(!has(&rt, "Explore crate"), "collapsed by default");
+    click(&mut rt, "finished-1");
+    assert!(has(&rt, "Explore crate"), "unfolded by the click");
+    assert!(rt.state.children_open.contains(PARENT));
+    click(&mut rt, "finished-1");
+    assert!(!has(&rt, "Explore crate"), "folded by the click");
+    assert!(rt.state.children_open.is_empty());
+}
+
 /// TASK-112 (items 11-13): thinking renders dimmed and capped, a local
 /// command's output shows in the brief view, and a row with a timestamp
 /// carries its human-readable time.

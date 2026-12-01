@@ -1365,25 +1365,25 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                 if let Some(gate) = &dirs.save_gate {
                     gate.hold().await;
                 }
-                // A cancel that reached the event queue while the save ran
-                // still gates the publish (TASK-112 QA): take the queued
-                // events in now — cancels act at once, the rest keep their
-                // order for the loop.
+                // The events queued while the save ran are taken in before
+                // the publish decision (TASK-112 QA), in their order: a
+                // cancel of this transfer among them gates the publish,
+                // while a `down` followed by the next link's events must
+                // not — that link's cancels are applied when their turn
+                // comes, not ahead of the `down` that would wipe them.
                 if let Some(events) = events.as_mut() {
                     while let Ok(event) = events.try_recv() {
-                        match event {
-                            LinkEvent::Message(HubMsg::FileCancel { transfer_id }) => {
-                                cancelled.insert(transfer_id);
-                            }
-                            other => pending.push_back(other),
-                        }
+                        pending.push_back(event);
                     }
                 }
                 match saved {
                     // A transfer the hub cancelled while it saved (a
                     // `/clear` rebound the link, TASK-112) is not
                     // published: neither the note to Claude nor the receipt.
-                    Ok((transfer_id, _)) if cancelled.contains(&transfer_id) => {
+                    Ok((transfer_id, _))
+                        if cancelled.contains(&transfer_id)
+                            || cancel_before_down(&pending, transfer_id) =>
+                    {
                         info!("a cancelled file from the hub not published");
                         Vec::new()
                     }
@@ -2733,6 +2733,22 @@ async fn recv_event(
         Some(events) => events.recv().await,
         None => None,
     }
+}
+
+/// A `file_cancel` of `transfer_id` among the events taken in at a save's
+/// end, before the link's `down` (TASK-112 QA). A cancel after a `down`
+/// belongs to the next link and cannot concern this save; the transfer ids
+/// of one hub run are never reused, so the two never collide.
+fn cancel_before_down(pending: &VecDeque<LinkEvent>, transfer_id: u64) -> bool {
+    pending
+        .iter()
+        .take_while(|event| !matches!(event, LinkEvent::Down))
+        .any(|event| {
+            matches!(
+                event,
+                LinkEvent::Message(HubMsg::FileCancel { transfer_id: id }) if *id == transfer_id
+            )
+        })
 }
 
 /// The one-time registration command, with this executable's absolute path,
@@ -5301,6 +5317,116 @@ mod tests {
         let note = claude.recv().await;
         let content = note["params"]["content"].as_str().unwrap();
         assert!(content.contains("отчёт.pdf"), "{content}");
+    }
+
+    /// TASK-112 QA round 3: the link dies during a save and the next
+    /// link's frames — a start and its cancel — queue up behind the `down`.
+    /// The `down` clears only the old link's cancels: the first file (its
+    /// transfer was live when it saved) publishes, the second — cancelled
+    /// on the new link, the cancel already delivered — does not.
+    #[tokio::test]
+    async fn a_cancel_of_the_new_link_survives_the_down_of_the_old() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-cancel-relink");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let gate = Arc::new(SaveGate::default());
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            dir.path(),
+            None,
+            Some(gate.clone()),
+        )
+        .await;
+        let (reader, mut write) = raw_hub(&listener).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str, size: usize| {
+            let mut start = file_start(transfer_id, name, size);
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        // The whole first transfer; its save holds at the gate.
+        wire::write_msg(&mut write, &front_start(1, "first.bin", bytes.len()))
+            .await
+            .unwrap();
+        for piece in files::chunks(1, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        gate.wait_arrived().await;
+        // The link dies mid-save; the agent reconnects (`down`, then `up`
+        // in its event queue).
+        drop(write);
+        drop(reader);
+        let (mut reader, mut write) = raw_hub(&listener).await;
+        // On the new link: a whole second file and its cancel, then a
+        // verdict whose ack proves both sit in the agent's event queue.
+        wire::write_msg(&mut write, &front_start(2, "second.bin", bytes.len()))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        wire::write_msg(&mut write, &HubMsg::FileCancel { transfer_id: 2 })
+            .await
+            .unwrap();
+        wire::write_msg(
+            &mut write,
+            &HubMsg::PermissionVerdict {
+                request_id: "lllll".into(),
+                behavior: wire::Behavior::Allow,
+                verdict_id: Some(99),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::PermissionAck { verdict_id: 99 }
+        );
+        // The first file publishes: nothing cancelled it on its own link.
+        gate.open();
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 1,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("first.bin"), "{content}");
+        // The second file's save runs into its surviving cancel: no
+        // receipt, no note. The next of either is the third file's.
+        gate.wait_arrived().await;
+        gate.open();
+        wire::write_msg(&mut write, &front_start(3, "third.bin", bytes.len()))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        gate.wait_arrived().await;
+        gate.open();
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 3,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("third.bin"), "{content}");
     }
 
     #[tokio::test]

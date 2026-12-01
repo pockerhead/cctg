@@ -418,8 +418,8 @@ fn render_entries<'a>(
                 );
             }
             Entry::Finished(slot, count) => {
-                let open = slot
-                    .session
+                let session = slot.session.clone();
+                let open = session
                     .as_ref()
                     .is_some_and(|id| s.children_open.contains(id));
                 group = group.take().map(|group| {
@@ -444,7 +444,10 @@ fn render_entries<'a>(
                                 text(format!("Завершённые ({count})"))
                                     .font(type_::LABEL)
                                     .color(t.muted),
-                            ),
+                            )
+                            .on_press_tx(move |s: &mut State, tx| {
+                                keys::toggle_finished(s, tx, session.clone());
+                            }),
                     )
                 });
             }

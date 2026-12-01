@@ -157,6 +157,7 @@ async fn slot_logs_warn_once_and_carry_no_private_text() {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .expect("agent");
@@ -223,6 +224,7 @@ async fn slot_logs_warn_once_and_carry_no_private_text() {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .expect("agent");

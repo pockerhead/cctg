@@ -246,6 +246,7 @@ async fn hub(test: &str) -> Hub {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .unwrap();

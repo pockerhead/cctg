@@ -268,6 +268,7 @@ async fn hub(test: &str, question_wait: Duration) -> Hub {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .unwrap();

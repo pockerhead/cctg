@@ -188,6 +188,7 @@ async fn command_logs_carry_no_paths() {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .expect("agent");

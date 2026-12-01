@@ -265,6 +265,18 @@ pub(crate) fn change_entries(s: &mut State, tx: &mut Tx, edit: impl FnOnce(&mut 
     reconcile_entries(s, tx, prior);
 }
 
+/// The finished-children expander (TASK-112): folds or unfolds the history,
+/// keyed by the root session id. Enter and the pointer press share it.
+pub(crate) fn toggle_finished(s: &mut State, tx: &mut Tx, session: Option<String>) {
+    change_entries(s, tx, move |s| {
+        if let Some(session) = session
+            && !s.children_open.remove(&session)
+        {
+            s.children_open.insert(session);
+        }
+    });
+}
+
 pub(crate) fn entry_location(s: &State, tx: &Tx) -> Option<(usize, u32)> {
     let key = tx.focused()?;
     tree::entries(s)
@@ -432,16 +444,7 @@ pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 // The finished-children expander (TASK-112): Enter folds or
                 // unfolds, keyed by the root session id.
-                Entry::Finished(slot, _) => {
-                    let session = slot.session.clone();
-                    change_entries(s, tx, move |s| {
-                        if let Some(session) = session
-                            && !s.children_open.remove(&session)
-                        {
-                            s.children_open.insert(session);
-                        }
-                    });
-                }
+                Entry::Finished(slot, _) => toggle_finished(s, tx, slot.session.clone()),
             }
             return true;
         }

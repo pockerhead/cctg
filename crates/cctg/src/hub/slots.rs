@@ -417,7 +417,9 @@ use super::devices::{Devices, Revoked};
 use super::fetch::{self, Fetch, Fetched};
 use super::fleet;
 use super::groups::{self, GroupLookup, KnownGroups, Membership, Missing, PickAction, PickRow};
-use super::ingress::{AgentEvent, MAX_PERMISSION_WAITS, PermissionAsk, QuestionAsk};
+use super::ingress::{
+    AgentEvent, CancelledFiles, MAX_PERMISSION_WAITS, PermissionAsk, QuestionAsk,
+};
 use super::items::{
     self, ItemCounters, ItemsAsk, ItemsReply, LivePage, MAX_AGENT_ITEM_READS,
     MAX_QUEUED_ITEM_READS, ReadKey, Watches,
@@ -2185,6 +2187,9 @@ struct Conn {
     /// `file_cancel`s that found the queue full; told again on a tick
     /// (TASK-112).
     cancel_untold: Vec<u64>,
+    /// Shared with the link's writer: frames of a cancelled transfer still
+    /// in the queue are dropped unsent (TASK-112, [`CancelledFiles`]).
+    cancelled_files: CancelledFiles,
     /// It is leaving after an update answer: bound to nothing, never
     /// rebound by its claude pid.
     leaving: bool,
@@ -3265,6 +3270,7 @@ impl Slots {
                 conn,
                 register,
                 to_agent,
+                cancelled_files,
             } => {
                 let session = self.agent_session(&register);
                 if let Some(hub) = self.options.build.as_deref() {
@@ -3317,6 +3323,7 @@ impl Slots {
                         status_lines: register.status_lines,
                         untold: false,
                         cancel_untold: Vec::new(),
+                        cancelled_files,
                         leaving: false,
                         private_place: register.private_place,
                         enrolled: register.enrolled,
@@ -6741,6 +6748,10 @@ impl Slots {
                 self.notify_author(slot, place, buffer::LINK_LOST_WORDS_NOTICE);
             }
             Fetched::LinkClosed => self.notify_author(slot, place, buffer::LINK_LOST_NOTICE),
+            // A topic file's job is never cancelled (its binding is
+            // re-checked at the hand-over); a frontend's cancelled job has
+            // its own book and never reaches this one.
+            Fetched::Cancelled => {}
         }
         // The next kept message goes, or the offline period ends.
         self.flush(slot);
@@ -11935,12 +11946,15 @@ impl Slots {
 
     /// Tells the agent a frontend file of a rebound link is cancelled
     /// (TASK-112): frames of it still on the way are dropped and a finished
-    /// transfer is not published. A full queue is told again on a tick
+    /// transfer is not published. The writer's cancel set is marked first,
+    /// so frames of the transfer still waiting in a full queue are dropped
+    /// unsent even when the `file_cancel` itself has to wait for a tick
     /// ([`BOUND_RETRY`]), like `bound`.
     fn tell_file_cancel(&mut self, conn: u64, transfer_id: u64) {
         let Some(bound) = self.conns.get_mut(&conn) else {
             return;
         };
+        bound.cancelled_files.cancel(transfer_id);
         match bound.to_agent.try_send(HubMsg::FileCancel { transfer_id }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -11965,7 +11979,7 @@ impl Slots {
                     fetch.until = Instant::now() + FRONT_RECEIPT_FOR;
                 }
             }
-            Fetched::LinkClosed | Fetched::Failed | Fetched::TooBig => {
+            Fetched::LinkClosed | Fetched::Failed | Fetched::TooBig | Fetched::Cancelled => {
                 let fetch = self.front_fetches.remove(&transfer_id).expect("checked");
                 self.complete_action(
                     &fetch.frontend,
@@ -18454,6 +18468,7 @@ mod tests {
                     conn,
                     register,
                     to_agent,
+                    cancelled_files: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -20564,6 +20579,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.on_hook(&hook(
             A,
@@ -20623,6 +20639,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         // The queue holds A's `bound` and has no room for B's.
         slots.on_hook(&hook(
@@ -21449,6 +21466,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
     }
 
@@ -21550,6 +21568,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -22658,6 +22677,7 @@ again"
                     conn,
                     register: reads_register(session, Some(pid)),
                     to_agent,
+                    cancelled_files: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -22673,6 +22693,7 @@ again"
             conn,
             register: reads_register(session, Some(10)),
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -23766,6 +23787,7 @@ again"
             conn,
             register,
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -24258,6 +24280,7 @@ again"
                     conn: 1,
                     register: reads_register(A, Some(10)),
                     to_agent,
+                    cancelled_files: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -24920,6 +24943,7 @@ again"
                     conn,
                     register,
                     to_agent,
+                    cancelled_files: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -25362,6 +25386,7 @@ again"
                     sandbox: None,
                 },
                 to_agent,
+                cancelled_files: Default::default(),
             })
             .await
             .unwrap();
@@ -25421,6 +25446,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.pump();
         assert!(matches!(
@@ -25473,6 +25499,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.queued_messages = STREAM_QUEUE - 1;
         slots.pump();
@@ -25537,6 +25564,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.pump();
         assert!(matches!(
@@ -26964,6 +26992,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         (slots, from_hub)
     }
@@ -27184,6 +27213,7 @@ again"
                 conn,
                 register,
                 to_agent,
+                cancelled_files: Default::default(),
             })
             .await
             .unwrap();
@@ -28222,6 +28252,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -28924,6 +28955,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         (fake, slots, from_hub)
     }
@@ -29419,6 +29451,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         let rx = act(&mut slots, None, 3, submit(A, "hi"));
         assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Stale);
@@ -30135,6 +30168,10 @@ again"
         slots.on_hook(&start(B, 10));
         assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
         assert_eq!(slots.conns[&1].cancel_untold, vec![job.transfer_id]);
+        // The writer knows already: the transfer's queued frames are
+        // dropped unsent even before the cancel itself goes out (TASK-112
+        // QA).
+        assert!(slots.conns[&1].cancelled_files.contains(job.transfer_id));
         // A tick tells it once there is room.
         let _ = from_hub.try_recv();
         slots.on_tick();
@@ -30249,14 +30286,18 @@ again"
     }
 
     /// The wire between the actor's agent queue and the real agent: the
-    /// handshake is answered at once, hub frames flow only after `go` (the
-    /// test fills the queue first), agent frames go to the test.
+    /// handshake is answered at once, hub frames flow while `flow` is true
+    /// (the test pauses it to fill the queue), and frames of a cancelled
+    /// file are dropped unsent exactly like the production connection
+    /// writer drops them ([`CancelledFiles::drop_frame`], TASK-112 QA);
+    /// agent frames go to the test.
     async fn cancel_test_bridge(
         mut from_hub: mpsc::Receiver<HubMsg>,
         stream: tokio::net::TcpStream,
         ready: oneshot::Sender<()>,
-        go: oneshot::Receiver<()>,
+        mut flow: watch::Receiver<bool>,
         to_test: mpsc::Sender<AgentMsg>,
+        cancelled: CancelledFiles,
     ) {
         let (read, mut write) = stream.into_split();
         let mut reader = tokio::io::BufReader::new(read);
@@ -30278,7 +30319,6 @@ again"
         .await
         .expect("the handshake answer");
         let _ = ready.send(());
-        let _ = go.await;
         let pump = tokio::spawn(async move {
             loop {
                 let mut line = Vec::new();
@@ -30294,6 +30334,15 @@ again"
             }
         });
         while let Some(msg) = from_hub.recv().await {
+            while !*flow.borrow_and_update() {
+                if flow.changed().await.is_err() {
+                    pump.abort();
+                    return;
+                }
+            }
+            if cancelled.drop_frame(&msg) {
+                continue;
+            }
             if crate::wire::write_msg(&mut write, &msg).await.is_err() {
                 break;
             }
@@ -30301,19 +30350,28 @@ again"
         pump.abort();
     }
 
-    /// TASK-112 QA round 2, the full-queue variant with a real agent: the
-    /// rebind's cancel waits in `cancel_untold` behind a full agent queue,
-    /// a tick delivers it while the save still holds, and the publish is
-    /// gated all the same — no note to Claude, no receipt; the successor
-    /// session's next valid file delivers.
-    #[tokio::test]
-    async fn a_file_cancel_held_back_by_a_full_queue_still_gates_the_publish() {
-        let dir = TempDir::new("slots-front-file-cancel-full-gate");
-        let (_fake, mut slots, from_hub) = console_slots(&dir, true);
+    /// The shared rig of the publish-gate tests (TASK-112 QA): a real
+    /// `Slots` with a real in-process agent over TCP whose publish holds at
+    /// a test gate, the test standing in for the fetch worker and (through
+    /// the bridge) for the connection writer.
+    struct CancelGateRig {
+        slots: Slots,
+        /// The fetch jobs the actor hands out (the test is the worker).
+        queue: mpsc::Receiver<fetch::Job>,
+        claude: CancelTestClaude,
+        /// Agent frames read off the wire (acks, receipts).
+        agent_rx: mpsc::Receiver<AgentMsg>,
+        /// Pause/resume of the bridge's hub-to-agent forwarding.
+        flow: watch::Sender<bool>,
+        gate: Arc<crate::agent::SaveGate>,
+    }
+
+    async fn cancel_gate_rig(dir: &TempDir, flowing: bool) -> CancelGateRig {
+        let (_fake, mut slots, from_hub) = console_slots(dir, true);
         slots.conns.get_mut(&1).expect("conn").front_files = true;
-        let (jobs, mut queue) = mpsc::channel(8);
+        let (jobs, queue) = mpsc::channel(8);
         slots.fetcher = Some(jobs);
-        // The real agent over TCP, its publish held at a test gate.
+        let cancelled = slots.conns[&1].cancelled_files.clone();
         let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::from((
             std::net::Ipv4Addr::LOCALHOST,
             0,
@@ -30356,17 +30414,24 @@ again"
             .await;
         let (stream, _) = listener.accept().await.unwrap();
         let (ready, handshake) = oneshot::channel();
-        let (go, wait) = oneshot::channel();
-        let (agent_tx, mut agent_rx) = mpsc::channel(16);
-        tokio::spawn(cancel_test_bridge(from_hub, stream, ready, wait, agent_tx));
+        let (flow, flow_rx) = watch::channel(flowing);
+        let (agent_tx, agent_rx) = mpsc::channel(16);
+        tokio::spawn(cancel_test_bridge(
+            from_hub, stream, ready, flow_rx, agent_tx, cancelled,
+        ));
         handshake.await.expect("the agent registered");
-        // A frontend file for A; the fetch worker (the test) puts its
-        // frames into the agent's queue, which is then filled to the brim.
-        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
-        let rx = act(&mut slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
-        let job = queue.try_recv().expect("a fetch job");
-        let transfer_id = job.transfer_id;
-        let start_of = |transfer_id: u64, name: &str, size: usize| HubMsg::FileStart {
+        CancelGateRig {
+            slots,
+            queue,
+            claude,
+            agent_rx,
+            flow,
+            gate,
+        }
+    }
+
+    fn front_start_of(transfer_id: u64, name: &str, size: usize) -> HubMsg {
+        HubMsg::FileStart {
             transfer_id,
             name: name.into(),
             size: size as u64,
@@ -30374,77 +30439,116 @@ again"
             content: "подпись".into(),
             meta: BTreeMap::from([("origin".to_owned(), "frontend".to_owned())]),
             front: true,
-        };
-        {
-            let bound = slots.conns.get_mut(&1).expect("conn");
+        }
+    }
+
+    impl CancelGateRig {
+        /// The test as the fetch worker: the file's frames into the agent's
+        /// queue.
+        fn send_file_frames(&mut self, transfer_id: u64, name: &str, bytes: &[u8]) {
+            let bound = self.slots.conns.get_mut(&1).expect("conn");
             bound
                 .to_agent
-                .try_send(start_of(transfer_id, "отчёт.pdf", bytes.len()))
+                .try_send(front_start_of(transfer_id, name, bytes.len()))
                 .expect("the start fits");
-            for piece in files::chunks(transfer_id, &bytes) {
+            for piece in files::chunks(transfer_id, bytes) {
                 bound
                     .to_agent
                     .try_send(HubMsg::FileChunk(piece))
                     .expect("a chunk fits");
             }
+        }
+
+        /// The agent's queue filled to the brim (the bridge is paused).
+        fn fill_queue(&mut self) {
+            let bound = self.slots.conns.get_mut(&1).expect("conn");
             while bound.to_agent.try_send(HubMsg::Ping).is_ok() {}
         }
-        // /clear: the link moves to B; the cancel does not fit the queue.
-        slots.on_hook(&start(B, 10));
+
+        /// A verdict with an invalid request id behind everything queued:
+        /// its ack comes once the agent read all of it (the channel drops
+        /// the verdict itself).
+        async fn read_barrier(&mut self, verdict_id: u64) {
+            let to_agent = self.slots.conns[&1].to_agent.clone();
+            to_agent
+                .send(HubMsg::PermissionVerdict {
+                    request_id: "lllll".into(),
+                    behavior: Behavior::Allow,
+                    verdict_id: Some(verdict_id),
+                })
+                .await
+                .expect("the verdict queued");
+            let ack = tokio::time::timeout(WAIT, self.agent_rx.recv())
+                .await
+                .expect("the ack in time")
+                .expect("an agent message");
+            assert_eq!(ack, AgentMsg::PermissionAck { verdict_id });
+        }
+
+        /// The next agent frame off the wire, in time.
+        async fn agent_frame(&mut self) -> AgentMsg {
+            tokio::time::timeout(WAIT, self.agent_rx.recv())
+                .await
+                .expect("an agent frame in time")
+                .expect("an agent message")
+        }
+    }
+
+    /// TASK-112 QA round 2, the full-queue variant with a real agent: the
+    /// rebind's cancel waits in `cancel_untold` behind a full agent queue,
+    /// a tick delivers it while the save still holds, and the publish is
+    /// gated all the same — no note to Claude, no receipt; the successor
+    /// session's next valid file delivers.
+    #[tokio::test]
+    async fn a_file_cancel_held_back_by_a_full_queue_still_gates_the_publish() {
+        let dir = TempDir::new("slots-front-file-cancel-full-gate");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        // A frontend file for A, its frames delivered while its session
+        // generation lives; the save holds before the publish.
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The queue fills (the bridge is paused); /clear moves the link to
+        // B and the cancel does not fit the queue.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.fill_queue();
+        rig.slots.on_hook(&start(B, 10));
         assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
-        assert_eq!(slots.conns[&1].cancel_untold, vec![transfer_id]);
-        // The bridge drains the queue to the agent: start, chunks, pings;
-        // the save of the whole transfer holds before the publish.
-        let _ = go.send(());
-        gate.wait_arrived().await;
-        // The tick tells the cancel; a verdict behind it is acked once the
-        // cancel sits in the agent's event queue (the channel drops the
-        // verdict for its invalid request id).
-        slots.on_tick();
-        assert!(slots.conns[&1].cancel_untold.is_empty());
-        slots
-            .conns
-            .get_mut(&1)
-            .expect("conn")
-            .to_agent
-            .try_send(HubMsg::PermissionVerdict {
-                request_id: "lllll".into(),
-                behavior: Behavior::Allow,
-                verdict_id: Some(99),
-            })
-            .expect("the verdict fits");
-        let ack = tokio::time::timeout(WAIT, agent_rx.recv())
-            .await
-            .expect("the ack in time")
-            .expect("an agent message");
-        assert_eq!(ack, AgentMsg::PermissionAck { verdict_id: 99 });
+        assert_eq!(rig.slots.conns[&1].cancel_untold, vec![transfer_id]);
+        assert!(
+            rig.slots.conns[&1].cancelled_files.contains(transfer_id),
+            "the writer drops the transfer's queued frames"
+        );
+        // The queue drains again; the tick tells the cancel, and a verdict
+        // behind it proves the cancel sits in the agent's event queue.
+        rig.flow.send(true).expect("the bridge listens");
+        let to_agent = rig.slots.conns[&1].to_agent.clone();
+        tokio::time::timeout(WAIT, async {
+            while to_agent.capacity() < to_agent.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queue drained");
+        rig.slots.on_tick();
+        assert!(rig.slots.conns[&1].cancel_untold.is_empty());
+        rig.read_barrier(99).await;
         // The publish is released: the cancel gates it.
-        gate.open();
+        rig.gate.open();
         // The successor session's next valid file still delivers.
         let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
-        let rx = act(&mut slots, None, 2, front_file(B, "ok.bin", &second));
-        let job = queue.try_recv().expect("a fetch job");
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
         let second_id = job.transfer_id;
-        {
-            let bound = slots.conns.get_mut(&1).expect("conn");
-            bound
-                .to_agent
-                .try_send(start_of(second_id, "ok.bin", second.len()))
-                .expect("the start fits");
-            for piece in files::chunks(second_id, &second) {
-                bound
-                    .to_agent
-                    .try_send(HubMsg::FileChunk(piece))
-                    .expect("a chunk fits");
-            }
-        }
-        gate.open();
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
         // The first receipt is the second file's (never the cancelled
         // one's), and it settles the second op.
-        let receipt = tokio::time::timeout(WAIT, agent_rx.recv())
-            .await
-            .expect("the receipt in time")
-            .expect("an agent message");
+        let receipt = rig.agent_frame().await;
         assert_eq!(
             receipt,
             AgentMsg::FrontFileDone {
@@ -30452,14 +30556,72 @@ again"
                 saved: true
             }
         );
-        slots.on_agent(AgentEvent::Message {
+        rig.slots.on_agent(AgentEvent::Message {
             conn: 1,
             received_at: std::time::Instant::now(),
             msg: receipt,
         });
         assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
         // The first file note Claude sees is the second file's.
-        let note = claude.recv().await;
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 3, the other order: the queue frees and the save
+    /// would finish before the retry tick. The writer drops the cancelled
+    /// transfer's frames still waiting in the queue, so the file never
+    /// completes on the agent — there is nothing to publish, tick or no
+    /// tick; the successor session's next valid file delivers.
+    #[tokio::test]
+    async fn a_file_whose_frames_waited_behind_a_full_queue_never_publishes() {
+        let dir = TempDir::new("slots-front-file-cancel-before-retry");
+        let mut rig = cancel_gate_rig(&dir, false).await;
+        // A frontend file for A queued whole, then the queue filled to the
+        // brim — all while the bridge is paused.
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.fill_queue();
+        // /clear: the link moves to B; the cancel does not fit the queue,
+        // but the writer already knows the transfer is cancelled.
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(rig.slots.conns[&1].cancel_untold, vec![transfer_id]);
+        assert!(rig.slots.conns[&1].cancelled_files.contains(transfer_id));
+        // The queue frees long before the retry tick: the file's frames are
+        // dropped unsent, the pings pass, no save ever starts.
+        rig.flow.send(true).expect("the bridge listens");
+        rig.read_barrier(98).await;
+        rig.slots.on_tick();
+        assert!(rig.slots.conns[&1].cancel_untold.is_empty());
+        // Releases the cancelled file's publish if a defect let it start.
+        rig.gate.open();
+        // The successor session's next valid file still delivers — and its
+        // receipt is the FIRST one: the cancelled file was never published.
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // The first file note Claude sees is the second file's.
+        let note = rig.claude.recv().await;
         let content = note["params"]["content"].as_str().unwrap();
         assert!(content.contains("ok.bin"), "{content}");
     }
@@ -30702,6 +30864,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -34287,6 +34450,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -35374,6 +35538,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.pump();
         assert!(matches!(
@@ -35651,6 +35816,7 @@ again"
                     ..reads_register(A, Some(10))
                 },
                 to_agent,
+                cancelled_files: Default::default(),
             });
             slots.pump();
             let mut work = capture_dispatch(&mut slots);
@@ -36361,6 +36527,7 @@ again"
                 ..reads_register(session, Some(pid))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -36713,6 +36880,7 @@ again"
                 ..reads_register(A, Some(10))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         assert_eq!(
             answers(&mut slots, &mut work, "menu:sb:0:0"),
@@ -36739,6 +36907,7 @@ again"
                 ..reads_register(A, Some(10))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         // 🔓 of a folder that is not marked, a confirmation never asked.
         for data in ["menu:sf:0:0", "menu:sfc:0:0"] {
@@ -37050,6 +37219,7 @@ again"
                     ..reads_register(session, Some(pid))
                 },
                 to_agent,
+                cancelled_files: Default::default(),
             });
             from_hub
         };
@@ -37137,6 +37307,7 @@ again"
                 ..reads_register(session, Some(pid))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -39324,6 +39495,7 @@ again"
                 ..reads_register(A, Some(10))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
