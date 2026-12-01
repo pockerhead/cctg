@@ -19,6 +19,7 @@ fn slot() -> SlotView {
         ordinal: 1,
         current_session: None,
         state: SlotPhase::Dead,
+        domain: None,
     }
 }
 
@@ -452,6 +453,7 @@ fn action_up_frames() -> Vec<FrontMsg> {
             op: 1,
             session: "s-1".into(),
             text: "deploy it".into(),
+            echo: None,
         },
         FrontMsg::Decide {
             op: 2,
@@ -520,6 +522,7 @@ fn action_frames_have_their_wire_names() {
         op: 1,
         session: "s".into(),
         text: "x".into(),
+        echo: None,
     });
     let value: serde_json::Value = serde_json::from_slice(&submit).unwrap();
     assert_eq!(value["type"], "submit");
@@ -577,6 +580,7 @@ fn debug_of_an_action_shows_no_text() {
         op: 1,
         session: "s-1".into(),
         text: "SECRET-PROMPT".into(),
+        echo: None,
     };
     let shown = format!("{submit:?}");
     assert!(
@@ -604,4 +608,46 @@ fn debug_of_an_action_shows_no_text() {
         !shown.contains("SECRET-ANSWER") && shown.contains("q2."),
         "{shown}"
     );
+}
+
+/// TASK-112: the worst-case `file_chunk` frame stays under `MAX_UP`, and
+/// the helpers round-trip.
+#[test]
+fn a_worst_case_file_chunk_frame_fits() {
+    let bytes = vec![0xAB; proto::FRONT_FILE_CHUNK];
+    let frame = proto::file_chunk_frame(u64::MAX, u64::MAX, &bytes);
+    let encoded = proto::encode(&frame);
+    assert!(
+        encoded.len() <= proto::MAX_UP,
+        "{} over MAX_UP {}",
+        encoded.len(),
+        proto::MAX_UP
+    );
+    let FrontMsg::FileChunk { op, offset, data } = proto::decode_up(&encoded).unwrap() else {
+        panic!("a chunk");
+    };
+    assert_eq!((op, offset), (u64::MAX, u64::MAX));
+    assert_eq!(proto::file_chunk_bytes(&data).unwrap(), bytes);
+    // Over the chunk limit or not base64: refused.
+    let big = proto::file_chunk_frame(1, 0, &vec![0u8; proto::FRONT_FILE_CHUNK + 1]);
+    let FrontMsg::FileChunk { data, .. } = big else {
+        panic!("a chunk");
+    };
+    assert_eq!(proto::file_chunk_bytes(&data), None);
+    assert_eq!(proto::file_chunk_bytes("!!!"), None);
+    assert_eq!(proto::file_chunk_bytes(""), None);
+    // The iterator covers every byte in order.
+    let all: Vec<u8> = (0..100_000u32).map(|n| (n % 251) as u8).collect();
+    let mut assembled = Vec::new();
+    let mut at = 0;
+    for frame in proto::file_chunk_frames(9, &all) {
+        let FrontMsg::FileChunk { offset, data, .. } = frame else {
+            panic!("a chunk");
+        };
+        assert_eq!(offset, at);
+        let piece = proto::file_chunk_bytes(&data).unwrap();
+        at += piece.len() as u64;
+        assembled.extend_from_slice(&piece);
+    }
+    assert_eq!(assembled, all);
 }

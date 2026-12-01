@@ -1443,13 +1443,41 @@ impl Shown {
     }
 }
 
+/// A frontend's file between the fetch queue and the agent's receipt
+/// (TASK-112): where its one `action_ack` goes.
+struct FrontFetch {
+    frontend: String,
+    op: u64,
+    session: String,
+    conn: u64,
+    until: Instant,
+}
+
+/// How long a queued frontend file may wait for its fetch (TASK-112).
+const FRONT_FETCH_FOR: Duration = Duration::from_secs(15 * 60);
+/// How long the agent may take to save a handed frontend file (TASK-112).
+const FRONT_RECEIPT_FOR: Duration = Duration::from_secs(60);
+const FILE_OLD_AGENT_NOTICE: &str =
+    "Сессия работает на старом агенте: обновите cctg на той машине, чтобы слать файлы.";
+const FILE_FAILED_NOTICE: &str = "Файл не удалось передать сессии, попробуйте ещё раз.";
+const FILE_SAVE_FAILED_NOTICE: &str = "Сессия не смогла сохранить файл на своей машине.";
+
 /// An Esc an agent was asked to write: the slot, session and connection it
 /// was asked for. An answer counts only while all three still hold.
 struct KeyAsk {
     slot: SlotId,
     session: String,
     conn: u64,
+    answer: KeyAnswer,
     until: Instant,
+}
+
+/// Where the outcome of an asked Esc goes: the topic (the status message
+/// shows it), or a frontend's `interrupt` op (TASK-112).
+#[derive(Debug, Clone)]
+enum KeyAnswer {
+    Topic,
+    Front { frontend: String, op: u64 },
 }
 
 /// Where the answer to a typed command goes (TASK-107): the topic message
@@ -1491,8 +1519,14 @@ pub struct ActionAsk {
 /// text of a prompt: none here.
 pub enum Action {
     /// A prompt or a harness `/`/`!` command for the session; the actor
-    /// classifies, like a topic message.
-    Submit { session: String, text: String },
+    /// classifies, like a topic message. `echo` is the client's opaque
+    /// correlation id (TASK-112): it rides the channel meta of a prompt as
+    /// `echo_id`; a command has no echo.
+    Submit {
+        session: String,
+        text: String,
+        echo: Option<String>,
+    },
     /// Allow or deny a permission prompt.
     Decide {
         key: InteractionKey,
@@ -1503,6 +1537,21 @@ pub enum Action {
         key: InteractionKey,
         reply: QuestionReply,
     },
+    /// Write Esc into the session's console, interrupting a running turn
+    /// (TASK-112). One explicit press, no double-press confirm.
+    Interrupt { session: String },
+    /// A file a frontend uploaded (TASK-112): already assembled and
+    /// digest-checked by the link; goes to the session's agent through the
+    /// one sequential fetch queue. `Debug` never prints the bytes.
+    File {
+        session: String,
+        name: String,
+        size: u64,
+        digest: String,
+        bytes: Vec<u8>,
+        text: String,
+        permit: super::front::UploadPermit,
+    },
 }
 
 /// What the dedup book records of an action: its kind and target, not the
@@ -1510,19 +1559,53 @@ pub enum Action {
 /// repeated op with another target is a client bug).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActionShape {
-    Submit { session: String },
-    Decide { key: InteractionKey },
-    Answer { key: InteractionKey },
+    Submit {
+        session: String,
+        echo: Option<String>,
+    },
+    Decide {
+        key: InteractionKey,
+    },
+    Answer {
+        key: InteractionKey,
+    },
+    Interrupt {
+        session: String,
+    },
+    /// A file by its target and identity (TASK-112): a repeated op with
+    /// another name, caption, size or digest is a client bug.
+    File {
+        session: String,
+        name: String,
+        size: u64,
+        digest: String,
+    },
 }
 
 impl ActionShape {
     fn of(action: &Action) -> Self {
         match action {
-            Action::Submit { session, .. } => Self::Submit {
+            Action::Submit { session, echo, .. } => Self::Submit {
                 session: session.clone(),
+                echo: echo.clone(),
             },
             Action::Decide { key, .. } => Self::Decide { key: key.clone() },
             Action::Answer { key, .. } => Self::Answer { key: key.clone() },
+            Action::Interrupt { session } => Self::Interrupt {
+                session: session.clone(),
+            },
+            Action::File {
+                session,
+                name,
+                size,
+                digest,
+                ..
+            } => Self::File {
+                session: session.clone(),
+                name: name.clone(),
+                size: *size,
+                digest: digest.clone(),
+            },
         }
     }
 }
@@ -2081,6 +2164,9 @@ struct Conn {
     client: Option<Client>,
     /// It takes files ([`crate::wire::Register::files`]).
     files: bool,
+    /// It takes a frontend's file and receipts it
+    /// ([`crate::wire::Register::front_files`], TASK-112).
+    front_files: bool,
     /// It reads its session's files ([`crate::wire::Register::session_reads`]).
     session_reads: bool,
     /// It passes status line numbers on and is told its session
@@ -2318,6 +2404,9 @@ pub struct Slots {
     bottoms: HashMap<Place, Bottom>,
     /// Keys agents were asked to press, by key id.
     key_asks: HashMap<u64, KeyAsk>,
+    /// Frontend files between the fetch queue and the agent's receipt
+    /// (TASK-112), by transfer id.
+    front_fetches: HashMap<u64, FrontFetch>,
     /// Commands agents were asked to type, by command id.
     command_asks: HashMap<u64, CommandAsk>,
     /// Update presses by session.
@@ -2610,6 +2699,7 @@ impl Slots {
             shown: HashMap::new(),
             bottoms: HashMap::new(),
             key_asks: HashMap::new(),
+            front_fetches: HashMap::new(),
             command_asks: HashMap::new(),
             updates: HashMap::new(),
             sandbox_asks: HashMap::new(),
@@ -3201,6 +3291,7 @@ impl Slots {
                         },
                         client: register.client,
                         files: register.files,
+                        front_files: register.front_files,
                         session_reads: register.session_reads,
                         status_lines: register.status_lines,
                         untold: false,
@@ -3260,6 +3351,9 @@ impl Slots {
                     }
                     AgentMsg::ConsoleKeyWritten { key_id, written } => {
                         self.on_key_written(conn, &session, key_id, written);
+                    }
+                    AgentMsg::FrontFileDone { transfer_id, saved } => {
+                        self.on_front_file_done(conn, transfer_id, saved);
                     }
                     AgentMsg::ConsoleCommandTyped {
                         command_id,
@@ -6470,7 +6564,7 @@ impl Slots {
         let job = fetch::Job {
             slot,
             transfer_id,
-            file,
+            source: fetch::Source::Telegram { file },
             content: parked.content(),
             meta: self.inbound_meta(session, parked),
             to_agent: bound.to_agent.clone(),
@@ -6505,6 +6599,10 @@ impl Slots {
     /// is no longer the slot's live agent (its session ended meanwhile:
     /// TASK-017, the old link never takes the slot's kept messages).
     fn on_fetched(&mut self, slot: SlotId, transfer_id: u64, outcome: Fetched) {
+        // A frontend's file has its own book (TASK-112).
+        if self.on_front_fetched(transfer_id, &outcome) {
+            return;
+        }
         let Some(fetching) = self
             .fetching
             .get(&slot)
@@ -10053,7 +10151,7 @@ impl Slots {
                 shown.confirm = None;
                 shown.next_at = Some(now);
                 shown.urgent = true;
-                if !self.send_key(slot, &session, conn) {
+                if !self.send_key(slot, &session, conn, KeyAnswer::Topic) {
                     return status::ANSWER_OFFLINE;
                 }
                 info!(
@@ -10958,7 +11056,7 @@ impl Slots {
 
     /// Asks agent `conn` of `session` to write Esc. `false`: its queue did
     /// not take it.
-    fn send_key(&mut self, slot: SlotId, session: &str, conn: u64) -> bool {
+    fn send_key(&mut self, slot: SlotId, session: &str, conn: u64, answer: KeyAnswer) -> bool {
         let key = ConsoleKey::Interrupt;
         let key_id = crate::wire::random_u64();
         let asked = self.conns.get(&conn).is_some_and(|bound| {
@@ -10972,15 +11070,16 @@ impl Slots {
             return false;
         }
         let now = Instant::now();
-        self.key_asks.retain(|_, ask| ask.until > now);
+        self.prune_key_asks(now);
         if self.key_asks.len() >= status::MAX_KEY_ASKS
             && let Some(oldest) = self
                 .key_asks
                 .iter()
                 .min_by_key(|(_, ask)| ask.until)
                 .map(|(id, _)| *id)
+            && let Some(ask) = self.key_asks.remove(&oldest)
         {
-            self.key_asks.remove(&oldest);
+            self.drop_key_answer(ask.answer);
         }
         self.key_asks.insert(
             key_id,
@@ -10988,6 +11087,7 @@ impl Slots {
                 slot,
                 session: session.to_owned(),
                 conn,
+                answer,
                 until: now + status::KEY_WAIT,
             },
         );
@@ -11000,25 +11100,57 @@ impl Slots {
         true
     }
 
+    /// Expired key asks: a frontend's op ends `Unknown` (the outcome was
+    /// lost), like an expired command ask.
+    fn prune_key_asks(&mut self, now: Instant) {
+        let mut dropped = Vec::new();
+        self.key_asks.retain(|_, ask| {
+            let keep = ask.until > now;
+            if !keep {
+                dropped.push(ask.answer.clone());
+            }
+            keep
+        });
+        for answer in dropped {
+            self.drop_key_answer(answer);
+        }
+    }
+
+    /// The dropped-ask half of [`Self::prune_key_asks`] and the eviction in
+    /// [`Self::send_key`], shared so they cannot drift.
+    fn drop_key_answer(&mut self, answer: KeyAnswer) {
+        if let KeyAnswer::Front { frontend, op } = answer {
+            self.complete_action(&frontend, op, ActionOutcome::Unknown);
+        }
+    }
+
     /// An agent wrote Esc, or could not. Written is not stopped: the status
     /// shows it as sent until `Stop`, an interrupt note, the next prompt or
-    /// the session's end. A key that was not written is told in the topic.
-    /// An answer for a slot, session or connection that changed meanwhile
-    /// (the session ended, the slot got another session, the agent
-    /// reconnected) changes nothing.
+    /// the session's end. A key that was not written is told in the topic
+    /// (or acks the frontend's op). An answer for another connection or
+    /// session than the ask waits for is stale and changes nothing — the
+    /// ask stays; one that matches the ask but whose run moved on (the
+    /// session ended, the slot got another session) completes a frontend op
+    /// as `Unknown` and touches nothing else.
     fn on_key_written(&mut self, conn: u64, frame_session: &str, key_id: u64, written: bool) {
-        let Some(ask) = self.key_asks.remove(&key_id) else {
+        let Some(ask) = self.key_asks.get(&key_id) else {
             debug!(conn, "answer to a console key nothing waits for");
             return;
         };
-        if ask.conn != conn
-            || ask.session != frame_session
-            || self.live_agent(ask.slot) != Some((ask.session.clone(), conn))
-        {
+        if ask.conn != conn || ask.session != frame_session {
             debug!(
                 conn,
                 "console key answer for a session that moved on; ignored"
             );
+            return;
+        }
+        let ask = self.key_asks.remove(&key_id).expect("checked above");
+        if self.live_agent(ask.slot) != Some((ask.session.clone(), conn)) {
+            debug!(
+                conn,
+                "console key answer for a session that moved on; ignored"
+            );
+            self.drop_key_answer(ask.answer);
             return;
         }
         if written {
@@ -11036,11 +11168,25 @@ impl Slots {
                 shown.next_at = Some(Instant::now());
                 shown.urgent = true;
             }
+            if let KeyAnswer::Front { frontend, op } = ask.answer {
+                self.complete_action(&frontend, op, ActionOutcome::Accepted);
+            }
             return;
         }
         warn!(conn, session = short(&ask.session), "Esc not written");
-        if let Some(place) = self.registry.place(ask.slot) {
-            self.notify(ask.slot, place, status::KEY_FAILED_NOTICE);
+        match ask.answer {
+            KeyAnswer::Topic => {
+                if let Some(place) = self.registry.place(ask.slot) {
+                    self.notify(ask.slot, place, status::KEY_FAILED_NOTICE);
+                }
+            }
+            KeyAnswer::Front { frontend, op } => {
+                self.complete_action(
+                    &frontend,
+                    op,
+                    refused(RefusalKind::Failed, status::KEY_FAILED_NOTICE),
+                );
+            }
         }
     }
 
@@ -11361,7 +11507,7 @@ impl Slots {
                 }
             }
         }
-        match self.execute_action(&key.0, by, op, &action) {
+        match self.execute_action(&key.0, by, op, action) {
             Exec::Done(outcome) => {
                 let _ = reply.send(outcome.clone());
                 self.action_seq += 1;
@@ -11386,12 +11532,25 @@ impl Slots {
         frontend: &str,
         by: Option<String>,
         op: u64,
-        action: &Action,
+        action: Action,
     ) -> Exec {
         match action {
-            Action::Submit { session, text } => self.action_submit(frontend, by, op, session, text),
-            Action::Decide { key, behavior } => self.action_decide(frontend, by, key, *behavior),
-            Action::Answer { key, reply } => self.action_answer(key, reply),
+            Action::Submit {
+                session,
+                text,
+                echo,
+            } => self.action_submit(frontend, by, op, &session, &text, echo.as_deref()),
+            Action::Decide { key, behavior } => self.action_decide(frontend, by, &key, behavior),
+            Action::Answer { key, reply } => self.action_answer(&key, &reply),
+            Action::Interrupt { session } => self.action_interrupt(frontend, op, &session),
+            Action::File {
+                session,
+                name,
+                bytes,
+                text,
+                permit,
+                ..
+            } => self.action_file(frontend, op, &session, &name, bytes, &text, permit),
         }
     }
 
@@ -11428,6 +11587,7 @@ impl Slots {
         op: u64,
         session: &str,
         text: &str,
+        echo: Option<&str>,
     ) -> Exec {
         if !items::plain_session_id(session)
             || text.trim().is_empty()
@@ -11447,8 +11607,9 @@ impl Slots {
             Some(Err(console::Invalid(why))) => {
                 Exec::Done(refused(RefusalKind::Invalid, console::invalid_notice(why)))
             }
+            // A command has no echo: it never becomes a channel message.
             Some(Ok(line)) => self.action_console(frontend, op, session, line),
-            None => self.action_prompt(frontend, by, session, text),
+            None => self.action_prompt(frontend, by, session, text, echo),
         }
     }
 
@@ -11492,6 +11653,7 @@ impl Slots {
         by: Option<String>,
         session: &str,
         text: &str,
+        echo: Option<&str>,
     ) -> Exec {
         let slot = match self.action_target(session) {
             Ok(slot) => slot,
@@ -11519,6 +11681,13 @@ impl Slots {
         ]);
         if let Some(name) = &by {
             meta.insert("from_name".to_owned(), name.clone());
+        }
+        // The client's correlation token (TASK-112): Claude Code renders it
+        // as the `echo_id` attribute of the channel tag, the transcript
+        // adapter lifts it into the item, the client marks its echo
+        // delivered. Validated by the link (`[a-z0-9]{1,32}`).
+        if let Some(echo) = echo {
+            meta.insert("echo_id".to_owned(), echo.to_owned());
         }
         let sent = self.conns.get(&conn).is_some_and(|bound| {
             bound
@@ -11588,6 +11757,189 @@ impl Slots {
             "console command sent to the session agent"
         );
         Exec::Pending
+    }
+
+    /// An `interrupt` (TASK-112): Esc into the session's console, one
+    /// explicit press with no double-press confirm (that is the topic's
+    /// safety, not the client's). The same gates as the topic's ⏹:
+    /// a waiting prompt would eat the Esc as its answer, an idle session
+    /// has nothing to interrupt.
+    fn action_interrupt(&mut self, frontend: &str, op: u64, session: &str) -> Exec {
+        let slot = match self.action_target(session) {
+            Ok(slot) => slot,
+            Err(outcome) => return Exec::Done(outcome),
+        };
+        let Some((session, conn)) = self.live_agent(slot) else {
+            // `action_target` checked; never panic on a race-free actor.
+            return Exec::Done(refused(RefusalKind::Offline, ACTION_OFFLINE_NOTICE));
+        };
+        if !self.conns.get(&conn).is_some_and(|bound| bound.keys) {
+            return Exec::Done(refused(RefusalKind::NoConsole, status::ANSWER_NO_KEYS));
+        }
+        if self.waiting(&session) {
+            return Exec::Done(refused(RefusalKind::Waiting, status::ANSWER_WAITING));
+        }
+        if !self.busy(&session) {
+            return Exec::Done(refused(RefusalKind::Invalid, status::INTERRUPT_IDLE_NOTICE));
+        }
+        let answer = KeyAnswer::Front {
+            frontend: frontend.to_owned(),
+            op,
+        };
+        if !self.send_key(slot, &session, conn, answer) {
+            return Exec::Done(refused(RefusalKind::Failed, status::KEY_FAILED_NOTICE));
+        }
+        Exec::Pending
+    }
+
+    /// A frontend's file (TASK-112): into the one sequential fetch queue
+    /// (the same executor as the topic's files, so two transfers never
+    /// interleave on an agent link), and the book stays pending until the
+    /// agent's `front_file_done` receipt, its deadline, or the fetch
+    /// failing.
+    #[allow(clippy::too_many_arguments)]
+    fn action_file(
+        &mut self,
+        frontend: &str,
+        op: u64,
+        session: &str,
+        name: &str,
+        bytes: Vec<u8>,
+        text: &str,
+        permit: super::front::UploadPermit,
+    ) -> Exec {
+        let slot = match self.action_target(session) {
+            Ok(slot) => slot,
+            Err(outcome) => return Exec::Done(outcome),
+        };
+        let Some((session, conn)) = self.live_agent(slot) else {
+            // `action_target` checked; never panic on a race-free actor.
+            return Exec::Done(refused(RefusalKind::Offline, ACTION_OFFLINE_NOTICE));
+        };
+        let Some(bound) = self.conns.get(&conn) else {
+            return Exec::Done(refused(RefusalKind::Offline, ACTION_OFFLINE_NOTICE));
+        };
+        if !bound.front_files {
+            return Exec::Done(refused(RefusalKind::Unsupported, FILE_OLD_AGENT_NOTICE));
+        }
+        let Some(fetcher) = &self.fetcher else {
+            return Exec::Done(refused(RefusalKind::Failed, FILE_FAILED_NOTICE));
+        };
+        let to_agent = bound.to_agent.clone();
+        let transfer_id = self.transfers + 1;
+        let kind = if crate::files::is_photo(&bytes) {
+            crate::wire::FileKind::Photo
+        } else {
+            crate::wire::FileKind::Document
+        };
+        let content = text.to_owned();
+        let job = fetch::Job {
+            slot,
+            transfer_id,
+            source: fetch::Source::Bytes {
+                name: name.to_owned(),
+                bytes,
+                front: true,
+                _permit: permit,
+            },
+            content,
+            meta: BTreeMap::from([
+                ("origin".to_owned(), "frontend".to_owned()),
+                ("frontend".to_owned(), frontend.to_owned()),
+            ]),
+            to_agent,
+        };
+        if fetcher.try_send(job).is_err() {
+            return Exec::Done(refused(RefusalKind::Busy, FILE_FAILED_NOTICE));
+        }
+        self.transfers = transfer_id;
+        self.front_fetches.insert(
+            transfer_id,
+            FrontFetch {
+                frontend: frontend.to_owned(),
+                op,
+                session: session.clone(),
+                conn,
+                until: Instant::now() + FRONT_FETCH_FOR,
+            },
+        );
+        info!(
+            conn,
+            session = short(&session),
+            kind = kind.as_str(),
+            "frontend file queued for the session agent"
+        );
+        Exec::Pending
+    }
+
+    /// The fetch task is done with a frontend's file (TASK-112): handed to
+    /// the agent's queue is not the outcome — the book waits for the
+    /// `front_file_done` receipt ([`Self::on_front_file_done`]) with a
+    /// deadline; a fetch that failed is the refusal now.
+    fn on_front_fetched(&mut self, transfer_id: u64, outcome: &Fetched) -> bool {
+        if !self.front_fetches.contains_key(&transfer_id) {
+            return false;
+        }
+        match outcome {
+            Fetched::Handed { .. } => {
+                if let Some(fetch) = self.front_fetches.get_mut(&transfer_id) {
+                    fetch.until = Instant::now() + FRONT_RECEIPT_FOR;
+                }
+            }
+            Fetched::LinkClosed | Fetched::Failed | Fetched::TooBig => {
+                let fetch = self.front_fetches.remove(&transfer_id).expect("checked");
+                self.complete_action(
+                    &fetch.frontend,
+                    fetch.op,
+                    refused(RefusalKind::Failed, FILE_FAILED_NOTICE),
+                );
+            }
+        }
+        true
+    }
+
+    /// The agent's receipt of a frontend's file (TASK-112): saved is the
+    /// one success; a late or foreign receipt changes nothing.
+    fn on_front_file_done(&mut self, conn: u64, transfer_id: u64, saved: bool) {
+        let Some(fetch) = self.front_fetches.get(&transfer_id) else {
+            debug!(conn, "receipt of a frontend file nothing waits for");
+            return;
+        };
+        if fetch.conn != conn {
+            debug!(conn, "receipt of a frontend file of another agent; ignored");
+            return;
+        }
+        let fetch = self.front_fetches.remove(&transfer_id).expect("checked");
+        if saved {
+            info!(
+                conn,
+                session = short(&fetch.session),
+                "frontend file saved by the session agent"
+            );
+            self.complete_action(&fetch.frontend, fetch.op, ActionOutcome::Accepted);
+        } else {
+            self.complete_action(
+                &fetch.frontend,
+                fetch.op,
+                refused(RefusalKind::Failed, FILE_SAVE_FAILED_NOTICE),
+            );
+        }
+    }
+
+    /// Frontend files whose fetch or receipt is overdue end `Unknown`
+    /// (TASK-112), like expired command asks.
+    fn prune_front_fetches(&mut self, now: Instant) {
+        let overdue: Vec<u64> = self
+            .front_fetches
+            .iter()
+            .filter(|(_, fetch)| fetch.until <= now)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in overdue {
+            if let Some(fetch) = self.front_fetches.remove(&transfer_id) {
+                self.complete_action(&fetch.frontend, fetch.op, ActionOutcome::Unknown);
+            }
+        }
     }
 
     /// A `decide`: the same decision core as the topic's press, signed
@@ -16303,7 +16655,8 @@ impl Slots {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
-        self.key_asks.retain(|_, ask| ask.until > now);
+        self.prune_key_asks(now);
+        self.prune_front_fetches(now);
         self.prune_command_asks(now);
         self.prune_sandbox_asks(now);
         self.sandbox_notes
@@ -17978,6 +18331,7 @@ mod tests {
             let (to_agent, rx) = mpsc::channel(4);
             self._to_agent.push(rx);
             let register = Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -20080,6 +20434,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -20138,6 +20493,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -20963,6 +21319,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -21063,6 +21420,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -22127,6 +22485,7 @@ again"
 
     fn reads_register(session: &str, claude_pid: Option<u32>) -> Register {
         Register {
+            front_files: false,
             session_id: session.into(),
             host: "box".into(),
             cwd: CWD.into(),
@@ -24427,6 +24786,7 @@ again"
                 }
             });
             let register = Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -24872,6 +25232,7 @@ again"
             .send(AgentEvent::Registered {
                 conn: 1,
                 register: Register {
+                    front_files: false,
                     session_id: A.into(),
                     host: "box".into(),
                     cwd: CWD.into(),
@@ -24930,6 +25291,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -24981,6 +25343,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -25044,6 +25407,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -26470,6 +26834,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -26685,6 +27050,7 @@ again"
         let (to_agent, rx) = mpsc::channel(64);
         rig._to_agent.push(rx);
         let register = Register {
+            front_files: false,
             session_id: session.into(),
             host: "box".into(),
             cwd: CWD.into(),
@@ -27726,6 +28092,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -28196,7 +28563,7 @@ again"
         slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
         assert_eq!(slots.press_update(A), status::ANSWER_AFTER_TURN);
         // ⏹ while the press waits: Esc written, the turn's end not seen yet.
-        assert!(slots.send_key(SlotId(0), A, 1));
+        assert!(slots.send_key(SlotId(0), A, 1, KeyAnswer::Topic));
         let Ok(HubMsg::ConsoleKey { key_id, .. }) = first.try_recv() else {
             panic!("no key");
         };
@@ -28230,7 +28597,7 @@ again"
         let mut first = register_client(&mut slots, 1, client(OLD_BUILD, true));
         slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
         assert_eq!(slots.press_update(A), status::ANSWER_AFTER_TURN);
-        assert!(slots.send_key(SlotId(0), A, 1));
+        assert!(slots.send_key(SlotId(0), A, 1, KeyAnswer::Topic));
         let Ok(HubMsg::ConsoleKey { key_id, .. }) = first.try_recv() else {
             panic!("no key");
         };
@@ -28427,6 +28794,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -28710,6 +29078,7 @@ again"
         Action::Submit {
             session: session.into(),
             text: text.into(),
+            echo: None,
         }
     }
 
@@ -28859,6 +29228,39 @@ again"
         assert_eq!(meta.get("from_name").map(String::as_str), Some("Анна"));
     }
 
+    /// TASK-112: a submit's echo token rides the channel meta as
+    /// `echo_id`; a command has none; a repeated op with another echo is a
+    /// client bug (`Invalid`), with the same one a replay.
+    #[tokio::test]
+    async fn a_frontend_prompt_carries_its_echo_token_in_the_meta() {
+        let dir = TempDir::new("slots-action-echo");
+        let options = Options {
+            inbound_settle: Duration::from_secs(60),
+            ..message_options()
+        };
+        let (_fake, mut slots, mut from_hub) = console_slots_with(&dir, true, options);
+        let echoed = |text: &str, echo: Option<&str>| Action::Submit {
+            session: A.into(),
+            text: text.into(),
+            echo: echo.map(str::to_owned),
+        };
+        let rx = act(&mut slots, None, 1, echoed("с токеном", Some("a1b2c3d4")));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let Some(HubMsg::Inbound { meta, .. }) = from_hub.try_recv().ok() else {
+            panic!("no inbound");
+        };
+        assert_eq!(meta.get("echo_id").map(String::as_str), Some("a1b2c3d4"));
+        // A repeated op with another echo is a client bug.
+        let rx = act(&mut slots, None, 1, echoed("с токеном", Some("ffffffff")));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+        // The same op and echo replays the recorded outcome, nothing sent.
+        let rx = act(&mut slots, None, 1, echoed("с токеном", Some("a1b2c3d4")));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert!(from_hub.try_recv().is_err());
+        // A console command never carries an echo: `action_console` has no
+        // echo parameter at all (structural, nothing to assert here).
+    }
+
     #[tokio::test]
     async fn a_frontend_prompt_never_reaches_a_successor_or_a_dead_session() {
         let dir = TempDir::new("slots-action-stale");
@@ -28887,6 +29289,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 2,
             register: Register {
+                front_files: false,
                 session_id: B.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -29085,7 +29488,10 @@ again"
             slots.actions.insert(
                 (format!("f{n}"), 0),
                 Booked::Pending {
-                    shape: ActionShape::Submit { session: A.into() },
+                    shape: ActionShape::Submit {
+                        session: A.into(),
+                        echo: None,
+                    },
                     waiters: Vec::new(),
                 },
             );
@@ -29096,7 +29502,10 @@ again"
         slots.actions.insert(
             ("f0".to_owned(), 0),
             Booked::Done {
-                shape: ActionShape::Submit { session: A.into() },
+                shape: ActionShape::Submit {
+                    session: A.into(),
+                    echo: None,
+                },
                 outcome: ActionOutcome::Accepted,
                 at: 0,
             },
@@ -29407,6 +29816,255 @@ again"
         );
     }
 
+    // ---- TASK-112: a file from a frontend ----
+
+    fn front_file(session: &str, name: &str, bytes: &[u8]) -> Action {
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+        Action::File {
+            session: session.into(),
+            name: name.into(),
+            size: bytes.len() as u64,
+            digest: digest.as_ref()[..8]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            bytes: bytes.to_vec(),
+            text: "подпись".into(),
+            permit: super::super::front::UploadPermit::for_tests(),
+        }
+    }
+
+    /// A console rig whose agent takes frontend files, with a fetch queue
+    /// the test reads.
+    fn front_file_slots(dir: &TempDir) -> (Slots, mpsc::Receiver<fetch::Job>) {
+        let (_fake, mut slots, _from_hub) = console_slots(dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        (slots, queue)
+    }
+
+    #[tokio::test]
+    async fn a_frontend_file_reaches_the_agent_and_is_acked_by_the_receipt() {
+        let dir = TempDir::new("slots-front-file");
+        let (mut slots, mut queue) = front_file_slots(&dir);
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = queue.try_recv().expect("a fetch job");
+        assert!(matches!(
+            job.source,
+            fetch::Source::Bytes { front: true, .. }
+        ));
+        let transfer_id = job.transfer_id;
+        // Handed to the agent's queue is not the outcome: the book waits.
+        slots.on_fetched(job.slot, transfer_id, Fetched::Handed { size: 3 });
+        assert!(slots.front_fetches.contains_key(&transfer_id));
+        // The receipt settles it.
+        slots.on_front_file_done(1, transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // A repeated op replays; another payload under the same op is a bug.
+        let rx = act(&mut slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let rx = act(&mut slots, None, 1, front_file(A, "другой.pdf", &bytes));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+        // A late or foreign receipt changes nothing.
+        slots.on_front_file_done(9, transfer_id, false);
+        slots.on_front_file_done(1, transfer_id, false);
+    }
+
+    #[tokio::test]
+    async fn a_frontend_file_failed_save_or_deadline_is_honest() {
+        let dir = TempDir::new("slots-front-file-fail");
+        let (mut slots, mut queue) = front_file_slots(&dir);
+        // saved: false
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_front_file_done(1, job.transfer_id, false);
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Failed, FILE_SAVE_FAILED_NOTICE)
+        );
+        // The receipt deadline runs out.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_fetched(job.slot, job.transfer_id, Fetched::Handed { size: 1 });
+        for fetch in slots.front_fetches.values_mut() {
+            fetch.until = Instant::now();
+        }
+        slots.on_tick();
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        // A fetch that failed is the refusal now.
+        let rx = act(&mut slots, None, 3, front_file(A, "c.bin", b"z"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_fetched(job.slot, job.transfer_id, Fetched::LinkClosed);
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_frontend_file_needs_a_new_agent() {
+        let dir = TempDir::new("slots-front-file-old");
+        let (_fake, mut slots, _from_hub) = console_slots(&dir, true);
+        // front_files stays false: an agent from before TASK-112.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Unsupported, FILE_OLD_AGENT_NOTICE)
+        );
+    }
+
+    // ---- TASK-112: interrupt from a frontend ----
+
+    fn interrupt(session: &str) -> Action {
+        Action::Interrupt {
+            session: session.into(),
+        }
+    }
+
+    /// The key id of the one console key the agent got.
+    fn key_of(agent: &mut mpsc::Receiver<HubMsg>) -> u64 {
+        match agent.try_recv() {
+            Ok(HubMsg::ConsoleKey { key_id, .. }) => key_id,
+            other => panic!("no console key: {other:?}"),
+        }
+    }
+
+    /// A busy session (a running turn) in the console rig.
+    fn busy_console_slots(dir: &TempDir) -> (Arc<Fake>, Slots, mpsc::Receiver<HubMsg>) {
+        let rig = console_slots(dir, true);
+        let mut slots = rig.1;
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        (rig.0, slots, rig.2)
+    }
+
+    #[tokio::test]
+    async fn a_frontend_interrupt_writes_esc_and_acks_the_outcome() {
+        let dir = TempDir::new("slots-interrupt");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let key_id = key_of(&mut from_hub);
+        slots.on_key_written(1, A, key_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // A repeated op replays the recorded outcome, no second Esc.
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert!(from_hub.try_recv().is_err());
+        // The activity shows the interrupt (the fleet's `interrupt_sent`).
+        assert!(slots.activity[A].interrupt_sent());
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_the_terminal_refused_is_a_failure() {
+        let dir = TempDir::new("slots-interrupt-refused");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let key_id = key_of(&mut from_hub);
+        slots.on_key_written(1, A, key_id, false);
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Failed, status::KEY_FAILED_NOTICE)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_refuses_idle_waiting_keyless_and_offline_sessions() {
+        let dir = TempDir::new("slots-interrupt-refusals");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        // Idle: nothing to interrupt.
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Invalid, status::INTERRUPT_IDLE_NOTICE)
+        );
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        // A waiting prompt would eat the Esc as its answer.
+        slots.registry.sessions.get_mut(A).expect("session").waiting = true;
+        let rx = act(&mut slots, None, 2, interrupt(A));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Waiting, status::ANSWER_WAITING)
+        );
+        slots.registry.sessions.get_mut(A).expect("session").waiting = false;
+        // An agent without the console-keys capability.
+        slots.conns.get_mut(&1).expect("conn").keys = false;
+        let rx = act(&mut slots, None, 3, interrupt(A));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::NoConsole, status::ANSWER_NO_KEYS)
+        );
+        slots.conns.get_mut(&1).expect("conn").keys = true;
+        // Offline.
+        slots.on_agent(AgentEvent::Disconnected { conn: 1 });
+        let rx = act(&mut slots, None, 4, interrupt(A));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Offline);
+        assert!(from_hub.try_recv().is_err(), "no key ever sent");
+    }
+
+    #[tokio::test]
+    async fn a_foreign_key_answer_keeps_the_interrupt_waiting() {
+        let dir = TempDir::new("slots-interrupt-foreign");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let key_id = key_of(&mut from_hub);
+        // An answer naming another session does not settle the ask.
+        slots.on_key_written(1, B, key_id, true);
+        assert!(slots.key_asks.contains_key(&key_id), "the ask stays");
+        slots.on_key_written(1, A, key_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    #[tokio::test]
+    async fn an_expired_interrupt_is_unknown() {
+        let dir = TempDir::new("slots-interrupt-expired");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let _key_id = key_of(&mut from_hub);
+        for ask in slots.key_asks.values_mut() {
+            ask.until = Instant::now();
+        }
+        slots.on_tick();
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        // A late answer changes nothing.
+        assert!(slots.key_asks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_evicted_interrupt_ask_is_unknown() {
+        let dir = TempDir::new("slots-interrupt-evicted");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let _key_id = key_of(&mut from_hub);
+        for _ in 0..status::MAX_KEY_ASKS {
+            slots.key_asks.insert(
+                crate::wire::random_u64(),
+                KeyAsk {
+                    slot: SlotId(0),
+                    session: A.into(),
+                    conn: 1,
+                    answer: KeyAnswer::Topic,
+                    until: Instant::now() + Duration::from_secs(600),
+                },
+            );
+        }
+        // The next key evicts the oldest ask: the frontend's.
+        assert!(slots.send_key(SlotId(0), A, 1, KeyAnswer::Topic));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_of_a_session_that_moved_on_is_unknown() {
+        let dir = TempDir::new("slots-interrupt-moved");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let key_id = key_of(&mut from_hub);
+        slots.on_agent(AgentEvent::Disconnected { conn: 1 });
+        slots.on_key_written(1, A, key_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(
+            !slots.activity.get(A).is_some_and(Activity::interrupt_sent),
+            "no interrupt marked on a moved-on session"
+        );
+    }
+
     /// Telegram's files for the download task, by id; `big` is too big for
     /// a bot, any other unknown id fails.
     struct TelegramFiles(HashMap<String, Vec<u8>>);
@@ -29472,6 +30130,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -33056,6 +33715,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -34142,6 +34802,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -34431,6 +35092,7 @@ again"
             slots.on_agent(AgentEvent::Registered {
                 conn: 1,
                 register: Register {
+                    front_files: false,
                     transcript_reads: true,
                     session_reads: false,
                     private_place: true,
@@ -35137,6 +35799,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 host: host.into(),
                 client: client(HUB_BUILD, true),
                 console_keys: true,
@@ -35491,6 +36154,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 client: client(HUB_BUILD, true),
                 enrolled: Some(mac),
                 sandbox: mode(false, false),
@@ -35516,6 +36180,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 3,
             register: Register {
+                front_files: false,
                 client: client(HUB_BUILD, true),
                 enrolled: Some(laptop),
                 sandbox: mode(false, false),
@@ -35826,6 +36491,7 @@ again"
             slots.on_agent(AgentEvent::Registered {
                 conn,
                 register: Register {
+                    front_files: false,
                     client: client(HUB_BUILD, true),
                     enrolled: Some(id.to_owned()),
                     sandbox: mode(false, false),
@@ -35912,6 +36578,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 client,
                 console_keys: true,
                 session_reads: false,
@@ -38099,6 +38766,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 private_place: true,
                 files,
                 ..reads_register(A, Some(10))
@@ -43875,6 +44543,7 @@ again"
             transcript::ItemBody::UserMessage {
                 text: "next".into(),
                 origin: transcript::Origin::Terminal,
+                echo: None,
             },
         )
     }

@@ -16,6 +16,9 @@ use rune_kit::ScrollBar;
 pub(crate) enum Entry<'a> {
     Slot(&'a SlotNode, Status),
     Child(&'a SlotNode, &'a Child),
+    /// The «Завершённые (N)» expander of a slot's finished children
+    /// (TASK-112); `usize` is their count.
+    Finished(&'a SlotNode, usize),
 }
 
 impl Entry<'_> {
@@ -25,6 +28,7 @@ impl Entry<'_> {
             Self::Child(slot, child) => {
                 format!("child-{}-{:?}-{}", slot.slot, child.kind, child.id)
             }
+            Self::Finished(slot, _) => format!("finished-{}", slot.slot),
         };
         if route == Route::Fleet {
             key
@@ -35,7 +39,7 @@ impl Entry<'_> {
 
     pub fn parent(&self) -> u32 {
         match self {
-            Self::Slot(slot, _) | Self::Child(slot, _) => slot.slot,
+            Self::Slot(slot, _) | Self::Child(slot, _) | Self::Finished(slot, _) => slot.slot,
         }
     }
 }
@@ -60,7 +64,9 @@ fn child_label(child: &Child) -> String {
     }
 }
 
-pub fn entries(s: &State) -> impl Iterator<Item = Entry<'_>> {
+/// Every entry of the current filter and search, collapsed domains
+/// included (section headers need their counts).
+fn all_entries(s: &State) -> Vec<Entry<'_>> {
     let query = fleet::normalized(&s.search.text);
     let mut entries = Vec::new();
     for card in fleet::cards(s)
@@ -87,31 +93,172 @@ pub fn entries(s: &State) -> impl Iterator<Item = Entry<'_>> {
             continue;
         }
         entries.push(Entry::Slot(slot, card.status));
+        // Running children as today; finished ones under a collapsed-by
+        // default expander (TASK-112). A search sees every match flat.
+        let shown =
+            |c: &&Child| matches_child(c) || root_matches && s.expanded.contains(&slot.slot);
         entries.extend(
             slot.children
                 .iter()
-                .filter(|c| matches_child(c) || root_matches && s.expanded.contains(&slot.slot))
+                .filter(shown)
+                .filter(|c| c.running)
                 .map(|child| Entry::Child(slot, child)),
         );
+        let finished: Vec<_> = slot
+            .children
+            .iter()
+            .filter(shown)
+            .filter(|c| !c.running)
+            .collect();
+        if !finished.is_empty() {
+            let open = !query.is_empty()
+                || slot
+                    .session
+                    .as_ref()
+                    .is_some_and(|id| s.children_open.contains(id));
+            // A search renders flat: matches show without the expander.
+            if query.is_empty() {
+                entries.push(Entry::Finished(slot, finished.len()));
+            }
+            if open {
+                entries.extend(finished.into_iter().map(|child| Entry::Child(slot, child)));
+            }
+        }
     }
-    entries.into_iter()
+    entries
 }
 
-pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) -> El {
-    let is_fleet = s.route == Route::Fleet;
-    let mut list = col()
-        .key(keys::TREE)
-        .role("tree")
+/// The visible entries: on the fleet route with no search, a collapsed
+/// domain's slots and children are hidden (and so leave the keyboard
+/// navigation, which walks this iterator).
+pub fn entries(s: &State) -> impl Iterator<Item = Entry<'_>> {
+    let collapse = s.route == Route::Fleet && fleet::normalized(&s.search.text).is_empty();
+    all_entries(s).into_iter().filter(move |entry| {
+        let slot = match entry {
+            Entry::Slot(slot, _) | Entry::Child(slot, _) | Entry::Finished(slot, _) => slot,
+        };
+        !collapse
+            || slot
+                .domain
+                .as_ref()
+                .is_none_or(|domain| !s.collapsed_domains.contains(&domain.key))
+    })
+}
+
+/// One fleet domain's slice of the dashboard (TASK-112).
+struct DomainSection<'a> {
+    key: String,
+    title: Option<String>,
+    slots: usize,
+    entries: Vec<Entry<'a>>,
+}
+
+/// The fleet grouped by domain: `None` renders flat — outside the fleet
+/// route, while searching, or when no slot carries a domain (a legacy
+/// hub). Sections are ordered by title, the private one (no title) last.
+fn domain_sections(s: &State) -> Option<Vec<DomainSection<'_>>> {
+    if s.route != Route::Fleet || !fleet::normalized(&s.search.text).is_empty() {
+        return None;
+    }
+    let all = all_entries(s);
+    if !all
+        .iter()
+        .any(|entry| matches!(entry, Entry::Slot(slot, _) if slot.domain.is_some()))
+    {
+        return None;
+    }
+    // Entries arrive in status order, so one domain's slots are not
+    // adjacent: group by key, entries keeping their incoming order.
+    let mut sections: Vec<DomainSection<'_>> = Vec::new();
+    let mut open: Option<usize> = None;
+    for entry in all {
+        let Entry::Slot(slot, _) = &entry else {
+            // A child belongs to its slot's section.
+            if let Some(at) = open {
+                sections[at].entries.push(entry);
+            }
+            continue;
+        };
+        let (key, title) = slot
+            .domain
+            .as_ref()
+            .map_or((String::new(), None), |domain| {
+                (domain.key.clone(), domain.title.clone())
+            });
+        let at = match sections.iter().position(|section| section.key == key) {
+            Some(at) => at,
+            None => {
+                sections.push(DomainSection {
+                    key,
+                    title,
+                    slots: 0,
+                    entries: Vec::new(),
+                });
+                sections.len() - 1
+            }
+        };
+        sections[at].slots += 1;
+        sections[at].entries.push(entry);
+        open = Some(at);
+    }
+    sections.sort_by(|a, b| {
+        (a.title.is_none(), &a.title, &a.key).cmp(&(b.title.is_none(), &b.title, &b.key))
+    });
+    Some(sections)
+}
+
+/// A focusable domain header: a collapse glyph, the title and the slot
+/// count; a press collapses or expands the section.
+fn domain_header(t: &Tokens, key: &str, title: Option<&str>, slots: usize, collapsed: bool) -> El {
+    let label = title.unwrap_or("Личка");
+    let toggle = key.to_owned();
+    row()
+        .key(format!("domain-{key}"))
+        .role("button")
+        .label(format!("{label}: {slots}"))
+        .focusable(true)
+        .focus_ring(2.0, -1.0, t.accent)
         .w_full()
-        .gap(if is_fleet { 10.0 } else { 4.0 })
-        .focus_group()
-        .on_key(keys::tree);
+        .gap(6.0)
+        .pt(6.0)
+        .center_y()
+        .child(
+            text(if collapsed { "›" } else { "⌄" })
+                .font(type_::BODY)
+                .color(t.muted),
+        )
+        .child(
+            text(format!("{label} ({slots})"))
+                .font(type_::MONO_CAPTION.mono())
+                .color(t.muted),
+        )
+        .on_press_tx(move |s: &mut State, tx| {
+            let toggle = toggle.clone();
+            keys::change_entries(s, tx, move |s| {
+                if !s.collapsed_domains.remove(&toggle) {
+                    s.collapsed_domains.insert(toggle);
+                }
+            });
+        })
+}
+
+/// Renders `entries` into `list` with the existing status sections
+/// (1-column) or tile grid (multi-column) and returns the new list and the
+/// number of entries rendered.
+fn render_entries<'a>(
+    s: &State,
+    t: &Tokens,
+    columns: usize,
+    is_fleet: bool,
+    entries: impl Iterator<Item = Entry<'a>>,
+    cards: &[fleet::Card<'_>],
+    mut list: El,
+) -> (El, usize) {
     let mut count = 0;
     let mut groups = Vec::new();
     let mut group: Option<El> = None;
-    let cards = fleet::cards(s);
     let mut last_section = None;
-    for entry in entries(s) {
+    for entry in entries {
         count += 1;
         let key = entry.key(s.route);
         match entry {
@@ -270,6 +417,37 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                     },
                 );
             }
+            Entry::Finished(slot, count) => {
+                let open = slot
+                    .session
+                    .as_ref()
+                    .is_some_and(|id| s.children_open.contains(id));
+                group = group.take().map(|group| {
+                    group.child(
+                        row()
+                            .key(key)
+                            .role("button")
+                            .label(format!("Завершённые: {count}"))
+                            .min_h(30.0)
+                            .w_full()
+                            .px(18.0)
+                            .center_y()
+                            .gap(6.0)
+                            .focusable(true)
+                            .focus_ring(2.0, -1.0, t.accent)
+                            .child(
+                                text(if open { "⌄" } else { "›" })
+                                    .font(type_::LABEL)
+                                    .color(t.muted),
+                            )
+                            .child(
+                                text(format!("Завершённые ({count})"))
+                                    .font(type_::LABEL)
+                                    .color(t.muted),
+                            ),
+                    )
+                });
+            }
             Entry::Child(slot, child) => {
                 let id = slot.slot;
                 let feed = child_key(slot, child);
@@ -322,7 +500,57 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
     if !tiles.is_empty() {
         list = list.child(super::dashboard::grid(tiles, columns));
     }
-    if count == 0 {
+    (list, count)
+}
+
+pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) -> El {
+    let is_fleet = s.route == Route::Fleet;
+    let mut list = col()
+        .key(keys::TREE)
+        .role("tree")
+        .w_full()
+        .gap(if is_fleet { 10.0 } else { 4.0 })
+        .focus_group()
+        .on_key(keys::tree);
+    let cards = fleet::cards(s);
+    let sections = domain_sections(s);
+    let grouped = sections.is_some();
+    let mut count = 0;
+    match sections {
+        None => {
+            let (rendered, seen) =
+                render_entries(s, t, columns, is_fleet, entries(s), &cards, list);
+            list = rendered;
+            count = seen;
+        }
+        Some(sections) => {
+            for section in sections {
+                let collapsed = s.collapsed_domains.contains(&section.key);
+                list = list.child(domain_header(
+                    t,
+                    &section.key,
+                    section.title.as_deref(),
+                    section.slots,
+                    collapsed,
+                ));
+                if collapsed {
+                    continue;
+                }
+                let (rendered, seen) = render_entries(
+                    s,
+                    t,
+                    columns,
+                    is_fleet,
+                    section.entries.into_iter(),
+                    &cards,
+                    list,
+                );
+                list = rendered;
+                count += seen;
+            }
+        }
+    }
+    if count == 0 && !grouped {
         list = list.child(
             text(if s.tree.is_empty() {
                 "Нет видимых сессий"
@@ -339,6 +567,7 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
         .grow(1.0)
         .shrink()
         .min_h(0.0)
+        .pr(super::scroll_inset(s))
         .scroll(ScrollSpec {
             stick_bottom: false,
         })

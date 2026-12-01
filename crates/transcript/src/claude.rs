@@ -180,7 +180,19 @@ fn user_item(turn: &Turn, text: &str) -> Option<ItemBody> {
         UserText::Prompt(prompt) if prompt.starts_with(render::INTERRUPT_PREFIX) => {
             Some(notice(NoticeKind::Interrupted, &prompt))
         }
-        UserText::Prompt(prompt) if turn.is_meta => Some(message(&prompt, Origin::Channel)),
+        // The raw text still carries the channel tag: lift the client's
+        // correlation token (TASK-112) before the tag is stripped. One
+        // extraction point for both record shapes — a meta `user` record
+        // and a `queued_command` attachment both come through here.
+        UserText::Prompt(prompt) if turn.is_meta => {
+            let mut item = message(&prompt, Origin::Channel);
+            if let (ItemBody::UserMessage { echo, .. }, Some(token)) =
+                (&mut item, stream::frontend_echo(text))
+            {
+                *echo = Some(token.to_owned());
+            }
+            Some(item)
+        }
         UserText::Prompt(prompt) => Some(message(&prompt, Origin::Terminal)),
         UserText::Service(service) if service.starts_with(COMPACTION_PREFIX) => {
             Some(notice(NoticeKind::Compaction, service))
@@ -200,6 +212,7 @@ fn message(text: &str, origin: Origin) -> ItemBody {
     ItemBody::UserMessage {
         text: cut_text(text, TEXT_LIMIT).0,
         origin,
+        echo: None,
     }
 }
 

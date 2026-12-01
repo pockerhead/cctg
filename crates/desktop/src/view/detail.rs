@@ -65,24 +65,66 @@ pub(super) fn activity(s: &State, t: &Tokens, narrow: bool) -> Option<El> {
         None
     };
     let mut labels = Vec::new();
-    if session.compacting.is_some() {
-        labels.push("Компакция".into());
+    // The compaction the hub tracks (TASK-112): the running state here, the
+    // finished summary is the transcript's own service row.
+    if let Some(compacting) = &session.compacting {
+        labels.push(
+            match compacting.auto {
+                Some(true) => "Сжимаю контекст (автоматически)…",
+                Some(false) => "Сжимаю контекст (вручную)…",
+                None => "Сжимаю контекст…",
+            }
+            .to_owned(),
+        );
     }
     if let Some(metrics) = &session.metrics {
         labels.extend(metrics.model.iter().cloned());
         labels.extend(metrics.effort.iter().cloned());
+        // The tag of the second window (TASK-112): a Kimi month reads «мес»;
+        // an unknown tag shows no second window rather than a wrong label.
+        let second = match metrics.seven_day_window {
+            Some(cctg_client_core::protocol_fleet::SecondWindow::Month) => Some("мес"),
+            Some(cctg_client_core::protocol_fleet::SecondWindow::Other) => None,
+            None => Some("7д"),
+        };
         for (label, percent) in [
-            ("Контекст", metrics.context),
-            ("5ч", metrics.five_hour),
-            ("7д", metrics.seven_day),
-        ] {
+            Some(("Контекст", metrics.context)),
+            Some(("5ч", metrics.five_hour)),
+            second.map(|label| (label, metrics.seven_day)),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if let Some(percent) = percent {
                 labels.push(format!("{label} {percent}%"));
             }
         }
+        if metrics.limits_stale == Some(true)
+            && (metrics.five_hour.is_some() || metrics.seven_day.is_some())
+        {
+            labels.push("лимиты устарели".into());
+        }
     }
     labels.extend(session.running.iter().map(|tool| tool.line.clone()));
-    (status.is_some() || !labels.is_empty()).then(|| {
+    // TASK-112: ⏹ interrupts a running turn; only a hub that announced the
+    // `interrupt` capability gets the control (an old hub stays without).
+    let interrupt = (session.turn && session.channel && s.client.interrupt_capable()).then(|| {
+        let id = session.id.clone();
+        let pending = s.client.outbox().into_iter().rev().find(
+            |op| matches!(&op.kind, cctg_client_core::OpKind::Interrupt { session } if session == &id),
+        );
+        let enabled = !session.interrupt_sent
+            && !pending
+                .as_ref()
+                .is_some_and(|op| matches!(op.state, cctg_client_core::OpState::Sending));
+        let note = if session.interrupt_sent {
+            Some("Прерывание отправлено…".to_owned())
+        } else {
+            pending.map(|op| super::dock::feedback(&op.state))
+        };
+        (id, enabled, note)
+    });
+    (status.is_some() || !labels.is_empty() || interrupt.is_some()).then(|| {
         let mut surface = col()
             .w_full()
             .gap(6.0)
@@ -101,6 +143,32 @@ pub(super) fn activity(s: &State, t: &Tokens, narrow: bool) -> Option<El> {
                     .wrap_anywhere()
                     .max_lines(2),
             );
+        }
+        if let Some((id, enabled, note)) = interrupt {
+            let mut line = row().w_full().gap(8.0).center_y().child(super::dock::press(
+                "interrupt-stop",
+                "⏹ Стоп",
+                t,
+                enabled,
+                move |s: &mut State, tx| {
+                    s.command(
+                        cctg_client_core::Command::Interrupt {
+                            session: id.clone(),
+                        },
+                        tx,
+                    );
+                },
+            ));
+            if let Some(note) = note {
+                line = line.child(
+                    text(note)
+                        .font(type_::LABEL)
+                        .color(t.muted)
+                        .wrap_anywhere()
+                        .max_lines(1),
+                );
+            }
+            surface = surface.child(line);
         }
         col()
             .key("session-activity")
@@ -147,18 +215,21 @@ pub(super) fn panel(s: &State, t: &Tokens, compact: bool) -> El {
         body = body
             .child(field("Папка", card.folder))
             .child(field("Хост", card.host));
-        if !card.slot.children.is_empty() {
+        // D2 (TASK-112): the panel shows only running children and hides
+        // the whole section when none run; the full history is the tree's
+        // «Завершённые» expander.
+        let running: Vec<_> = card.slot.children.iter().filter(|c| c.running).collect();
+        if !running.is_empty() {
             body = body.child(
                 text("Дочерние сессии")
                     .font(type_::MONO_CAPTION.mono())
                     .color(t.muted),
             );
-            for child in &card.slot.children {
-                let color = if child.running { t.accent } else { t.ended };
+            for child in running {
                 body = body.child(
                     text(&child.label)
                         .font(type_::BODY)
-                        .color(color)
+                        .color(t.accent)
                         .wrap_anywhere()
                         .w_full(),
                 );
@@ -222,6 +293,7 @@ pub(super) fn panel(s: &State, t: &Tokens, compact: bool) -> El {
             .grow(1.0)
             .min_h(0.0)
             .shrink()
+            .pr(super::scroll_inset(s))
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })

@@ -40,10 +40,6 @@ fn user_and_assistant(jsonl: &str, without_console: bool) -> String {
         .join("\n")
 }
 
-fn projected(jsonl: &str, detail: Detail) -> String {
-    rows_text(&item_rows(&items(jsonl), detail))
-}
-
 #[test]
 fn every_shared_fixture_matches_brief_and_full() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -54,14 +50,29 @@ fn every_shared_fixture_matches_brief_and_full() {
         }
         let jsonl = fs::read_to_string(&path).unwrap();
         let brief = user_and_assistant(&jsonl, false);
+        // TASK-112: the client's views show service records (a local
+        // command's output, a compaction note) and thinking, which the
+        // legacy `/brief` and `/full` renderers never had; parity holds
+        // for the rest.
+        // Brief: no service rows or thinking in the legacy renderer.
+        let brief_rows: Vec<_> = item_rows(&items(&brief), Detail::Brief)
+            .into_iter()
+            .filter(|row| !matches!(row, Row::Service { .. } | Row::Thought { .. }))
+            .collect();
         assert_eq!(
-            projected(&brief, Detail::Brief),
+            rows_text(&brief_rows),
             render_brief(&parse(&brief)),
             "{path:?}"
         );
+        // Full: the legacy renderer shows service records (as `>` lines),
+        // only the thinking is new on the client.
         let full = user_and_assistant(&jsonl, true);
+        let full_rows: Vec<_> = item_rows(&items(&full), Detail::Full)
+            .into_iter()
+            .filter(|row| !matches!(row, Row::Thought { .. }))
+            .collect();
         assert_eq!(
-            projected(&full, Detail::Full),
+            rows_text(&full_rows),
             render_full(&parse(&full)),
             "{path:?}"
         );
@@ -100,7 +111,7 @@ fn source_id_survives_a_window_boundary_changing_answer_to_text() {
 }
 
 #[test]
-fn console_records_become_clean_service_rows_in_full_only() {
+fn console_records_become_clean_service_rows() {
     for (jsonl, expected) in [
         (
             include_str!("fixtures/slash_command.jsonl"),
@@ -131,13 +142,21 @@ fn console_records_become_clean_service_rows_in_full_only() {
             item_rows(&items, detail)
                 .into_iter()
                 .filter_map(|row| match row {
-                    Row::Service { text } => Some(text),
+                    Row::Service { text, .. } => Some(text),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
         assert_eq!(services(Detail::Full), expected);
-        assert!(services(Detail::Brief).is_empty());
+        // TASK-112: a command's output shows in the brief view too (that
+        // is what Telegram shows); the `! command` echo itself stays a
+        // full-view row.
+        let brief: Vec<_> = expected
+            .iter()
+            .filter(|text| !text.starts_with("! "))
+            .cloned()
+            .collect();
+        assert_eq!(services(Detail::Brief), brief);
     }
 }
 

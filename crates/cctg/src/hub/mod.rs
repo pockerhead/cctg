@@ -564,6 +564,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     // attached ones; the slots actor reads working sessions while any is.
     let names = front::Names::default();
     let front = front::Front {
+        uploads: Arc::default(),
         fleet: slots.fleet_asks(),
         devices: devices.clone(),
         allowlist: config.allowlist.clone(),

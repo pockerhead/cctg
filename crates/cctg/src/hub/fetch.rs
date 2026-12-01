@@ -78,10 +78,26 @@ impl Fetch for BotApi {
 pub struct Job {
     pub slot: SlotId,
     pub transfer_id: u64,
-    pub file: Attachment,
+    pub source: Source,
     pub content: String,
     pub meta: BTreeMap<String, String>,
     pub to_agent: mpsc::Sender<HubMsg>,
+}
+
+/// Where a job's bytes come from (TASK-112).
+#[derive(Debug)]
+pub enum Source {
+    /// Telegram: downloaded here, at most [`files::MAX_DOWNLOAD`].
+    Telegram { file: Attachment },
+    /// A frontend's upload, already whole; `front` rides the `file_start`
+    /// so the agent answers with a `front_file_done` receipt. The permit
+    /// is the hub's upload budget, freed when the job is done.
+    Bytes {
+        name: String,
+        bytes: Vec<u8>,
+        front: bool,
+        _permit: super::front::UploadPermit,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,32 +126,59 @@ pub async fn serve<F: Fetch>(
 }
 
 async fn hand<F: Fetch>(fetch: &F, job: &Job) -> Fetched {
-    // Nothing is downloaded for an agent that is gone.
+    // Nothing is downloaded or sent for an agent that is gone.
     if job.to_agent.is_closed() {
         return Fetched::LinkClosed;
     }
-    let kind = job.file.kind;
-    let download = match download(fetch, &job.file.file_id, files::MAX_DOWNLOAD).await {
-        Ok(download) => download,
-        Err(error) if error.is_too_big() => {
-            info!(
-                kind = kind.as_str(),
-                "file from the topic too big for a bot to download"
-            );
-            return Fetched::TooBig;
+    match &job.source {
+        Source::Telegram { file } => {
+            let kind = file.kind;
+            let download = match download(fetch, &file.file_id, files::MAX_DOWNLOAD).await {
+                Ok(download) => download,
+                Err(error) if error.is_too_big() => {
+                    info!(
+                        kind = kind.as_str(),
+                        "file from the topic too big for a bot to download"
+                    );
+                    return Fetched::TooBig;
+                }
+                Err(error) => {
+                    warn!(%error, kind = kind.as_str(), "file from the topic not downloaded");
+                    return Fetched::Failed;
+                }
+            };
+            let name = file
+                .name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| files::default_name(kind, download.path.as_deref()));
+            send_file(job, name, kind, false, download.bytes).await
         }
-        Err(error) => {
-            warn!(%error, kind = kind.as_str(), "file from the topic not downloaded");
-            return Fetched::Failed;
+        Source::Bytes {
+            name, bytes, front, ..
+        } => {
+            let kind = if files::is_photo(bytes) {
+                crate::wire::FileKind::Photo
+            } else {
+                crate::wire::FileKind::Document
+            };
+            send_file(job, name.clone(), kind, *front, bytes.clone()).await
         }
-    };
-    let size = download.bytes.len() as u64;
-    let name = job
-        .file
-        .name
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| files::default_name(kind, download.path.as_deref()));
+    }
+}
+
+/// `FileStart` and the ordered chunks of one file into the agent's queue,
+/// paced by [`files::room`] (TASK-112: the shared send half of both
+/// sources; the one sequential [`serve`] loop is what keeps two transfers
+/// from ever interleaving on one agent link).
+async fn send_file(
+    job: &Job,
+    name: String,
+    kind: crate::wire::FileKind,
+    front: bool,
+    bytes: Vec<u8>,
+) -> Fetched {
+    let size = bytes.len() as u64;
     let start = HubMsg::FileStart {
         transfer_id: job.transfer_id,
         name,
@@ -143,8 +186,9 @@ async fn hand<F: Fetch>(fetch: &F, job: &Job) -> Fetched {
         kind,
         content: job.content.clone(),
         meta: job.meta.clone(),
+        front,
     };
-    let chunks = files::chunks(job.transfer_id, &download.bytes).map(HubMsg::FileChunk);
+    let chunks = files::chunks(job.transfer_id, &bytes).map(HubMsg::FileChunk);
     for message in std::iter::once(start).chain(chunks) {
         if !files::room(&job.to_agent).await || job.to_agent.send(message).await.is_err() {
             return Fetched::LinkClosed;
@@ -218,11 +262,13 @@ mod tests {
         Job {
             slot: SlotId(2),
             transfer_id: 7,
-            file: Attachment {
-                kind: FileKind::Voice,
-                file_id: file_id.into(),
-                name: None,
-                size: None,
+            source: Source::Telegram {
+                file: Attachment {
+                    kind: FileKind::Voice,
+                    file_id: file_id.into(),
+                    name: None,
+                    size: None,
+                },
             },
             content: "words".into(),
             meta: [("message_id".to_owned(), "5".to_owned())].into(),
@@ -263,6 +309,7 @@ mod tests {
                 kind: FileKind::Voice,
                 content: "words".into(),
                 meta: [("message_id".to_owned(), "5".to_owned())].into(),
+                front: false,
             }
         );
         let mut assembly = files::Assembly::new(bytes.len() as u64);
@@ -306,7 +353,10 @@ mod tests {
         };
         let (to_agent, mut from_hub) = mpsc::channel(64);
         let mut named = job("f", to_agent.clone());
-        named.file.name = Some("отчёт.pdf".into());
+        let Source::Telegram { file } = &mut named.source else {
+            panic!("a telegram source");
+        };
+        file.name = Some("отчёт.pdf".into());
         let handing = tokio::spawn(async move { hand(&fetch, &named).await });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         // Nobody reads: at most AHEAD lines wait in the link queue.

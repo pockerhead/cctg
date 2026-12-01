@@ -125,6 +125,14 @@ pub struct State {
     pub(crate) search: TextEdit,
     pub(crate) tree: Vec<Host>,
     pub(crate) expanded: HashSet<u32>,
+    /// Collapsed fleet-domain sections on the dashboard (TASK-112), by
+    /// domain key.
+    pub collapsed_domains: HashSet<String>,
+    /// The last local attach failure (TASK-112), shown in the composer.
+    pub attach_notice: Option<String>,
+    /// Root sessions whose finished children are unfolded in the tree
+    /// (TASK-112), by session id (never the reusable slot number).
+    pub children_open: HashSet<String>,
     pub(crate) tree_cursor: Option<String>,
     pub(crate) region: Region,
     pub(crate) cursor: Option<String>,
@@ -234,6 +242,9 @@ impl State {
             search: TextEdit::new(""),
             tree: Vec::new(),
             expanded: HashSet::new(),
+            collapsed_domains: HashSet::new(),
+            attach_notice: None,
+            children_open: HashSet::new(),
             tree_cursor: None,
             region: Region::Tree,
             cursor: None,
@@ -292,7 +303,7 @@ impl State {
         xorshift(&mut self.rng) as u32
     }
 
-    fn wake(&self, tx: &mut Tx) {
+    pub(crate) fn wake(&self, tx: &mut Tx) {
         if let Some(at) = self.client.next_wake() {
             tx.wake_after(Duration::from_millis(at.saturating_sub(self.now())));
         }
@@ -346,6 +357,8 @@ impl State {
             self.open = None;
             self.tree.clear();
             self.expanded.clear();
+            self.collapsed_domains.clear();
+            self.children_open.clear();
             self.tree_cursor = None;
             self.selected = None;
             self.child = None;
@@ -477,7 +490,73 @@ impl State {
             return;
         }
         self.composer.clear();
-        self.command(Command::Submit { session, text }, tx);
+        // The correlation token of the local echo (TASK-112): fresh per
+        // submit, reused by the outbox's resend of the same op.
+        let echo = Some(echo_token());
+        self.command(
+            Command::Submit {
+                session,
+                text,
+                echo,
+            },
+            tx,
+        );
+    }
+
+    /// A picked file goes to `session` (TASK-112, native only): the
+    /// session is re-checked (the user may have switched tabs while the
+    /// dialog was up), the file is read capped at the wire's limit, and
+    /// the composer's text rides as the caption. Local failures land in
+    /// `attach_notice`; the caption is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn attach_file(&mut self, session: String, path: std::path::PathBuf, tx: &mut Tx) {
+        use std::io::Read;
+        self.attach_notice = None;
+        if self.composer_session().as_deref() != Some(session.as_str()) {
+            self.attach_notice =
+                Some("Сессия сменилась, пока выбирали файл: отправьте его ещё раз.".into());
+            self.wake(tx);
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        let limit = cctg_client_core::proto::MAX_FRONT_FILE;
+        let read = std::fs::File::open(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(limit + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| error.to_string())?;
+                Ok(bytes)
+            });
+        let bytes = match read {
+            Ok(bytes) if bytes.len() as u64 <= limit => bytes,
+            Ok(_) => {
+                self.attach_notice =
+                    Some("Файл больше 50 МиБ: такой через клиент не отправить.".into());
+                self.wake(tx);
+                return;
+            }
+            Err(error) => {
+                self.attach_notice = Some(format!("Не удалось прочитать файл: {error}"));
+                self.wake(tx);
+                return;
+            }
+        };
+        let caption = self.composer.text.trim().to_owned();
+        self.composer.clear();
+        self.command(
+            Command::SendFile {
+                session,
+                name,
+                bytes,
+                caption,
+            },
+            tx,
+        );
     }
 
     pub(crate) fn decide(&mut self, key: InteractionKey, behavior: Behavior, tx: &mut Tx) {
@@ -988,4 +1067,25 @@ fn link_error(error: LinkError) -> &'static str {
         LinkError::NoPin => "Ссылка без pin годится только для этой машины",
         LinkError::InsecureWs => "Нужен адрес wss://",
     }
+}
+
+/// A fresh echo token (TASK-112): 16 lowercase hex digits, unique per
+/// submit of this run (a process-random hasher over a counter, mixed with
+/// the clock on native and `Math.random` on the web). Not a secret.
+fn echo_token() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    #[cfg(not(target_arch = "wasm32"))]
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default(),
+    );
+    #[cfg(target_arch = "wasm32")]
+    hasher.write_u64((js_sys::Math::random() * f64::from(u32::MAX)) as u64);
+    format!("{:016x}", hasher.finish())
 }

@@ -1453,7 +1453,8 @@ mod tests {
             page.items[0].body,
             transcript::ItemBody::UserMessage {
                 text: "one".into(),
-                origin: transcript::Origin::Terminal
+                origin: transcript::Origin::Terminal,
+                echo: None,
             }
         );
         // Inside a line and past the end: read again from 0.

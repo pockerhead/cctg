@@ -212,6 +212,7 @@ impl Drop for Hub {
 
 pub fn front_of(devices: &Devices, fleet: mpsc::Sender<FleetAsk>, allowlist: Allowlist) -> Front {
     Front {
+        uploads: Default::default(),
         fleet,
         devices: devices.clone(),
         allowlist,

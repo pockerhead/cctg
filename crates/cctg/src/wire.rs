@@ -171,6 +171,12 @@ pub struct Register {
     /// topic instead of a file.
     #[serde(default)]
     pub files: bool,
+    /// The agent takes a frontend's file (up to `files::MAX_FRONT_FILE`)
+    /// and answers its transfer with `front_file_done` (TASK-112). Agents
+    /// built before leave it out: the hub refuses a client's file for
+    /// their sessions instead of losing it.
+    #[serde(default)]
+    pub front_files: bool,
     /// The agent reads its session's files for the hub: it answers
     /// `session_read` with `session_answer`s (TASK-034). Agents built before
     /// leave it out; the hub then shows no `/brief`, no ai-title and builds
@@ -316,6 +322,13 @@ pub enum AgentMsg {
         outcome: CommandOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         panel: Option<String>,
+    },
+    /// The receipt of a `file_start` with `front` (TASK-112): the file was
+    /// saved (`saved`) or could not be; sent only by an agent that
+    /// registered with `front_files`, only for a frontend's transfer.
+    FrontFileDone {
+        transfer_id: u64,
+        saved: bool,
     },
     /// The answer to one `update`. For `reloading` and `restarting` the
     /// agent leaves: the hub stops handing it messages and answers
@@ -714,6 +727,7 @@ impl Kinds for AgentMsg {
         "update_answer",
         "file_offer",
         "file_chunk",
+        "front_file_done",
         "session_answer",
         "ping",
         "status_line",
@@ -842,6 +856,11 @@ pub enum HubMsg {
         content: String,
         #[serde(default)]
         meta: BTreeMap<String, String>,
+        /// The file came from a frontend (TASK-112): the agent answers the
+        /// finished transfer with `front_file_done` and takes sizes up to
+        /// `files::MAX_FRONT_FILE`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        front: bool,
     },
     /// Bytes of the file of a `file_start` ([`FileChunk`]).
     FileChunk(FileChunk),
@@ -1543,6 +1562,7 @@ mod tests {
         vec![
             AgentMsg::Hello { secret: secret() },
             AgentMsg::Register(Register {
+                front_files: false,
                 session_id: "5e551017-0000-4000-8000-000000000001".into(),
                 host: "box".into(),
                 cwd: "C:\\work\\app".into(),
@@ -1650,6 +1670,10 @@ mod tests {
                         size: 3,
                     },
                 ],
+            },
+            AgentMsg::FrontFileDone {
+                transfer_id: 4,
+                saved: true,
             },
             AgentMsg::FileChunk(FileChunk {
                 transfer_id: 1,
@@ -1814,6 +1838,7 @@ mod tests {
                 kind: FileKind::Photo,
                 content: "caption".into(),
                 meta: [("message_id".to_owned(), "5".to_owned())].into(),
+                front: true,
             },
             HubMsg::FileChunk(FileChunk {
                 transfer_id: 4,
@@ -2002,6 +2027,7 @@ mod tests {
         assert_eq!(
             decode::<AgentMsg>(line),
             Ok(AgentMsg::Register(Register {
+                front_files: false,
                 session_id: "s".into(),
                 host: "h".into(),
                 cwd: "/w".into(),
@@ -2031,6 +2057,7 @@ mod tests {
         assert!(matches!(
             decode::<AgentMsg>(line),
             Ok(AgentMsg::Register(Register {
+                front_files: false,
                 console_keys: true,
                 console_commands: false,
                 console_line_chars: 0,
@@ -2171,6 +2198,7 @@ mod tests {
         assert!(matches!(
             decode::<AgentMsg>(line),
             Ok(AgentMsg::Register(Register {
+                front_files: false,
                 verdict_ack: true,
                 ..
             }))
@@ -2247,6 +2275,7 @@ mod tests {
         assert!(matches!(
             decode::<AgentMsg>(line),
             Ok(AgentMsg::Register(Register {
+                front_files: false,
                 heartbeat: true,
                 ..
             }))
@@ -2303,6 +2332,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let register = Register {
+            front_files: false,
             session_id: "s".into(),
             host: "h".into(),
             cwd: "/w".into(),
@@ -2330,6 +2360,7 @@ mod tests {
         // Without a client the field stays out of the line: older hubs see
         // exactly what they saw before.
         let bare = encode(&AgentMsg::Register(Register {
+            front_files: false,
             client: None,
             ..match decode::<AgentMsg>(legacy) {
                 Ok(AgentMsg::Register(register)) => register,
@@ -2418,6 +2449,7 @@ mod tests {
             inherited: true,
         };
         let with = Register {
+            front_files: false,
             sandbox: Some(state),
             ..bare
         };

@@ -276,6 +276,7 @@ dependencies = [
 name = "cctg-front"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "cctg-items",
  "serde",
  "serde_json",

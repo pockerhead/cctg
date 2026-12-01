@@ -147,12 +147,14 @@ async fn prompts_from_tcp_and_ws_reach_the_same_session() {
         op: 1,
         session: session.into(),
         text: "с tcp".into(),
+        echo: None,
     })
     .await;
     ws.send(&FrontMsg::Submit {
         op: 2,
         session: session.into(),
         text: "с ws".into(),
+        echo: None,
     })
     .await;
     // Two links race: the order of the inbounds is not pinned.
@@ -198,6 +200,7 @@ async fn a_client_prompt_mirrors_to_the_topic_once() {
             op: 1,
             session: work.id.clone(),
             text: "привет".into(),
+            echo: None,
         })
         .await;
     assert_eq!(ack(&mut client, 1).await, ActionOutcome::Accepted);
@@ -289,6 +292,7 @@ async fn a_command_is_typed_or_refused_like_in_the_topic() {
         op,
         session: session.into(),
         text: text.into(),
+        echo: None,
     };
 
     client.send(&submit(1, "! echo hi")).await;
@@ -369,6 +373,7 @@ async fn a_submit_to_a_replaced_session_is_stale() {
             op: 1,
             session: a.into(),
             text: "старой сессии".into(),
+            echo: None,
         })
         .await;
     assert_eq!(

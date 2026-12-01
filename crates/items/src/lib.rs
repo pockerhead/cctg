@@ -42,6 +42,11 @@ pub enum ItemBody {
     UserMessage {
         text: String,
         origin: Origin,
+        /// The client's opaque correlation token from the channel tag's
+        /// `echo_id` attribute (TASK-112); `None` for terminal, Telegram
+        /// and child records and for messages sent without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo: Option<String>,
     },
     /// `answer`: Some(true) the turn's answer, Some(false) text before a tool
     /// call, None unknown.

@@ -5,6 +5,7 @@ mod driver;
 mod keys;
 mod stage;
 pub mod state;
+pub mod timefmt;
 mod view;
 mod view_prefs;
 

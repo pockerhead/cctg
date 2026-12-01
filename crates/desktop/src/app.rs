@@ -182,6 +182,7 @@ mod tests {
                         body: ItemBody::UserMessage {
                             text: copy["prompt"].as_str().unwrap().into(),
                             origin: Origin::Terminal,
+                            echo: None,
                         },
                     };
                     let tools: Vec<Item> = serde_json::from_value(copy["tools"].clone()).unwrap();

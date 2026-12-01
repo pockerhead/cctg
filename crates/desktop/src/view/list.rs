@@ -5,7 +5,7 @@ use cctg_client_core::{
     item::{ItemBody, ToolKind},
     proto::{CAP_ITEMS, ReadError},
 };
-use rune::{El, GrowthSpec, ScrollSpec, col, el, text, tok::type_};
+use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text, tok::type_};
 use rune_kit::{Markdown, ScrollBar, diff::DiffView};
 
 const LONG_HEIGHT: f32 = 260.0;
@@ -165,8 +165,36 @@ fn message(s: &State, i: usize) -> El {
         );
     }
     let message_key = format!("body-{key}");
-    match row {
-        Row::Answer { text: value } | Row::Text { text: value } => card.child(
+    // Every message and tool call carries its human-readable time
+    // (TASK-112); a row without one shows none.
+    let at = match row {
+        Row::Prompt { at, .. }
+        | Row::Service { at, .. }
+        | Row::Answer { at, .. }
+        | Row::Text { at, .. }
+        | Row::Thought { at, .. }
+        | Row::Call { at, .. }
+        | Row::Result { at, .. } => at.as_deref(),
+        Row::InProgress => None,
+    };
+    let stamp = at
+        .and_then(crate::timefmt::human)
+        .map(|label| text(label).font(type_::LABEL).color(t.muted));
+    let card = match row {
+        Row::Thought { text: value, .. } => card.child(
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(text("размышление").font(type_::LABEL).color(t.muted))
+                .child(
+                    text(value.clone())
+                        .font(type_::LABEL)
+                        .color(t.muted)
+                        .wrap_anywhere()
+                        .max_lines(6),
+                ),
+        ),
+        Row::Answer { text: value, .. } | Row::Text { text: value, .. } => card.child(
             col()
                 .w_full()
                 .child(
@@ -185,7 +213,7 @@ fn message(s: &State, i: usize) -> El {
                         .pin(Some(0.0), None, None, Some(0.0)),
                 ),
         ),
-        Row::Prompt { text: value } => card.padding(0.0).py(8.0).items_end().child(
+        Row::Prompt { text: value, .. } => card.padding(0.0).py(8.0).items_end().child(
             col()
                 .w_frac(0.88)
                 .max_w(540.0)
@@ -203,7 +231,7 @@ fn message(s: &State, i: usize) -> El {
                     &t,
                 )),
         ),
-        Row::Service { text: value } => card.child(text_block(
+        Row::Service { text: value, .. } => card.child(text_block(
             s,
             message_key,
             mono(value, t.muted),
@@ -219,6 +247,7 @@ fn message(s: &State, i: usize) -> El {
             diffs,
             child,
             cut,
+            ..
         } => {
             let child_open = s.child.as_ref().filter(|(open, _)| open == id);
             let diff_open = s.diff.as_ref().is_some_and(|(open, _)| open == id);
@@ -300,6 +329,17 @@ fn message(s: &State, i: usize) -> El {
             }
             card
         }
+    };
+    // The row's time, right-aligned under its content (TASK-112).
+    match stamp {
+        Some(stamp) => card.child(
+            rune::row()
+                .w_full()
+                .items_center()
+                .child(el().grow(1.0))
+                .child(stamp),
+        ),
+        None => card,
     }
 }
 
@@ -312,6 +352,56 @@ fn read_error(why: ReadError) -> &'static str {
         ReadError::Unknown => "Сессия недоступна",
         ReadError::NotLive => "Лента больше не обновляется",
         _ => "Не удалось прочитать историю",
+    }
+}
+
+/// One echo bubble (TASK-112): the prompt text with its delivery state;
+/// a delivered echo is a single muted line, its message is the mirrored
+/// prompt row the transcript stream already shows.
+fn echo_row(t: &Tokens, echo: &cctg_client_core::Echo) -> El {
+    use cctg_client_core::EchoState;
+    let key = format!("echo-{}", echo.echo);
+    match &echo.state {
+        EchoState::Delivered => row().key(key).w_full().py(2.0).items_end().child(
+            text("Доставлено")
+                .font(type_::LABEL)
+                .color(t.muted)
+                .max_lines(1),
+        ),
+        state => {
+            let (line, warn) = match state {
+                EchoState::Pending => ("Отправляется…".to_owned(), false),
+                EchoState::Sent => ("Передано агенту…".to_owned(), false),
+                EchoState::Failed(notice) => (notice.clone(), true),
+                EchoState::Unknown => ("Нет подтверждения доставки".to_owned(), false),
+                EchoState::Delivered => unreachable!("answered above"),
+            };
+            col().key(key).w_full().py(4.0).items_end().child(
+                col()
+                    .w_frac(0.88)
+                    .max_w(540.0)
+                    .padding(10.0)
+                    .gap(5.0)
+                    .fill(t.accent.alpha(0.10))
+                    .border(1.0, t.accent.alpha(0.24))
+                    .radius(10.0)
+                    .child(text("Вы").font(type_::LABEL).color(t.accent))
+                    .child(
+                        text(echo.text.clone())
+                            .font(type_::BODY)
+                            .color(t.text)
+                            .wrap_anywhere()
+                            .max_lines(6),
+                    )
+                    .child(
+                        text(line)
+                            .font(type_::LABEL)
+                            .color(if warn { t.warning } else { t.muted })
+                            .wrap_anywhere()
+                            .max_lines(2),
+                    ),
+            )
+        }
     }
 }
 
@@ -367,16 +457,28 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
                 .on_press_tx(State::older),
         );
     }
+    // The reading column keeps its capped width and is centred in a wide
+    // window (TASK-112): the empty canvas splits evenly on both sides. The
+    // wrapper is there in every layout (below the cap it changes nothing)
+    // so element paths — and with them the scroll anchor — survive a
+    // resize across the Wide breakpoint.
+    let centre = |column: El| -> El { row().key("reading-centre").w_full().center().child(column) };
     if !s.rows.is_empty() {
-        viewport = viewport.child(
+        viewport = viewport.child(centre(
             col()
                 .key("rows")
                 .w_full()
                 .max_w(850.0)
-                .px(if s.layout == Layout::Narrow {
+                .pl(if s.layout == Layout::Narrow {
                     10.0
                 } else {
                     20.0
+                })
+                // Never under the overlay scrollbar (TASK-112).
+                .pr(if s.layout == Layout::Narrow {
+                    10.0_f32.max(super::scroll_inset(s))
+                } else {
+                    20.0_f32.max(super::scroll_inset(s))
                 })
                 .growth(GrowthSpec::default())
                 .virtual_rows(
@@ -391,7 +493,36 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
                     }
                     false
                 }),
-        );
+        ));
+    }
+    // The local echoes of the open root session (TASK-112): prompt-styled
+    // bubbles at the tail of the same stick-bottom viewport, so a fresh
+    // submit is visible at once and a reader of the history keeps their
+    // place. A delivered echo collapses into its state line: the mirrored
+    // prompt row above is the message.
+    if let Some(key) = s.open.as_ref().filter(|key| key.agent.is_none()) {
+        let echoes = s.client.echoes(&key.session);
+        if !echoes.is_empty() {
+            let mut column = col()
+                .key("echoes")
+                .w_full()
+                .max_w(850.0)
+                .pl(if s.layout == Layout::Narrow {
+                    10.0
+                } else {
+                    20.0
+                })
+                .pr(if s.layout == Layout::Narrow {
+                    10.0_f32.max(super::scroll_inset(s))
+                } else {
+                    20.0_f32.max(super::scroll_inset(s))
+                })
+                .gap(4.0);
+            for echo in echoes {
+                column = column.child(echo_row(t, &echo));
+            }
+            viewport = viewport.child(centre(column));
+        }
     }
     let viewport = viewport.scroll_bar(&s.kit);
     let mut feed_panel = col()

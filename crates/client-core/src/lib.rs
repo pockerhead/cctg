@@ -18,7 +18,8 @@ mod tree;
 
 pub use cctg_front::{fleet as protocol_fleet, item, proto};
 pub use client::{
-    Client, ClientConfig, Command, LinkFailure, OpKind, OpState, OpView, Phase, Status,
+    Client, ClientConfig, Command, Echo, EchoState, LinkFailure, OpKind, OpState, OpView, Phase,
+    Status,
 };
 pub use feeds::{Feed, FeedKey, Feeds, ProjectedRows};
 pub use fleet::Fleet;

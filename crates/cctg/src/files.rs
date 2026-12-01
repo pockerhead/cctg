@@ -40,6 +40,9 @@ pub const MAX_CHUNK: usize = 256 << 10;
 pub const AHEAD: usize = 4;
 /// Largest file a bot may download (`getFile`; `20 << 20` in telegram-bot-api).
 pub const MAX_DOWNLOAD: u64 = 20 << 20;
+/// Largest file a frontend may send (TASK-112); equals
+/// `cctg_front::proto::MAX_FRONT_FILE` (asserted in the tests).
+pub const MAX_FRONT_FILE: u64 = 50 << 20;
 /// Largest file a bot may upload (`sendDocument`, "50 MB").
 pub const MAX_UPLOAD: u64 = 50 << 20;
 /// Largest photo (`sendPhoto`, "10 MB"); a bigger picture goes as a document.
@@ -449,6 +452,15 @@ fn device_path(path: &Path) -> bool {
     let first = rest.split('\\').next().unwrap_or("");
     let drive = first.len() == 2 && first.ends_with(':');
     !(drive || first.eq_ignore_ascii_case("UNC"))
+}
+
+#[cfg(test)]
+mod front_limit_tests {
+    /// The agent's frontend limit is the wire's (TASK-112).
+    #[test]
+    fn the_front_limit_matches_the_wire() {
+        assert_eq!(super::MAX_FRONT_FILE, cctg_front::proto::MAX_FRONT_FILE);
+    }
 }
 
 #[cfg(test)]

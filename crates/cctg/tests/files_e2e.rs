@@ -241,6 +241,7 @@ struct Claude {
 impl Claude {
     async fn start(addr: SocketAddr, pid: u32, work: &Path) -> Self {
         let register = Register {
+            front_files: false,
             session_id: SESSION.into(),
             host: "box".into(),
             cwd: r"C:\w\p".into(),

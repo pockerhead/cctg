@@ -5,6 +5,8 @@ edition.workspace = true
 
 # No tokio, no IO: a client core builds this for wasm32 (TASK-101).
 [dependencies]
+# base64 of the frontend file-upload chunks (TASK-112); pure Rust, wasm-clean.
+base64 = "0.23"
 cctg-items = { path = "../items" }
 serde.workspace = true
 serde_json.workspace = true

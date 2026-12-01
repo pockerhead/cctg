@@ -638,6 +638,7 @@ async fn agent_session(
                         | AgentMsg::UpdateAnswer { .. }
                         | AgentMsg::FileOffer { .. }
                         | AgentMsg::FileChunk(_)
+                        | AgentMsg::FrontFileDone { .. }
                         | AgentMsg::SessionAnswer { .. }
                         | AgentMsg::StatusLine { .. }
                         | AgentMsg::SandboxAnswer { .. }),
@@ -1564,6 +1565,7 @@ mod tests {
 
     fn register() -> Register {
         Register {
+            front_files: false,
             session_id: "5e551017-0000-4000-8000-000000000001".into(),
             host: "box".into(),
             cwd: "/w".into(),
@@ -1729,6 +1731,7 @@ mod tests {
         let mut peer = Peer::connect(addr).await;
         peer.send(&AgentMsg::Hello { secret: secret() }).await;
         let register = Register {
+            front_files: false,
             heartbeat,
             ..register()
         };
@@ -3311,6 +3314,7 @@ mod tests {
             names: front::Names::default(),
             links: Arc::default(),
             cap: Arc::new(Semaphore::new(front::MAX_FRONT_LINKS)),
+            uploads: Arc::default(),
             heartbeat: Heartbeat::default(),
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,

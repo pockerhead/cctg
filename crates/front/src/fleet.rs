@@ -37,6 +37,20 @@ pub struct SlotView {
     /// Only a session the stream also has.
     pub current_session: Option<String>,
     pub state: SlotPhase,
+    /// The fleet domain (forum) of the slot (TASK-112); absent from a hub
+    /// that does not group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<Domain>,
+}
+
+/// A fleet domain: a neutral local key plus a human title, never a chat id
+/// (TASK-112). `title: None` is a private-chat slot ("Личка").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Domain {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +75,16 @@ pub struct Compacting {
     pub auto: Option<bool>,
 }
 
+/// What the number in `seven_day` is when it is not a 7-day window
+/// (TASK-112); an unknown tag never kills the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondWindow {
+    Month,
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct MetricsView {
@@ -69,6 +93,14 @@ pub struct MetricsView {
     pub context: Option<u32>,
     pub five_hour: Option<u32>,
     pub seven_day: Option<u32>,
+    /// The tag of the second window (TASK-112): cache-derived limits go only
+    /// to a link that announced the `limit_windows` capability; a legacy
+    /// link gets the two windows and both tags stripped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seven_day_window: Option<SecondWindow>,
+    /// The limits came from the usage cache and the cache is stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_stale: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -110,6 +142,10 @@ pub struct SessionView {
     pub running: Vec<ToolRun>,
     pub compacting: Option<Compacting>,
     pub metrics: Option<MetricsView>,
+    /// Running children first, finished ones after, newest-first by the
+    /// hub's registration order (TASK-112; "порядок учёта", not a
+    /// completion time). The Vec's order is the contract; there is no
+    /// separate field.
     pub children: Vec<Child>,
 }
 

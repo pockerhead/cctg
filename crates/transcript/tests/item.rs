@@ -16,6 +16,7 @@ const STREAM_THINKING: &str = include_str!("fixtures/stream_thinking.jsonl");
 const SIDECHAIN: &str = include_str!("fixtures/sidechain.jsonl");
 const SUBAGENT_HANDBACK: &str = include_str!("fixtures/subagent_handback.jsonl");
 const NULL_FIELDS: &str = include_str!("fixtures/null_fields.jsonl");
+const FRONTEND_ECHO: &str = include_str!("fixtures/frontend_echo.jsonl");
 
 /// Every `.jsonl` fixture, by name.
 fn fixtures() -> Vec<(String, String)> {
@@ -109,6 +110,7 @@ fn every_body_and_the_page_survive_json() {
         ItemBody::UserMessage {
             text: "hi".into(),
             origin: Origin::Channel,
+            echo: None,
         },
         ItemBody::AgentText {
             text: "done".into(),
@@ -193,7 +195,8 @@ fn unknown_shapes_decode_as_other() {
         message,
         ItemBody::UserMessage {
             text: "x".into(),
-            origin: Origin::Other
+            origin: Origin::Other,
+            echo: None,
         }
     );
     let notice: ItemBody =
@@ -287,6 +290,7 @@ fn prompts_are_the_prompts_of_brief() {
                 ItemBody::UserMessage {
                     text,
                     origin: Origin::Terminal | Origin::Channel | Origin::Command,
+                    echo: None,
                 } => Some(format!("> {text}")),
                 _ => None,
             })
@@ -374,6 +378,30 @@ fn only_error_results_fail() {
 
 // 3.1.7 Queued prompts.
 
+/// TASK-112: the client's correlation token rides the channel tag into
+/// the item; a Telegram record, a token-less one and a malformed token give
+/// none. The queued shape (P0 probe: a channel message consumed mid-turn)
+/// carries it too.
+#[test]
+fn a_frontend_channel_record_carries_its_echo_token() {
+    let got = bodies(FRONTEND_ECHO);
+    let echo_of = |body: &ItemBody| match body {
+        ItemBody::UserMessage { echo, .. } => echo.clone(),
+        other => panic!("a user message, not {other:?}"),
+    };
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert_eq!(echo_of(&got[0]).as_deref(), Some("a1b2c3d4e5f60718"));
+    assert!(
+        matches!(&got[0], ItemBody::UserMessage { text, .. } if text == "привет из клиента"),
+        "the tag is stripped: {:?}",
+        got[0]
+    );
+    assert_eq!(echo_of(&got[1]), None, "a Telegram record");
+    assert_eq!(echo_of(&got[2]), None, "no token sent");
+    assert_eq!(echo_of(&got[3]), None, "a malformed token");
+    assert_eq!(echo_of(&got[4]).as_deref(), Some("0badf00d0badf00d"));
+}
+
 #[test]
 fn queued_prompts_are_user_messages() {
     let queued: Vec<ItemBody> = lines(STREAM)
@@ -387,11 +415,13 @@ fn queued_prompts_are_user_messages() {
         [
             ItemBody::UserMessage {
                 text: "second message message_id=\"99\"".into(),
-                origin: Origin::Channel
+                origin: Origin::Channel,
+                echo: None,
             },
             ItemBody::UserMessage {
                 text: "typed while busy".into(),
-                origin: Origin::Terminal
+                origin: Origin::Terminal,
+                echo: None,
             },
         ]
     );
@@ -422,7 +452,7 @@ fn queued_prompts_are_user_messages() {
 fn slash_commands_compaction_and_console_records() {
     assert!(bodies(SLASH_COMMAND).iter().any(|body| matches!(
         body,
-        ItemBody::UserMessage { text, origin: Origin::Command } if text.starts_with('/')
+        ItemBody::UserMessage { text, origin: Origin::Command, .. } if text.starts_with('/')
     )));
     assert!(
         bodies(COMPACT_SUMMARY)
@@ -432,7 +462,8 @@ fn slash_commands_compaction_and_console_records() {
     let console = bodies(CONSOLE_COMMANDS);
     assert!(console.contains(&ItemBody::UserMessage {
         text: "echo hi".into(),
-        origin: Origin::Shell
+        origin: Origin::Shell,
+        echo: None,
     }));
     assert!(console.contains(&ItemBody::Notice {
         kind: NoticeKind::Output,
@@ -440,7 +471,8 @@ fn slash_commands_compaction_and_console_records() {
     }));
     assert!(console.contains(&ItemBody::UserMessage {
         text: "/cost".into(),
-        origin: Origin::Command
+        origin: Origin::Command,
+        echo: None,
     }));
     assert!(console.iter().any(|body| matches!(
         body,
@@ -459,7 +491,8 @@ fn local_commands_are_a_command_and_its_output() {
         [
             ItemBody::UserMessage {
                 text: "/model".into(),
-                origin: Origin::Command
+                origin: Origin::Command,
+                echo: None,
             },
             ItemBody::Notice {
                 kind: NoticeKind::Output,
@@ -467,7 +500,8 @@ fn local_commands_are_a_command_and_its_output() {
             },
             ItemBody::UserMessage {
                 text: "which model is on now?".into(),
-                origin: Origin::Terminal
+                origin: Origin::Terminal,
+                echo: None,
             },
         ]
     );

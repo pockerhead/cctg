@@ -69,6 +69,8 @@ pub const ANSWER_OFFLINE: &str = "Сессия не на связи";
 pub const ANSWER_NO_KEYS: &str = "Эта сессия не принимает клавиши из Telegram";
 pub const ANSWER_STALE: &str = "Кнопка устарела";
 pub const KEY_FAILED_NOTICE: &str = "Не получилось нажать клавишу в терминале сессии.";
+/// A frontend `interrupt` of a session with no running turn (TASK-112).
+pub const INTERRUPT_IDLE_NOTICE: &str = "Сессия сейчас не работает: прерывать нечего.";
 /// An old status message Telegram would not delete (older than 48 hours)
 /// becomes this, without buttons (TASK-062): the status is below it.
 pub const RETIRED_TEXT: &str = "↓";

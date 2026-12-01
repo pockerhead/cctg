@@ -248,6 +248,7 @@ async fn hub(test: &str, question_wait: Duration) -> Hub {
         .send(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: SESSION.into(),
                 host: "box".into(),
                 cwd: r"C:\w\p".into(),

@@ -60,6 +60,7 @@ pub(super) fn footer(s: &State, t: &Tokens, narrow: bool) -> El {
                 .shrink()
                 .min_h(0.0)
                 .max_h((s.height * 0.32).clamp(28.0, 270.0))
+                .pr(super::scroll_inset(s))
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -70,7 +71,15 @@ pub(super) fn footer(s: &State, t: &Tokens, narrow: bool) -> El {
     if has_cards {
         surface = surface.child(col().w_full().h(1.0).fill(accent));
     }
-    footer.child(surface.child(composer(s, t)))
+    // The dock follows the centred reading column in a wide window
+    // (TASK-112, D3): same cap, same centre; wrapped in every layout so
+    // the paths stay stable across a resize (below the cap the centring
+    // changes nothing).
+    row().key("dock-centre").w_full().center().child(
+        footer
+            .child(surface.child(composer(s, t)))
+            .max_w(850.0 + 40.0),
+    )
 }
 
 /// The one line under an action that says where it went (TASK-107).
@@ -100,11 +109,16 @@ fn composer(s: &State, t: &Tokens) -> El {
                     .color(t.muted),
             );
     };
+    // Multiline (TASK-112): plain Enter submits (the input's `on_submit`),
+    // Shift+Enter inserts a newline (rune's non-single-line field).
     let input = text_input(&s.composer, type_::BODY)
-        .single_line()
+        .max_h(140.0)
         .key(keys::COMPOSER)
         .label("Сообщение в сессию")
-        .placeholder("Сообщение в сессию. / для команд", t.muted)
+        .placeholder(
+            "Сообщение в сессию. / для команд, Shift+Enter — новая строка",
+            t.muted,
+        )
         .grow(1.0)
         .shrink()
         .padding(10.0)
@@ -115,18 +129,55 @@ fn composer(s: &State, t: &Tokens) -> El {
         .on_edit(|s: &mut State| &mut s.composer)
         .on_input_key(keys::composer)
         .on_submit(State::send_prompt);
-    let mut block = col().key("composer").w_full().gap(6.0).child(
-        row().w_full().gap(8.0).center_y().child(input).child(press(
-            "composer-send",
-            "Отправить",
+    let mut row_el = row().w_full().gap(8.0).center_y().child(input);
+    // The attach button is native only (TASK-112, accepted PWA divergence
+    // D3): the web build mounts nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.client.files_capable() {
+        let session = session.clone();
+        row_el = row_el.child(press(
+            "composer-attach",
+            "📎",
             t,
-            true,
-            State::send_prompt,
-        )),
-    );
-    if let Some(op) =
-        s.latest_op(|kind| matches!(kind, OpKind::Submit { session: of } if of == &session))
-    {
+            !s.client.uploading(),
+            move |_: &mut State, tx| {
+                let options = rune::FileDialogOptions {
+                    title: "Файл в сессию".into(),
+                    ..Default::default()
+                };
+                let session = session.clone();
+                tx.open_file(options, move |s: &mut State, result, tx| match result {
+                    Ok(Some(path)) => s.attach_file(session.clone(), path, tx),
+                    Ok(None) => {}
+                    Err(error) => {
+                        s.attach_notice = Some(format!("Не удалось открыть выбор файла: {error}"));
+                        s.wake(tx);
+                    }
+                });
+            },
+        ));
+    }
+    row_el = row_el.child(press(
+        "composer-send",
+        "Отправить",
+        t,
+        true,
+        State::send_prompt,
+    ));
+    let mut block = col().key("composer").w_full().gap(6.0).child(row_el);
+    if let Some(notice) = &s.attach_notice {
+        block = block.child(
+            text(notice)
+                .font(type_::LABEL)
+                .color(t.warning)
+                .wrap_anywhere()
+                .max_lines(2),
+        );
+    }
+    if let Some(op) = s.latest_op(|kind| match kind {
+        OpKind::Submit { session: of, .. } | OpKind::File { session: of, .. } => of == &session,
+        _ => false,
+    }) {
         block = block.child(
             text(feedback(&op.state))
                 .font(type_::LABEL)
@@ -142,7 +193,7 @@ type Handler = Rc<dyn Fn(&mut State, &mut Tx)>;
 
 /// A button that also answers enter/space while focused; a disabled one
 /// only shows.
-fn press(
+pub(crate) fn press(
     key: &str,
     label: &str,
     t: &Tokens,

@@ -22,6 +22,9 @@ path = "src/main.rs"
 cctg-client-core = { path = "../client-core" }
 transcript = { path = "../transcript" }
 serde_json = "1"
+# Row timestamps (TASK-112): RFC 3339 parsing and the local offset; already
+# in the main workspace's lock, pure Rust.
+time = { version = "0.3", features = ["parsing", "local-offset"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["markdown"] }
 # rune does not re-export wgpu; Compositor frames hand out wgpu types. Same version as rune's workspace.
@@ -29,7 +32,9 @@ wgpu = { version = "~30.0.1", default-features = false, features = ["std", "park
 bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["tooling"] }
+# native-file-dialog: the composer's attach button (TASK-112); rfd on
+# Windows/macOS, the portal (zbus, pure Rust) on Linux.
+rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["tooling", "native-file-dialog"] }
 
 cctg-client-net = { path = "../client-net" }
 cctg-pin = { path = "../pin" }

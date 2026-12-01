@@ -895,6 +895,7 @@ pub async fn run_stdio() -> i32 {
     let (hub, events) = match link_plan(session_id, entrypoint.as_deref(), &config) {
         Ok(plan) => {
             let register = Register {
+                front_files: true,
                 session_id: plan.session_id,
                 host: config.host.clone(),
                 cwd: device::canonical_cwd(&current_dir()),
@@ -1212,7 +1213,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
     // A complete file from the topic being written to disk, off the loop:
     // hub events wait until its message went to Claude, so the ones after it
     // stay after it; Claude Code's lines are answered meanwhile.
-    let mut saving: Option<tokio::task::JoinHandle<HubMsg>> = None;
+    let mut saving: Option<tokio::task::JoinHandle<(HubMsg, Option<AgentMsg>)>> = None;
     let mut leaving: Option<Leaving> = None;
     // The hub's release being downloaded for an `update` (TASK-050).
     let mut downloading: Option<(u64, Download, Arc<download::Gate>)> = None;
@@ -1317,7 +1318,16 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
             }, if saving.is_some() => {
                 saving = None;
                 match saved {
-                    Ok(inbound) => server.on_link(LinkEvent::Message(inbound)),
+                    Ok((inbound, receipt)) => {
+                        // The receipt of a frontend's file goes first: the
+                        // hub's action waits for it (TASK-112).
+                        if let (Some(outbox), Some(receipt)) = (&outbox, receipt)
+                            && outbox.send(receipt).await.is_err()
+                        {
+                            debug!("hub link closed before the file receipt");
+                        }
+                        server.on_link(LinkEvent::Message(inbound))
+                    }
                     Err(_) => {
                         warn!("saving a file from the topic failed");
                         Vec::new()
@@ -1493,10 +1503,13 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     }
                     Vec::new()
                 }
-                Some(LinkEvent::Message(HubMsg::FileStart { transfer_id, name, size, kind, content, meta })) => {
-                    // One file at a time: a new start drops an unfinished one.
-                    if size > files::MAX_DOWNLOAD {
-                        warn!(size, "file from the topic larger than the hub may send; dropped");
+                Some(LinkEvent::Message(HubMsg::FileStart { transfer_id, name, size, kind, content, meta, front })) => {
+                    // One file at a time: a new start drops an unfinished
+                    // one (the hub's one fetch queue never interleaves two
+                    // transfers on this link, TASK-112).
+                    let limit = if front { files::MAX_FRONT_FILE } else { files::MAX_DOWNLOAD };
+                    if size > limit {
+                        warn!(size, front, "file from the hub over the limit; dropped");
                         inbox = None;
                         Vec::new()
                     } else {
@@ -1506,6 +1519,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                             kind,
                             content,
                             meta,
+                            front,
                             assembly: files::Assembly::new(size),
                         };
                         if incoming.assembly.is_complete() {
@@ -1711,6 +1725,9 @@ struct Incoming {
     kind: FileKind,
     content: String,
     meta: BTreeMap<String, String>,
+    /// A frontend's file (TASK-112): the hub waits for a `front_file_done`
+    /// receipt of this transfer.
+    front: bool,
     assembly: files::Assembly,
 }
 
@@ -1743,14 +1760,15 @@ async fn deliver(
     work: Option<PathBuf>,
     fallback: Option<PathBuf>,
     sandbox: Option<Arc<Guard>>,
-) -> HubMsg {
+) -> (HubMsg, Option<AgentMsg>) {
     let Incoming {
+        transfer_id,
         name,
         kind,
         content,
         mut meta,
+        front,
         assembly,
-        ..
     } = incoming;
     let size = assembly.size();
     let name = files::clean_name(&name, kind.as_str());
@@ -1783,27 +1801,48 @@ async fn deliver(
     if let Some(path) = &saved {
         meta.insert("file_path".to_owned(), path.to_string_lossy().into_owned());
     }
-    HubMsg::Inbound {
-        content: file_content(kind, saved.as_deref(), size, &content),
-        meta,
-    }
+    // Only a frontend's transfer is receipted (TASK-112); the inbound goes
+    // either way, as it always did.
+    let receipt = front.then_some(AgentMsg::FrontFileDone {
+        transfer_id,
+        saved: saved.is_some(),
+    });
+    (
+        HubMsg::Inbound {
+            content: file_content(kind, saved.as_deref(), size, &content, front),
+            meta,
+        },
+        receipt,
+    )
 }
 
-/// What Claude reads for a file from the topic.
-fn file_content(kind: FileKind, saved: Option<&Path>, size: u64, words: &str) -> String {
+/// What Claude reads for a file from the topic or the client (TASK-112:
+/// `front` names the cctg client as the source).
+fn file_content(
+    kind: FileKind,
+    saved: Option<&Path>,
+    size: u64,
+    words: &str,
+    front: bool,
+) -> String {
     let kind = kind.as_str();
     let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
         "An"
     } else {
         "A"
     };
+    let from = if front {
+        "the cctg client"
+    } else {
+        "the Telegram topic"
+    };
     let mut content = match saved {
         Some(path) => format!(
-            "{article} {kind} from the Telegram topic is saved at {} ({size} bytes).",
+            "{article} {kind} from {from} is saved at {} ({size} bytes).",
             path.display()
         ),
         None => format!(
-            "{article} {kind} ({size} bytes) came from the Telegram topic but could not be saved on this machine."
+            "{article} {kind} ({size} bytes) came from {from} but could not be saved on this machine."
         ),
     };
     if !words.is_empty() {
@@ -2617,6 +2656,7 @@ mod tests {
 
     fn register() -> Register {
         Register {
+            front_files: false,
             session_id: "5e551017-0000-4000-8000-000000000001".into(),
             host: "box".into(),
             cwd: "/w".into(),
@@ -4882,7 +4922,98 @@ mod tests {
             kind: FileKind::Photo,
             content: "> quoted\n\nlook".into(),
             meta: [("message_id".to_owned(), "9".to_owned())].into(),
+            front: false,
         }
+    }
+
+    /// TASK-112: a frontend's file is saved, receipted with
+    /// `front_file_done` and named as the client's in Claude's note; an
+    /// over-limit start is dropped without a receipt.
+    #[tokio::test]
+    async fn a_front_file_is_saved_receipted_and_named_as_the_clients() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-inbox");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in(listener.local_addr().unwrap(), dir.path()).await;
+        let (mut reader, mut write) = raw_hub(&listener).await;
+        // Over the frontend limit: dropped at the start, no receipt.
+        let mut too_big = file_start(1, "big.bin", 1);
+        if let HubMsg::FileStart { size, front, .. } = &mut too_big {
+            *size = files::MAX_FRONT_FILE + 1;
+            *front = true;
+        }
+        wire::write_msg(&mut write, &too_big).await.unwrap();
+        // A whole frontend file.
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let mut start = file_start(2, "отчёт.pdf", bytes.len());
+        if let HubMsg::FileStart { front, .. } = &mut start {
+            *front = true;
+        }
+        wire::write_msg(&mut write, &start).await.unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        // The receipt reaches the hub; the note names the client.
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 2,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(
+            content.contains("from the cctg client is saved at"),
+            "{content}"
+        );
+        assert_eq!(note["params"]["meta"]["file_size"], bytes.len().to_string());
+    }
+
+    /// TASK-112: a frontend file that could not be saved is receipted
+    /// `saved: false` and Claude's note says so, without a `file_path`.
+    #[tokio::test]
+    async fn a_front_file_that_cannot_be_saved_is_receipted_false() {
+        let incoming = Incoming {
+            transfer_id: 7,
+            name: "x.bin".into(),
+            kind: FileKind::Document,
+            content: String::new(),
+            meta: BTreeMap::new(),
+            front: true,
+            assembly: {
+                let mut assembly = files::Assembly::new(1);
+                assembly
+                    .push(&FileChunk {
+                        transfer_id: 7,
+                        offset: 0,
+                        data: {
+                            use base64::Engine;
+                            base64::engine::general_purpose::STANDARD.encode(b"x")
+                        },
+                    })
+                    .unwrap();
+                assembly
+            },
+        };
+        // Nowhere to save: both directories are missing.
+        let (inbound, receipt) = deliver(incoming, None, None, None).await;
+        assert_eq!(
+            receipt,
+            Some(AgentMsg::FrontFileDone {
+                transfer_id: 7,
+                saved: false
+            })
+        );
+        let HubMsg::Inbound { content, meta } = inbound else {
+            panic!("an inbound");
+        };
+        assert!(content.contains("could not be saved"), "{content}");
+        assert!(!meta.contains_key("file_path"));
     }
 
     #[tokio::test]
@@ -5124,14 +5255,14 @@ mod tests {
     fn claude_reads_where_a_file_is_or_that_it_could_not_be_kept() {
         let path = Path::new("/w/.cctg/inbox/2026-09-25-voice.oga");
         assert_eq!(
-            file_content(FileKind::Voice, Some(path), 7, ""),
+            file_content(FileKind::Voice, Some(path), 7, "", false),
             format!(
                 "A voice from the Telegram topic is saved at {} (7 bytes).",
                 path.display()
             )
         );
         assert_eq!(
-            file_content(FileKind::Audio, None, 9, "words"),
+            file_content(FileKind::Audio, None, 9, "words", false),
             "An audio (9 bytes) came from the Telegram topic but could not be saved on this machine.\n\nwords"
         );
     }
