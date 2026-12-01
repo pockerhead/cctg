@@ -330,6 +330,15 @@ pub enum AgentMsg {
         transfer_id: u64,
         saved: bool,
     },
+    /// A frontend's file of `transfer_id` is saved and its publish waits
+    /// for the hub's grant (TASK-112): sent only to a hub whose `registered`
+    /// said `file_grant`, in place of the immediate `front_file_done`. The
+    /// hub answers `front_file_publish` when the transfer's binding is
+    /// still current as it processes this; otherwise nothing comes and the
+    /// agent's bounded wait ends unpublished.
+    FrontFileReady {
+        transfer_id: u64,
+    },
     /// The answer to one `update`. For `reloading` and `restarting` the
     /// agent leaves: the hub stops handing it messages and answers
     /// `released` behind everything already queued for it.
@@ -728,6 +737,7 @@ impl Kinds for AgentMsg {
         "file_offer",
         "file_chunk",
         "front_file_done",
+        "front_file_ready",
         "session_answer",
         "ping",
         "status_line",
@@ -770,6 +780,13 @@ pub enum HubMsg {
         /// as the connection stays open.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         heartbeat: bool,
+        /// The hub answers a `front_file_ready` with `front_file_publish`
+        /// when the transfer's binding is still current (TASK-112): a saved
+        /// frontend file is published only on that grant. Hubs built before
+        /// leave it out: the agent publishes on its own authority, gated by
+        /// its local cancel knowledge alone.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        file_grant: bool,
     },
     Rejected {
         reason: Rejection,
@@ -872,6 +889,14 @@ pub enum HubMsg {
     FileCancel {
         transfer_id: u64,
     },
+    /// The publish grant of a `front_file_ready` (TASK-112): the transfer's
+    /// binding was still current — same link, no cancel, not expired — when
+    /// the hub processed the ready. The agent now publishes the file: the
+    /// `front_file_done` receipt, then Claude's note. Sent only to an agent
+    /// that asked with `front_file_ready`.
+    FrontFilePublish {
+        transfer_id: u64,
+    },
     /// The answer to a `file_offer`; `accepted` comes first, then `sent`
     /// or `failed` once Telegram answered.
     FileAnswer {
@@ -926,6 +951,7 @@ impl Kinds for HubMsg {
         "file_start",
         "file_chunk",
         "file_cancel",
+        "front_file_publish",
         "file_answer",
         "session_read",
         "ping",
@@ -1684,6 +1710,7 @@ mod tests {
                 transfer_id: 4,
                 saved: true,
             },
+            AgentMsg::FrontFileReady { transfer_id: 4 },
             AgentMsg::FileChunk(FileChunk {
                 transfer_id: 1,
                 offset: 0,
@@ -1767,11 +1794,13 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                file_grant: false,
             },
             HubMsg::Registered {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             },
             HubMsg::Ping,
             HubMsg::Bound {
@@ -1855,6 +1884,7 @@ mod tests {
                 data: "AAEC".into(),
             }),
             HubMsg::FileCancel { transfer_id: 4 },
+            HubMsg::FrontFilePublish { transfer_id: 4 },
             HubMsg::FileAnswer {
                 transfer_id: 4,
                 outcome: FileOutcome::Accepted,
@@ -2272,6 +2302,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: false,
+                file_grant: false,
             })
         );
         // An agent before it: no heartbeat.
@@ -2324,6 +2355,7 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                file_grant: false,
             })
         );
         let line = br#"{"v":1,"type":"reply","text":"t","later":true}"#;
@@ -2520,6 +2552,7 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                file_grant: false,
             })
         );
         assert_eq!(
@@ -2527,16 +2560,34 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                file_grant: false,
             }),
-            [&legacy[..], b"\n"].concat()
+            [
+                &legacy[..],
+                b"
+"
+            ]
+            .concat()
         );
         let newer: Value = serde_json::from_slice(&encode(&HubMsg::Registered {
             files: true,
             heartbeat: false,
             albums: true,
+            file_grant: true,
         }))
         .unwrap();
         assert_eq!((&newer["v"], &newer["files"]), (&json!(1), &json!(true)));
+        // A hub before the publish grant leaves the flag out (TASK-112); an
+        // older agent reads the line as before.
+        assert_eq!(
+            decode::<HubMsg>(br#"{"v":1,"type":"registered","files":true}"#),
+            Ok(HubMsg::Registered {
+                files: true,
+                heartbeat: false,
+                albums: false,
+                file_grant: false,
+            })
+        );
         // An agent before TASK-032 never announces files.
         let old = br#"{"v":1,"type":"register","session_id":"s","host":"h","cwd":"/w"}"#;
         match decode::<AgentMsg>(old) {

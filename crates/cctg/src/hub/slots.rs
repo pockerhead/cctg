@@ -2187,6 +2187,9 @@ struct Conn {
     /// `file_cancel`s that found the queue full; told again on a tick
     /// (TASK-112).
     cancel_untold: Vec<u64>,
+    /// Publish grants that found the queue full; told again on a tick,
+    /// each re-validated against the fetch book first (TASK-112).
+    grant_untold: Vec<u64>,
     /// Shared with the link's writer: frames of a cancelled transfer still
     /// in the queue are dropped unsent (TASK-112, [`CancelledFiles`]).
     cancelled_files: CancelledFiles,
@@ -3323,6 +3326,7 @@ impl Slots {
                         status_lines: register.status_lines,
                         untold: false,
                         cancel_untold: Vec::new(),
+                        grant_untold: Vec::new(),
                         cancelled_files,
                         leaving: false,
                         private_place: register.private_place,
@@ -3383,6 +3387,9 @@ impl Slots {
                     }
                     AgentMsg::FrontFileDone { transfer_id, saved } => {
                         self.on_front_file_done(conn, transfer_id, saved);
+                    }
+                    AgentMsg::FrontFileReady { transfer_id } => {
+                        self.on_front_file_ready(conn, transfer_id);
                     }
                     AgentMsg::ConsoleCommandTyped {
                         command_id,
@@ -11991,6 +11998,47 @@ impl Slots {
         true
     }
 
+    /// A saved frontend file waits for its publish grant (TASK-112 round
+    /// 5): the actor is the one place where rebind, expiry and cancel are
+    /// serialized, so the grant is given exactly when the transfer is still
+    /// booked on the very link that asks — a rebind or expiry processed
+    /// earlier removed the booking, and one processed later finds the grant
+    /// already queued ahead of its `file_cancel`. No booking, no grant: the
+    /// agent's bounded wait then ends unpublished.
+    fn on_front_file_ready(&mut self, conn: u64, transfer_id: u64) {
+        let current = self
+            .front_fetches
+            .get(&transfer_id)
+            .is_some_and(|fetch| fetch.conn == conn && fetch.until > Instant::now());
+        if !current {
+            debug!(
+                conn,
+                "publish grant refused: the frontend file is no longer current"
+            );
+            return;
+        }
+        let Some(bound) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        match bound
+            .to_agent
+            .try_send(HubMsg::FrontFilePublish { transfer_id })
+        {
+            Ok(()) => {
+                // The receipt follows the publish at once; give it a fresh
+                // window from the grant.
+                if let Some(fetch) = self.front_fetches.get_mut(&transfer_id) {
+                    fetch.until = Instant::now() + FRONT_RECEIPT_FOR;
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                debug!(conn, "agent queue full; the publish grant is told later");
+                bound.grant_untold.push(transfer_id);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
     /// The agent's receipt of a frontend's file (TASK-112): saved is the
     /// one success; a late or foreign receipt changes nothing.
     fn on_front_file_done(&mut self, conn: u64, transfer_id: u64, saved: bool) {
@@ -16807,6 +16855,20 @@ impl Slots {
             let ids = std::mem::take(&mut self.conns.get_mut(&conn).expect("listed").cancel_untold);
             for transfer_id in ids {
                 self.tell_file_cancel(conn, transfer_id);
+            }
+        }
+        let untold_grants: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, bound)| !bound.grant_untold.is_empty())
+            .map(|(conn, _)| *conn)
+            .collect();
+        for conn in untold_grants {
+            let ids = std::mem::take(&mut self.conns.get_mut(&conn).expect("listed").grant_untold);
+            for transfer_id in ids {
+                // Re-validated: a rebind or expiry since the ready wins over
+                // the deferred grant, exactly as if it came first.
+                self.on_front_file_ready(conn, transfer_id);
             }
         }
     }
@@ -30186,6 +30248,126 @@ again"
         assert!(saw, "the cancel was told on the tick");
     }
 
+    /// The publish grant is the actor's serialized decision (TASK-112 round
+    /// 5): given while the booking stands on the asking link, refused once
+    /// the transfer settled, the link rebound or the booking expired.
+    #[tokio::test]
+    async fn a_publish_grant_needs_the_current_booking() {
+        let dir = TempDir::new("slots-front-file-grant-book");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // Booked on conn 1: the ready earns the grant.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(granted, "the current booking is granted");
+        // The receipt settles the transfer; a repeated ready earns nothing.
+        slots.on_front_file_done(1, job.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert!(from_hub.try_recv().is_err(), "no booking, no grant");
+        // A rebind removes the booking before the ready is processed.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+        }
+        assert!(!granted, "a rebound booking is never granted");
+        // An expired booking (the prune ran first) is refused too.
+        let rx = act(&mut slots, None, 3, front_file(B, "c.bin", b"z"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.prune_front_fetches(Instant::now() + FRONT_FETCH_FOR + Duration::from_secs(1));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+        }
+        assert!(!granted, "an expired booking is never granted");
+    }
+
+    /// A grant that found the queue full waits in `grant_untold` and is
+    /// re-validated on the tick (TASK-112 round 5): still booked, it goes
+    /// out; cancelled meanwhile, the cancel wins and no grant follows.
+    #[tokio::test]
+    async fn a_deferred_grant_is_revalidated_before_it_goes_out() {
+        let dir = TempDir::new("slots-front-file-grant-deferred");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // The queue is full when the ready comes: the grant is deferred.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        while from_hub.try_recv().is_ok() {}
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert_eq!(slots.conns[&1].grant_untold, vec![job.transfer_id]);
+        // Room again: the tick sends the grant, the booking refreshed.
+        let _ = from_hub.try_recv();
+        slots.on_tick();
+        assert!(slots.conns[&1].grant_untold.is_empty());
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(granted, "the deferred grant went out on the tick");
+        slots.on_front_file_done(1, job.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // Deferred again, but the booking expires before the tick: the
+        // tick tells the cancel and no grant.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        while from_hub.try_recv().is_ok() {}
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert_eq!(slots.conns[&1].grant_untold, vec![job.transfer_id]);
+        slots.prune_front_fetches(Instant::now() + FRONT_FETCH_FOR + Duration::from_secs(1));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        let _ = from_hub.try_recv();
+        slots.on_tick();
+        assert!(slots.conns[&1].grant_untold.is_empty());
+        let mut granted = false;
+        let mut cancelled = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+            cancelled |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(!granted, "a cancelled booking's grant is dropped");
+        assert!(cancelled, "the cancel was told instead");
+    }
+
     /// An overdue frontend file is cancelled like a rebound one (TASK-112
     /// QA), not forgotten: the job's flag is set, the agent is told
     /// `file_cancel`, the op ends `Unknown`, and a late receipt changes
@@ -30314,6 +30496,7 @@ again"
                 files: false,
                 albums: false,
                 heartbeat: false,
+                file_grant: true,
             },
         )
         .await
@@ -30391,6 +30574,7 @@ again"
             fallback_inbox: None,
             switch: None,
             save_gate: Some(gate.clone()),
+            grant_wait: None,
         };
         tokio::spawn(crate::agent::serve_channel(
             frames_rx,
@@ -30492,6 +30676,22 @@ again"
                 .expect("an agent frame in time")
                 .expect("an agent message")
         }
+
+        /// The agent's `front_file_ready`, handed to the actor (TASK-112
+        /// round 5): when the booking still stands the grant flows back
+        /// through the bridge, else nothing comes.
+        async fn ready(&mut self) -> u64 {
+            let msg = self.agent_frame().await;
+            let AgentMsg::FrontFileReady { transfer_id } = msg else {
+                panic!("expected a file ready, got {msg:?}");
+            };
+            self.slots.on_agent(AgentEvent::Message {
+                conn: 1,
+                received_at: std::time::Instant::now(),
+                msg,
+            });
+            transfer_id
+        }
     }
 
     /// TASK-112 QA round 2, the full-queue variant with a real agent: the
@@ -30546,6 +30746,9 @@ again"
         rig.send_file_frames(second_id, "ok.bin", &second);
         rig.gate.wait_arrived().await;
         rig.gate.open();
+        // The publish waits for the hub's grant (TASK-112 round 5): the
+        // ready is the first agent frame, the receipt follows the grant.
+        assert_eq!(rig.ready().await, second_id);
         // The first receipt is the second file's (never the cancelled
         // one's), and it settles the second op.
         let receipt = rig.agent_frame().await;
@@ -30606,6 +30809,9 @@ again"
         let job = rig.queue.try_recv().expect("a fetch job");
         let second_id = job.transfer_id;
         rig.send_file_frames(second_id, "ok.bin", &second);
+        // The ready precedes the receipt: the publish waits for the grant
+        // (TASK-112 round 5).
+        assert_eq!(rig.ready().await, second_id);
         let receipt = rig.agent_frame().await;
         assert_eq!(
             receipt,
@@ -30621,6 +30827,270 @@ again"
         });
         assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
         // The first file note Claude sees is the second file's.
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 4, B1: the deterministic order the round-4 gates
+    /// could not close — the save ends BEFORE the retry tick, so the agent
+    /// knows nothing: no `file_cancel` delivered, its queue drained. The
+    /// publish-by-grant round trip is what stops it: the agent asks, the
+    /// actor's book no longer holds the transfer (the rebind removed it),
+    /// no grant comes, nothing is published; the successor session's next
+    /// valid file delivers, its ready, receipt and note all first.
+    #[tokio::test]
+    async fn a_cancel_still_untold_at_the_save_end_never_gets_the_grant() {
+        let dir = TempDir::new("slots-front-file-grant-after-save");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The queue fills (the bridge paused); /clear moves the link to B
+        // and the cancel waits in `cancel_untold`.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.fill_queue();
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(rig.slots.conns[&1].cancel_untold, vec![transfer_id]);
+        // The queue drains, but the save ends BEFORE the retry tick: the
+        // agent's own gates see nothing and it asks for the grant.
+        rig.flow.send(true).expect("the bridge listens");
+        let to_agent = rig.slots.conns[&1].to_agent.clone();
+        tokio::time::timeout(WAIT, async {
+            while to_agent.capacity() < to_agent.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queue drained");
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        // The booking is gone: no grant was queued. The tick now delivers
+        // the cancel, which retires the agent's pending grant.
+        assert!(rig.slots.front_fetches.is_empty());
+        rig.slots.on_tick();
+        assert!(rig.slots.conns[&1].cancel_untold.is_empty());
+        rig.read_barrier(97).await;
+        // The successor session's next valid file delivers — its ready is
+        // the next agent frame (a granted publish of the cancelled file
+        // would have put its receipt first), its receipt and note first.
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, second_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 4, B1b: the rebind is processed while the last
+    /// chunk is already at the agent and the `file_cancel` still sits in
+    /// the paused writer — the save ends knowing nothing. The grant is
+    /// refused all the same: the rebind was processed first, and whichever
+    /// the actor processes first wins.
+    #[tokio::test]
+    async fn a_rebind_before_the_ready_never_gets_the_grant() {
+        let dir = TempDir::new("slots-front-file-grant-after-rebind");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The writer pauses with the whole file already at the agent; the
+        // rebind's cancel fits the queue but is not written yet.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(rig.slots.conns[&1].cancel_untold.is_empty());
+        // The save ends knowing nothing and asks; the actor refuses: its
+        // book dropped the transfer when it processed the rebind.
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        assert!(rig.slots.front_fetches.is_empty());
+        // The written cancel retires the pending grant; the next valid
+        // file's ready, receipt and note come first.
+        rig.flow.send(true).expect("the bridge listens");
+        rig.read_barrier(96).await;
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, second_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 round 5: a pending publish grant starves neither the
+    /// receipt of the next transfer nor its cancel — the loop keeps
+    /// serving while it waits, and both stale grants are refused after the
+    /// rebind.
+    #[tokio::test]
+    async fn a_waiting_grant_does_not_starve_the_next_transfer() {
+        let dir = TempDir::new("slots-front-file-grant-starving");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "one.bin", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let first_id = job.transfer_id;
+        rig.send_file_frames(first_id, "one.bin", &bytes);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        // The first file's ready is held here: its grant stays pending.
+        let msg = rig.agent_frame().await;
+        assert_eq!(
+            msg,
+            AgentMsg::FrontFileReady {
+                transfer_id: first_id
+            }
+        );
+        // The second transfer is received and saved while the first waits.
+        let rx2 = act(&mut rig.slots, None, 2, front_file(A, "two.bin", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "two.bin", &bytes);
+        rig.gate.wait_arrived().await;
+        // The rebind cancels both bookings while the second save holds; a
+        // verdict behind the cancels (acked once the link read them, TASK-014)
+        // proves they sit in the agent's event queue.
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(outcome(rx2).await, ActionOutcome::Unknown);
+        rig.read_barrier(95).await;
+        rig.gate.open();
+        // The second save's drain sees its cancel: no ready for it. The
+        // first file's grant is refused too; the third file's ready is the
+        // next agent frame.
+        let third: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx3 = act(&mut rig.slots, None, 3, front_file(B, "three.bin", &third));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let third_id = job.transfer_id;
+        rig.send_file_frames(third_id, "three.bin", &third);
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg,
+        });
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, third_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: third_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx3).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("three.bin"), "{content}");
+    }
+
+    /// TASK-112 round 5, the happy path: save, ready, grant, publish —
+    /// exactly once; the receipt settles the op and no second receipt or
+    /// note of the transfer follows.
+    #[tokio::test]
+    async fn a_saved_frontend_file_publishes_on_the_grant_exactly_once() {
+        let dir = TempDir::new("slots-front-file-grant-happy");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("отчёт.pdf"), "{content}");
+        // A repeated ready of the settled transfer earns no second grant:
+        // the next ready, receipt and note all belong to the second file.
+        rig.slots.on_front_file_ready(1, transfer_id);
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(A, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, second_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
         let note = rig.claude.recv().await;
         let content = note["params"]["content"].as_str().unwrap();
         assert!(content.contains("ok.bin"), "{content}");

@@ -575,6 +575,7 @@ impl Agent {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         agent

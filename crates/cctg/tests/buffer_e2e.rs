@@ -230,6 +230,7 @@ async fn kept_messages_reach_the_resumed_session_over_tcp_once_in_order() {
             files: true,
             heartbeat: true,
             albums: true,
+            file_grant: true,
         }
     );
     let kept: Vec<(String, String)> = got[1..]

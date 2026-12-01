@@ -653,11 +653,13 @@ async fn agent_session(
         cancelled_files: cancelled_files.clone(),
     };
     // This hub takes files from agents (TASK-032), also as albums (TASK-059),
-    // and keeps a heartbeat with those that want one (TASK-049).
+    // keeps a heartbeat with those that want one (TASK-049), and grants the
+    // publish of a saved frontend file (TASK-112).
     let answer = HubMsg::Registered {
         files: true,
         heartbeat: true,
         albums: true,
+        file_grant: true,
     };
     if events.send(registered).await.is_err() || write_hub_msg(&mut write, &answer).await.is_err() {
         return None;
@@ -688,6 +690,7 @@ async fn agent_session(
                         | AgentMsg::FileOffer { .. }
                         | AgentMsg::FileChunk(_)
                         | AgentMsg::FrontFileDone { .. }
+                        | AgentMsg::FrontFileReady { .. }
                         | AgentMsg::SessionAnswer { .. }
                         | AgentMsg::StatusLine { .. }
                         | AgentMsg::SandboxAnswer { .. }),
@@ -1730,6 +1733,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         let Some(AgentEvent::Registered {
@@ -1770,6 +1774,31 @@ mod tests {
         match tokio::time::timeout(WAIT, events.recv()).await.unwrap() {
             Some(AgentEvent::Disconnected { conn: gone }) => assert_eq!(gone, conn),
             other => panic!("expected disconnect, got {other:?}"),
+        }
+    }
+
+    /// A `front_file_ready` is one of the frames the link forwards to the
+    /// actor (TASK-112 round 5; the ingress allowlist drops unlisted
+    /// variants as a repeated handshake).
+    #[tokio::test]
+    async fn a_front_file_ready_reaches_the_actor() {
+        let (addr, mut events, _hub) = agents_hub().await;
+        let mut peer = Peer::connect(addr).await;
+        peer.send(&AgentMsg::Hello { secret: secret() }).await;
+        peer.send(&AgentMsg::Register(register())).await;
+        assert!(matches!(peer.recv().await, Ok(HubMsg::Registered { .. })));
+        let Some(AgentEvent::Registered { conn, .. }) = within(events.recv()).await else {
+            panic!("expected registration");
+        };
+        let ready = AgentMsg::FrontFileReady { transfer_id: 7 };
+        peer.send(&ready).await;
+        match within(events.recv()).await {
+            Some(AgentEvent::Message {
+                conn: from, msg, ..
+            }) => {
+                assert_eq!((from, msg), (conn, ready));
+            }
+            other => panic!("expected the file ready, got {other:?}"),
         }
     }
 
@@ -1854,6 +1883,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         let Some(AgentEvent::Registered { conn, .. }) = within(events.recv()).await else {
@@ -1927,6 +1957,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         let Some(AgentEvent::Registered { to_agent, .. }) = within(events.recv()).await else {
@@ -1946,6 +1977,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
             .await
             .unwrap();
@@ -1955,6 +1987,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         peer.raw(second).await;
@@ -1977,6 +2010,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         let _ = within(events.recv()).await;
@@ -2025,6 +2059,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         assert!(matches!(
@@ -2647,6 +2682,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         assert!(matches!(
@@ -2890,6 +2926,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         assert!(matches!(

@@ -270,6 +270,7 @@ impl Server {
                 | HubMsg::FileStart { .. }
                 | HubMsg::FileChunk(_)
                 | HubMsg::FileCancel { .. }
+                | HubMsg::FrontFilePublish { .. }
                 | HubMsg::FileAnswer { .. }
                 | HubMsg::SandboxSet { .. },
             ) => Vec::new(),
@@ -1001,6 +1002,7 @@ mod tests {
         server.on_link(LinkEvent::Up {
             files: true,
             albums: true,
+            file_grant: false,
         });
         let answer = one(&mut server, call);
         assert!(

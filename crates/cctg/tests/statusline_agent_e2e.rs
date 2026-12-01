@@ -59,6 +59,7 @@ async fn slow_hub(bound: bool) -> (String, mpsc::Receiver<AgentMsg>) {
                     files: false,
                     heartbeat: false,
                     albums: false,
+                    file_grant: false,
                 };
                 wire::write_msg(&mut write, &registered).await.unwrap();
                 if bound {

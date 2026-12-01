@@ -419,10 +419,13 @@ fn spawn_sweep(config: &LinkConfig) {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LinkEvent {
     /// Registered with the hub (again, after a reconnect). `files`: the hub
-    /// takes `file_offer`; `albums`: also album offers ([`HubMsg::Registered`]).
+    /// takes `file_offer`; `albums`: also album offers; `file_grant`: the
+    /// hub grants the publish of a saved frontend file
+    /// ([`HubMsg::Registered`]).
     Up {
         files: bool,
         albums: bool,
+        file_grant: bool,
     },
     /// The link dropped; reconnecting.
     Down,
@@ -470,6 +473,7 @@ async fn run(
                 files,
                 albums,
                 heartbeat,
+                file_grant,
             }) => {
                 attempt = 0;
                 last_error.clear();
@@ -479,7 +483,15 @@ async fn run(
                 replaying.not_before = None;
                 spawn_replay(&config, replay_sessions(&config), &mut replaying);
                 spawn_sweep(&config);
-                if events.send(LinkEvent::Up { files, albums }).await.is_err() {
+                if events
+                    .send(LinkEvent::Up {
+                        files,
+                        albums,
+                        file_grant,
+                    })
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 let heartbeat =
@@ -538,6 +550,7 @@ struct Linked {
     files: bool,
     albums: bool,
     heartbeat: bool,
+    file_grant: bool,
 }
 
 async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
@@ -567,12 +580,14 @@ async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
                 files,
                 albums,
                 heartbeat,
+                file_grant,
             } => Ok(Linked {
                 reader,
                 write,
                 files,
                 albums,
                 heartbeat,
+                file_grant,
             }),
             HubMsg::Rejected { reason } => Err(ConnectError::Rejected(reason)),
             _ => Err(ConnectError::Wire(WireError::Malformed)),
@@ -795,6 +810,10 @@ pub struct Dirs {
     /// (TASK-112 QA); `None` outside the tests that set one.
     #[cfg(test)]
     pub save_gate: Option<Arc<SaveGate>>,
+    /// Test-only shortening of the publish-grant wait (TASK-112);
+    /// `None` keeps [`FILE_GRANT_FOR`].
+    #[cfg(test)]
+    pub grant_wait: Option<Duration>,
 }
 
 /// A test hold between a finished save and its publish (TASK-112 QA): the
@@ -1006,6 +1025,8 @@ pub async fn run_stdio() -> i32 {
         }),
         #[cfg(test)]
         save_gate: None,
+        #[cfg(test)]
+        grant_wait: None,
     };
     let worker = Some(Arc::new(worker));
     let ended = serve_channel(
@@ -1244,6 +1265,17 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
     }
     // What the hub said at the last registration; nothing while it is away.
     let mut hub_files = false;
+    // The hub on line grants the publish of a saved frontend file
+    // (TASK-112 round 5); a hub before that gets the publish on the
+    // agent's own authority, as before.
+    let mut file_grant = false;
+    let grant_wait = FILE_GRANT_FOR;
+    #[cfg(test)]
+    let grant_wait = dirs.grant_wait.unwrap_or(grant_wait);
+    // Saved frontend files whose publish waits for the hub's grant, each
+    // with the end of its wait; the loop keeps serving everything else
+    // meanwhile. Cleared unpublished on `down`.
+    let mut grants: Vec<PendingGrant> = Vec::new();
     let mut inbox: Option<Incoming> = None;
     // Transfers the hub cancelled (a `/clear` rebound the link, TASK-112):
     // their frames are dropped and a finished one is never published.
@@ -1275,6 +1307,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
     };
     loop {
         let deadline = leaving.as_ref().and_then(Leaving::until);
+        let grant_deadline = grants.iter().map(|(_, at, ..)| *at).min();
         let lines = tokio::select! {
             frame = frames.recv(), if frames_open => match frame {
                 Some(Frame::Line(line)) => {
@@ -1320,6 +1353,22 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     }
                     other => leaving = other,
                 }
+                Vec::new()
+            }
+            () = sleep_until(grant_deadline.unwrap_or_else(Instant::now)), if grant_deadline.is_some() => {
+                // A publish grant that did not come in time never comes:
+                // the hub refused it (cancel, rebind, expiry) or the link
+                // is gone. The file stays unpublished; the hub's book ends
+                // the op `Unknown` on its own deadline.
+                let now = Instant::now();
+                grants.retain(|(transfer_id, at, ..)| {
+                    if *at <= now {
+                        info!(transfer_id, "no publish grant in time; the file is not published");
+                        false
+                    } else {
+                        true
+                    }
+                });
                 Vec::new()
             }
             fetched = async {
@@ -1386,6 +1435,31 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     {
                         info!("a cancelled file from the hub not published");
                         Vec::new()
+                    }
+                    // Publish-by-grant (TASK-112 round 5): a hub that
+                    // grants decides against its own book of rebinds,
+                    // cancels and expiries; nothing is published without
+                    // its `front_file_publish`.
+                    Ok((transfer_id, (inbound, receipt @ Some(_))))
+                        if file_grant && outbox.is_some() =>
+                    {
+                        let outbox = outbox.as_ref().expect("checked");
+                        if outbox
+                            .send(AgentMsg::FrontFileReady { transfer_id })
+                            .await
+                            .is_err()
+                        {
+                            debug!("hub link closed before the file ready; the file is not published");
+                            Vec::new()
+                        } else {
+                            grants.push((
+                                transfer_id,
+                                Instant::now() + grant_wait,
+                                inbound,
+                                receipt.expect("checked"),
+                            ));
+                            Vec::new()
+                        }
                     }
                     Ok((_, (inbound, receipt))) => {
                         // The receipt of a frontend's file goes first: the
@@ -1609,8 +1683,13 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                 Some(LinkEvent::Message(HubMsg::FileCancel { transfer_id })) => {
                     // The transfer's session generation ended (a `/clear`,
                     // TASK-112): frames still on the way are dropped, a save
-                    // already running is not published.
+                    // already running is not published, a publish already
+                    // waiting for its grant never happens.
                     cancelled.insert(transfer_id);
+                    if let Some(at) = grants.iter().position(|(id, ..)| *id == transfer_id) {
+                        grants.remove(at);
+                        info!("a cancelled file from the hub not published");
+                    }
                     if inbox
                         .as_ref()
                         .is_some_and(|incoming| incoming.transfer_id == transfer_id)
@@ -1619,6 +1698,29 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                         info!("a cancelled file from the hub dropped");
                     }
                     Vec::new()
+                }
+                Some(LinkEvent::Message(HubMsg::FrontFilePublish { transfer_id })) => {
+                    // The hub's publish grant (TASK-112 round 5): the
+                    // transfer's binding was current when the hub processed
+                    // the ready, and this grant is ordered before any later
+                    // `bound` of a rebind on the same link.
+                    match grants.iter().position(|(id, ..)| *id == transfer_id) {
+                        Some(at) => {
+                            let (_, _, inbound, receipt) = grants.remove(at);
+                            // The receipt of a frontend's file goes first:
+                            // the hub's action waits for it (TASK-112).
+                            if let Some(outbox) = &outbox
+                                && outbox.send(receipt).await.is_err()
+                            {
+                                debug!("hub link closed before the file receipt");
+                            }
+                            server.on_link(LinkEvent::Message(inbound))
+                        }
+                        None => {
+                            debug!("publish grant of a transfer not waited for; dropped");
+                            Vec::new()
+                        }
+                    }
                 }
                 Some(LinkEvent::Message(HubMsg::FileChunk(chunk))) => {
                     match receive(&mut inbox, &chunk) {
@@ -1629,16 +1731,24 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                         None => Vec::new(),
                     }
                 }
-                Some(event @ LinkEvent::Up { files, albums }) => {
+                Some(event @ LinkEvent::Up { files, albums, file_grant: grant }) => {
                     hub_files = files;
+                    file_grant = grant;
                     hub_albums.send_replace(files && albums);
                     server.on_link(event)
                 }
                 Some(LinkEvent::Down) => {
                     // A transfer of either way ends with its link.
                     hub_files = false;
+                    file_grant = false;
                     hub_albums.send_replace(false);
                     cancelled.clear();
+                    if !grants.is_empty() {
+                        // No grant can arrive over a dead link; the hub ends
+                        // the ops `Unknown` on its own deadline.
+                        info!("hub link lost; unpublished frontend files stay unpublished");
+                        grants.clear();
+                    }
                     if inbox.take().is_some() {
                         info!("hub link lost; the unfinished file from the topic is dropped");
                     }
@@ -1845,6 +1955,17 @@ fn receive(inbox: &mut Option<Incoming>, chunk: &FileChunk) -> Option<Incoming> 
 /// the publish, TASK-112), the message for Claude and the frontend's
 /// receipt.
 type Saved = (u64, (HubMsg, Option<AgentMsg>));
+
+/// How long a saved frontend file waits for the hub's publish grant
+/// (TASK-112 round 5). The hub's own receipt deadline is longer, so its
+/// expiry never outruns this wait; a grant that cannot come (a hub that
+/// cancelled the transfer, a lost link) ends unpublished here.
+const FILE_GRANT_FOR: Duration = Duration::from_secs(15);
+
+/// A saved frontend file whose publish waits for the hub's grant: the
+/// transfer id, the end of the wait, the message for Claude and the
+/// receipt.
+type PendingGrant = (u64, Instant, HubMsg, AgentMsg);
 
 /// Spawns [`deliver`] off the loop, carrying the transfer id so the
 /// publish drops a transfer the hub cancelled while it saved (TASK-112).
@@ -2941,7 +3062,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: true,
-                albums: true
+                albums: true,
+                file_grant: true
             }
         );
         let (got, to_agent) = registered(&mut hub_rx).await;
@@ -2951,6 +3073,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: true,
+                file_grant: false,
             })
             .await
             .unwrap();
@@ -2960,6 +3083,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: true,
+                file_grant: false,
             })
         );
 
@@ -3415,6 +3539,7 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                file_grant: false,
             },
         )
         .await
@@ -3423,7 +3548,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
 
@@ -3515,6 +3641,7 @@ mod tests {
             files: false,
             heartbeat,
             albums: false,
+            file_grant: false,
         };
         wire::write_msg(&mut write, &registered).await.unwrap();
         (reader, write)
@@ -3538,7 +3665,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
         // The agent pings the quiet hub.
@@ -3557,7 +3685,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
     }
@@ -3578,7 +3707,8 @@ mod tests {
                 next(&mut events).await,
                 LinkEvent::Up {
                     files: false,
-                    albums: false
+                    albums: false,
+                    file_grant: false
                 }
             );
             let mut line = Vec::new();
@@ -3612,7 +3742,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: true,
-                albums: true
+                albums: true,
+                file_grant: true
             }
         );
 
@@ -3802,6 +3933,7 @@ mod tests {
             fallback_inbox: None,
             switch: None,
             save_gate: None,
+            grant_wait: None,
         };
         tokio::spawn(serve_channel(
             frames_rx, ours, hub, events, dirs, None, None,
@@ -3975,7 +4107,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
         wire::write_msg(&mut write, &verdict(Some(7)))
@@ -3997,7 +4130,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
         wire::write_msg(&mut write, &verdict(Some(7)))
@@ -4526,6 +4660,7 @@ mod tests {
                 files: false,
                 albums: false,
                 heartbeat: false,
+                file_grant: false,
             },
         )
         .await
@@ -4965,6 +5100,17 @@ mod tests {
         files: bool,
         albums: bool,
     ) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
+        raw_hub_full(listener, files, albums, false).await
+    }
+
+    /// A raw hub that says whether it takes files and whether it grants the
+    /// publish of a saved frontend file (TASK-112 round 5).
+    async fn raw_hub_full(
+        listener: &TcpListener,
+        files: bool,
+        albums: bool,
+        file_grant: bool,
+    ) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
         let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
             .await
             .expect("agent connects")
@@ -4982,6 +5128,7 @@ mod tests {
                 files,
                 albums,
                 heartbeat: false,
+                file_grant,
             },
         )
         .await
@@ -4992,16 +5139,18 @@ mod tests {
     /// Claude Code with the channel initialized, over a link to `addr`,
     /// keeping files in `work`.
     async fn claude_in(addr: SocketAddr, work: &Path) -> Claude {
-        claude_in_folder(addr, work, None, None).await
+        claude_in_folder(addr, work, None, None, None).await
     }
 
     /// [`claude_in`] with the sandbox guard `sandbox` and, for the cancel
-    /// race tests (TASK-112 QA), a save gate.
+    /// race tests (TASK-112 QA), a save gate; `grant_wait` shortens the
+    /// publish-grant wait of the grant tests (TASK-112 round 5).
     async fn claude_in_folder(
         addr: SocketAddr,
         work: &Path,
         sandbox: Option<Guard>,
         save_gate: Option<Arc<SaveGate>>,
+        grant_wait: Option<Duration>,
     ) -> Claude {
         let backoff = Backoff {
             initial: Duration::from_millis(10),
@@ -5018,6 +5167,7 @@ mod tests {
             fallback_inbox: None,
             switch: None,
             save_gate,
+            grant_wait,
         };
         tokio::spawn(serve_channel(
             frames_rx,
@@ -5251,6 +5401,7 @@ mod tests {
             dir.path(),
             None,
             Some(gate.clone()),
+            None,
         )
         .await;
         let (mut reader, mut write) = raw_hub(&listener).await;
@@ -5336,6 +5487,7 @@ mod tests {
             dir.path(),
             None,
             Some(gate.clone()),
+            None,
         )
         .await;
         let (reader, mut write) = raw_hub(&listener).await;
@@ -5427,6 +5579,208 @@ mod tests {
         let note = claude.recv().await;
         let content = note["params"]["content"].as_str().unwrap();
         assert!(content.contains("third.bin"), "{content}");
+    }
+
+    /// TASK-112 round 5, the happy path over the wire: a hub that grants
+    /// gets the `front_file_ready` first; the receipt and Claude's note
+    /// come only after its `front_file_publish`, exactly once.
+    #[tokio::test]
+    async fn a_saved_front_file_publishes_only_on_the_hubs_grant() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-grant-happy");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in(listener.local_addr().unwrap(), dir.path()).await;
+        let (mut reader, mut write) = raw_hub_full(&listener, false, false, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        wire::write_msg(&mut write, &front_start(2, "отчёт.pdf"))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        // The ready comes first; nothing is published before the grant.
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 2 }
+        );
+        wire::write_msg(&mut write, &HubMsg::FrontFilePublish { transfer_id: 2 })
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileDone {
+                transfer_id: 2,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("отчёт.pdf"), "{content}");
+        // Exactly once: the next note is the settle inbound, and the next
+        // agent line the second file's ready — no repeated receipt.
+        settle(&mut claude, &mut write).await;
+        wire::write_msg(&mut write, &front_start(3, "ok.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 3 }
+        );
+    }
+
+    /// TASK-112 round 5: a grant that comes after the wait is over is
+    /// dropped — the file stays unpublished; the loop served everything
+    /// else meanwhile and the next granted file publishes.
+    #[tokio::test]
+    async fn a_late_grant_is_dropped_and_the_file_stays_unpublished() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-grant-late");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            dir.path(),
+            None,
+            None,
+            Some(Duration::from_millis(100)),
+        )
+        .await;
+        let (mut reader, mut write) = raw_hub_full(&listener, false, false, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        wire::write_msg(&mut write, &front_start(2, "late.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 2 }
+        );
+        // The wait runs out; the grant after it is dropped.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        wire::write_msg(&mut write, &HubMsg::FrontFilePublish { transfer_id: 2 })
+            .await
+            .unwrap();
+        settle(&mut claude, &mut write).await;
+        // The next granted file publishes; its ready and receipt are the
+        // next agent lines, its note the next after the settle one.
+        wire::write_msg(&mut write, &front_start(3, "ok.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 3 }
+        );
+        wire::write_msg(&mut write, &HubMsg::FrontFilePublish { transfer_id: 3 })
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileDone {
+                transfer_id: 3,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 4, B1c: the link dies after the ready went out but
+    /// before any grant could come. The reconnect publishes nothing of the
+    /// old transfer — no receipt over the new link, no note — while a fresh
+    /// granted file still delivers.
+    #[tokio::test]
+    async fn a_link_loss_before_the_grant_never_publishes() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-grant-relink");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in(listener.local_addr().unwrap(), dir.path()).await;
+        let (mut reader, mut write) = raw_hub_full(&listener, false, false, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        wire::write_msg(&mut write, &front_start(1, "first.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(1, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 1 }
+        );
+        // The link dies before the grant; the agent reconnects.
+        drop(write);
+        drop(reader);
+        let (mut reader, mut write) = raw_hub_full(&listener, false, false, true).await;
+        // Nothing of the old transfer comes over the new link: the next
+        // note is the settle inbound, the next agent line the new file's
+        // ready — a stale receipt would precede it.
+        settle(&mut claude, &mut write).await;
+        wire::write_msg(&mut write, &front_start(2, "second.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 2 }
+        );
+        wire::write_msg(&mut write, &HubMsg::FrontFilePublish { transfer_id: 2 })
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileDone {
+                transfer_id: 2,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("second.bin"), "{content}");
     }
 
     #[tokio::test]
@@ -5595,8 +5949,14 @@ mod tests {
             root: root.clone(),
             marks_file: None,
         };
-        let mut claude =
-            claude_in_folder(listener.local_addr().unwrap(), &root, Some(guard), None).await;
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            &root,
+            Some(guard),
+            None,
+            None,
+        )
+        .await;
         let (mut reader, mut write) = raw_hub_files(&listener, true, false).await;
         settle(&mut claude, &mut write).await;
         let call = |id: u32, path: &str| {
@@ -5652,8 +6012,14 @@ mod tests {
             root: root.clone(),
             marks_file: None,
         };
-        let mut claude =
-            claude_in_folder(listener.local_addr().unwrap(), &root, Some(guard), None).await;
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            &root,
+            Some(guard),
+            None,
+            None,
+        )
+        .await;
         let (_reader, mut write) = raw_hub(&listener).await;
         wire::write_msg(&mut write, &file_start(1, "x.png", 0))
             .await

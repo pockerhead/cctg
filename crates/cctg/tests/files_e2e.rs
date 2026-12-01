@@ -755,6 +755,7 @@ async fn files_go_both_ways_and_never_reach_the_logs() {
             files: true,
             heartbeat: true,
             albums: true,
+            file_grant: true,
         }
     );
     // `registered` goes out before the actor binds the agent. A topic
