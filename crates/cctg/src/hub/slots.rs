@@ -2182,6 +2182,9 @@ struct Conn {
     status_lines: bool,
     /// Its last `bound` found the queue full; told again on a tick.
     untold: bool,
+    /// `file_cancel`s that found the queue full; told again on a tick
+    /// (TASK-112).
+    cancel_untold: Vec<u64>,
     /// It is leaving after an update answer: bound to nothing, never
     /// rebound by its claude pid.
     leaving: bool,
@@ -3193,7 +3196,11 @@ impl Slots {
         } else {
             deadline.min(now + BODY_RETRY_CHECK)
         };
-        let deadline = if self.conns.values().any(|bound| bound.untold) {
+        let deadline = if self
+            .conns
+            .values()
+            .any(|bound| bound.untold || !bound.cancel_untold.is_empty())
+        {
             deadline.min(now + BOUND_RETRY)
         } else {
             deadline
@@ -3309,6 +3316,7 @@ impl Slots {
                         session_reads: register.session_reads,
                         status_lines: register.status_lines,
                         untold: false,
+                        cancel_untold: Vec::new(),
                         leaving: false,
                         private_place: register.private_place,
                         enrolled: register.enrolled,
@@ -11899,8 +11907,9 @@ impl Slots {
     /// The agent link `conn` moved from session `old` to a successor
     /// (`/clear`, TASK-112): frontend files accepted for `old` must not
     /// reach the successor. A queued job is cancelled before its first
-    /// frame (its late outcome finds no book entry); one already handed to
-    /// the agent cannot be recalled, so its op ends `Unknown` — never
+    /// frame; frames already on the wire and a save already running are
+    /// caught on the receiving side — the agent is told `file_cancel` and
+    /// drops the transfer, published or not; the op ends `Unknown`, never
     /// `Accepted` off the successor's receipt.
     fn cancel_front_fetches(&mut self, conn: u64, old: &str) {
         let stale: Vec<u64> = self
@@ -11919,7 +11928,26 @@ impl Slots {
                 session = short(old),
                 "frontend file of the previous session generation cancelled"
             );
+            self.tell_file_cancel(conn, transfer_id);
             self.complete_action(&fetch.frontend, fetch.op, ActionOutcome::Unknown);
+        }
+    }
+
+    /// Tells the agent a frontend file of a rebound link is cancelled
+    /// (TASK-112): frames of it still on the way are dropped and a finished
+    /// transfer is not published. A full queue is told again on a tick
+    /// ([`BOUND_RETRY`]), like `bound`.
+    fn tell_file_cancel(&mut self, conn: u64, transfer_id: u64) {
+        let Some(bound) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        match bound.to_agent.try_send(HubMsg::FileCancel { transfer_id }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                debug!(conn, "agent queue full; the file cancel is told later");
+                bound.cancel_untold.push(transfer_id);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 
@@ -16746,6 +16774,18 @@ impl Slots {
             .collect();
         for conn in untold {
             self.tell_bound(conn);
+        }
+        let untold_cancels: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, bound)| !bound.cancel_untold.is_empty())
+            .map(|(conn, _)| *conn)
+            .collect();
+        for conn in untold_cancels {
+            let ids = std::mem::take(&mut self.conns.get_mut(&conn).expect("listed").cancel_untold);
+            for transfer_id in ids {
+                self.tell_file_cancel(conn, transfer_id);
+            }
         }
     }
 
@@ -30033,6 +30073,72 @@ again"
         // The cancelled job's outcome and a late receipt change nothing.
         slots.on_fetched(job.slot, job.transfer_id, Fetched::LinkClosed);
         slots.on_front_file_done(1, job.transfer_id, true);
+    }
+
+    /// The rebind tells the agent `file_cancel` (TASK-112 QA): frames of
+    /// the transfer already on the wire and a save already running are
+    /// dropped on the receiving side, not only the queued job stopped.
+    #[tokio::test]
+    async fn a_rebound_link_tells_the_agent_to_cancel_the_transfer() {
+        let dir = TempDir::new("slots-front-file-cancel");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        let mut told = None;
+        while let Ok(msg) = from_hub.try_recv() {
+            if matches!(msg, HubMsg::FileCancel { .. }) {
+                told = Some(msg);
+            }
+        }
+        assert_eq!(
+            told,
+            Some(HubMsg::FileCancel {
+                transfer_id: job.transfer_id
+            }),
+            "the agent is told to drop the transfer"
+        );
+    }
+
+    /// A full agent queue does not lose the `file_cancel` (TASK-112): it
+    /// waits in `cancel_untold` and a tick tells it once there is room.
+    #[tokio::test]
+    async fn a_file_cancel_waits_for_a_full_agent_queue() {
+        let dir = TempDir::new("slots-front-file-cancel-full");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        // The agent's queue is full when the rebind comes.
+        while from_hub.try_recv().is_ok() {}
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(slots.conns[&1].cancel_untold, vec![job.transfer_id]);
+        // A tick tells it once there is room.
+        let _ = from_hub.try_recv();
+        slots.on_tick();
+        assert!(slots.conns[&1].cancel_untold.is_empty());
+        let mut saw = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            saw |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(saw, "the cancel was told on the tick");
     }
 
     // ---- TASK-112: interrupt from a frontend ----

@@ -269,6 +269,7 @@ impl Server {
                 | HubMsg::Released { .. }
                 | HubMsg::FileStart { .. }
                 | HubMsg::FileChunk(_)
+                | HubMsg::FileCancel { .. }
                 | HubMsg::FileAnswer { .. }
                 | HubMsg::SandboxSet { .. },
             ) => Vec::new(),

@@ -1210,10 +1210,13 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
     // What the hub said at the last registration; nothing while it is away.
     let mut hub_files = false;
     let mut inbox: Option<Incoming> = None;
+    // Transfers the hub cancelled (a `/clear` rebound the link, TASK-112):
+    // their frames are dropped and a finished one is never published.
+    let mut cancelled: std::collections::HashSet<u64> = std::collections::HashSet::new();
     // A complete file from the topic being written to disk, off the loop:
     // hub events wait until its message went to Claude, so the ones after it
     // stay after it; Claude Code's lines are answered meanwhile.
-    let mut saving: Option<tokio::task::JoinHandle<(HubMsg, Option<AgentMsg>)>> = None;
+    let mut saving: Option<tokio::task::JoinHandle<Saved>> = None;
     let mut leaving: Option<Leaving> = None;
     // The hub's release being downloaded for an `update` (TASK-050).
     let mut downloading: Option<(u64, Download, Arc<download::Gate>)> = None;
@@ -1318,7 +1321,14 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
             }, if saving.is_some() => {
                 saving = None;
                 match saved {
-                    Ok((inbound, receipt)) => {
+                    // A transfer the hub cancelled while it saved (a
+                    // `/clear` rebound the link, TASK-112) is not
+                    // published: neither the note to Claude nor the receipt.
+                    Ok((transfer_id, _)) if cancelled.contains(&transfer_id) => {
+                        info!("a cancelled file from the hub not published");
+                        Vec::new()
+                    }
+                    Ok((_, (inbound, receipt))) => {
                         // The receipt of a frontend's file goes first: the
                         // hub's action waits for it (TASK-112).
                         if let (Some(outbox), Some(receipt)) = (&outbox, receipt)
@@ -1508,7 +1518,12 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     // one (the hub's one fetch queue never interleaves two
                     // transfers on this link, TASK-112).
                     let limit = if front { files::MAX_FRONT_FILE } else { files::MAX_DOWNLOAD };
-                    if size > limit {
+                    if cancelled.contains(&transfer_id) {
+                        // The cancel overtook the start (the hub sent it
+                        // while the fetch was still reading the file).
+                        debug!("start of a cancelled file from the hub; dropped");
+                        Vec::new()
+                    } else if size > limit {
                         warn!(size, front, "file from the hub over the limit; dropped");
                         inbox = None;
                         Vec::new()
@@ -1524,7 +1539,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                         };
                         if incoming.assembly.is_complete() {
                             inbox = None;
-                            saving = Some(tokio::spawn(deliver(incoming, dirs.work.clone(), dirs.fallback_inbox.clone(), dirs.sandbox.clone())));
+                            saving = Some(spawn_deliver(incoming, &dirs));
                             Vec::new()
                         } else {
                             inbox = Some(incoming);
@@ -1532,10 +1547,24 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                         }
                     }
                 }
+                Some(LinkEvent::Message(HubMsg::FileCancel { transfer_id })) => {
+                    // The transfer's session generation ended (a `/clear`,
+                    // TASK-112): frames still on the way are dropped, a save
+                    // already running is not published.
+                    cancelled.insert(transfer_id);
+                    if inbox
+                        .as_ref()
+                        .is_some_and(|incoming| incoming.transfer_id == transfer_id)
+                    {
+                        inbox = None;
+                        info!("a cancelled file from the hub dropped");
+                    }
+                    Vec::new()
+                }
                 Some(LinkEvent::Message(HubMsg::FileChunk(chunk))) => {
                     match receive(&mut inbox, &chunk) {
                         Some(incoming) => {
-                            saving = Some(tokio::spawn(deliver(incoming, dirs.work.clone(), dirs.fallback_inbox.clone(), dirs.sandbox.clone())));
+                            saving = Some(spawn_deliver(incoming, &dirs));
                             Vec::new()
                         }
                         None => Vec::new(),
@@ -1550,6 +1579,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     // A transfer of either way ends with its link.
                     hub_files = false;
                     hub_albums.send_replace(false);
+                    cancelled.clear();
                     if inbox.take().is_some() {
                         info!("hub link lost; the unfinished file from the topic is dropped");
                     }
@@ -1750,6 +1780,26 @@ fn receive(inbox: &mut Option<Incoming>, chunk: &FileChunk) -> Option<Incoming> 
             None
         }
     }
+}
+
+/// A finished [`deliver`]: the transfer id (a cancel while it saved drops
+/// the publish, TASK-112), the message for Claude and the frontend's
+/// receipt.
+type Saved = (u64, (HubMsg, Option<AgentMsg>));
+
+/// Spawns [`deliver`] off the loop, carrying the transfer id so the
+/// publish drops a transfer the hub cancelled while it saved (TASK-112).
+fn spawn_deliver(incoming: Incoming, dirs: &Dirs) -> tokio::task::JoinHandle<Saved> {
+    let transfer_id = incoming.transfer_id;
+    let work = dirs.work.clone();
+    let fallback = dirs.fallback_inbox.clone();
+    let sandbox = dirs.sandbox.clone();
+    tokio::spawn(async move {
+        (
+            transfer_id,
+            deliver(incoming, work, fallback, sandbox).await,
+        )
+    })
 }
 
 /// Saves a complete file from the topic and makes the message Claude reads:
@@ -5021,6 +5071,79 @@ mod tests {
         };
         assert!(content.contains("could not be saved"), "{content}");
         assert!(!meta.contains_key("file_path"));
+    }
+
+    /// TASK-112 QA: a frontend file whose transfer the hub cancels (a
+    /// `/clear` rebound the link) is never published — no note to Claude,
+    /// no receipt — neither when the cancel lands between its chunks nor
+    /// when it overtakes the start.
+    #[tokio::test]
+    async fn a_cancelled_front_file_is_never_published() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-cancel");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in(listener.local_addr().unwrap(), dir.path()).await;
+        let (mut reader, mut write) = raw_hub(&listener).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        // Transfer 2: the cancel lands between its chunks.
+        wire::write_msg(&mut write, &front_start(2, "cancelled.bin"))
+            .await
+            .unwrap();
+        let mut pieces = files::chunks(2, &bytes);
+        wire::write_msg(&mut write, &HubMsg::FileChunk(pieces.next().unwrap()))
+            .await
+            .unwrap();
+        wire::write_msg(&mut write, &HubMsg::FileCancel { transfer_id: 2 })
+            .await
+            .unwrap();
+        for piece in pieces {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        // Transfer 4: the cancel overtakes the start.
+        wire::write_msg(&mut write, &HubMsg::FileCancel { transfer_id: 4 })
+            .await
+            .unwrap();
+        wire::write_msg(&mut write, &front_start(4, "late.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(4, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        // Neither note reached Claude: the next one is the settle inbound.
+        settle(&mut claude, &mut write).await;
+        // A whole, never cancelled transfer still works; its receipt is the
+        // first the hub reads.
+        wire::write_msg(&mut write, &front_start(3, "отчёт.pdf"))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 3,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("отчёт.pdf"), "{content}");
     }
 
     #[tokio::test]

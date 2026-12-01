@@ -864,6 +864,14 @@ pub enum HubMsg {
     },
     /// Bytes of the file of a `file_start` ([`FileChunk`]).
     FileChunk(FileChunk),
+    /// Sent only to an agent that registered with `front_files`: the
+    /// frontend file of `transfer_id` is cancelled — its session generation
+    /// ended while the transfer was on the way (a `/clear`, TASK-112).
+    /// Frames of it still coming are dropped and a finished one is not
+    /// published to Claude.
+    FileCancel {
+        transfer_id: u64,
+    },
     /// The answer to a `file_offer`; `accepted` comes first, then `sent`
     /// or `failed` once Telegram answered.
     FileAnswer {
@@ -917,6 +925,7 @@ impl Kinds for HubMsg {
         "released",
         "file_start",
         "file_chunk",
+        "file_cancel",
         "file_answer",
         "session_read",
         "ping",
@@ -1845,6 +1854,7 @@ mod tests {
                 offset: 0,
                 data: "AAEC".into(),
             }),
+            HubMsg::FileCancel { transfer_id: 4 },
             HubMsg::FileAnswer {
                 transfer_id: 4,
                 outcome: FileOutcome::Accepted,

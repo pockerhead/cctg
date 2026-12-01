@@ -2382,6 +2382,41 @@ fn a_rejected_page_never_confirms_an_echo() {
     assert_eq!(core.echoes(ID)[0].state, EchoState::Delivered);
 }
 
+/// Only an item that REMAINS in the feed confirms (TASK-112 QA): an
+/// overlapping page whose record the merge deduplicates against an older
+/// copy without the token leaves the echo unconfirmed — the token never
+/// became a visible row.
+#[test]
+fn an_echo_is_confirmed_only_by_an_item_that_stayed_in_the_feed() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("hi", "aaaa00000000dd01"), 0, 0);
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    // The feed already holds the record WITHOUT the token.
+    live_page(&mut core, 0, 1, vec![echo_message(0, None)]);
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Sent);
+    // An overlapping page brings the same record WITH the token: the merge
+    // keeps the old item, so nothing confirms.
+    live_page(
+        &mut core,
+        0,
+        2,
+        vec![echo_message(0, Some("aaaa00000000dd01"))],
+    );
+    assert_eq!(
+        core.echoes(ID)[0].state,
+        EchoState::Sent,
+        "a deduplicated item confirms nothing"
+    );
+    // A page whose item really stays does.
+    live_page(
+        &mut core,
+        1,
+        2,
+        vec![echo_message(1, Some("aaaa00000000dd01"))],
+    );
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Delivered);
+}
+
 /// A full outbox of only unsettled entries refuses a new action instead of
 /// evicting one that still owes its timeout, its late ack and its echo
 /// (TASK-112).

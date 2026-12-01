@@ -202,14 +202,21 @@ impl Feed {
     }
 }
 
-/// The echo tokens of `items` as `(root session, token)` pairs (TASK-112);
-/// a child feed (`root` false) confirms nothing.
-fn echo_tokens(root: bool, session: &str, items: &[Item]) -> Vec<(String, String)> {
+/// The echo tokens of the page items the feed KEPT, as `(root session,
+/// token)` pairs (TASK-112); a child feed (`root` false) confirms nothing.
+/// Looked up after the insert: an item the merge deduplicated (an older
+/// copy of the record stays) or the trim evicted confirms nothing.
+fn surviving_echo_tokens(
+    feed: &Feed,
+    root: bool,
+    session: &str,
+    keys: &[(u64, u32)],
+) -> Vec<(String, String)> {
     if !root {
         return Vec::new();
     }
-    items
-        .iter()
+    keys.iter()
+        .filter_map(|key| feed.items.get(key))
         .filter_map(|item| match &item.body {
             ItemBody::UserMessage {
                 echo: Some(token), ..
@@ -605,8 +612,13 @@ impl Feeds {
         }
         feed.missing = page.missing;
         feed.success(work);
-        let tokens = echo_tokens(key.agent.is_none(), &key.session, &page.items);
+        let keys: Vec<(u64, u32)> = page
+            .items
+            .iter()
+            .map(|item| (item.offset, item.index))
+            .collect();
         feed.insert(page.items);
+        let tokens = surviving_echo_tokens(feed, key.agent.is_none(), &key.session, &keys);
         (Vec::new(), tokens)
     }
 
@@ -641,9 +653,13 @@ impl Feeds {
         feed.missing = page.missing;
         page.items.retain(|item| item.offset >= feed.low);
         feed.success(Work::Watch);
-        let tokens = echo_tokens(true, &session, &page.items);
+        let keys: Vec<(u64, u32)> = page
+            .items
+            .iter()
+            .map(|item| (item.offset, item.index))
+            .collect();
         feed.insert(page.items);
-        tokens
+        surviving_echo_tokens(feed, true, &session, &keys)
     }
 
     pub(crate) fn failed(

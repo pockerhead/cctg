@@ -39,6 +39,10 @@ pub fn label(local: OffsetDateTime, now: OffsetDateTime) -> String {
 fn local_offset_at(at: OffsetDateTime) -> time::UtcOffset {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    // SYSTEMTIME takes UTC: an RFC 3339 `at` carrying its own offset must
+    // be normalized first, or its offset-local fields are passed as UTC and
+    // the zone's offset is applied on top of the record's one (TASK-112).
+    let at = at.to_offset(time::UtcOffset::UTC);
     let utc = SYSTEMTIME {
         wYear: at.year() as u16,
         wMonth: u8::from(at.month()) as u16,
@@ -135,6 +139,25 @@ mod tests {
         assert_eq!(
             label(shifted("2026-07-01T22:30:00Z", july), now),
             "02.07 00:30"
+        );
+    }
+
+    /// The same moment spelled with a non-zero RFC 3339 offset labels
+    /// exactly like its UTC spelling (TASK-112 QA): the Windows branch
+    /// filled the UTC `SYSTEMTIME` from the offset-local fields and
+    /// shifted the record twice. Zone-independent: both spellings must
+    /// get one offset and one label on any machine.
+    #[test]
+    fn an_offset_spelling_labels_like_its_utc_spelling() {
+        let utc = at("2026-07-01T22:30:00Z");
+        let offset = at("2026-07-02T00:30:00+02:00");
+        assert_eq!(utc.unix_timestamp(), offset.unix_timestamp());
+        assert_eq!(local_offset_at(utc), local_offset_at(offset));
+        let now = at("2026-12-15T10:00:00Z");
+        let now_local = now.to_offset(local_offset_at(now));
+        assert_eq!(
+            label(utc.to_offset(local_offset_at(utc)), now_local),
+            label(offset.to_offset(local_offset_at(offset)), now_local),
         );
     }
 }
