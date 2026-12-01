@@ -281,6 +281,7 @@ fn asking_hub() -> String {
                 files: false,
                 albums: false,
                 heartbeat: false,
+                file_grant: false,
             };
             let ask = HubMsg::SessionRead {
                 read_id: 1,

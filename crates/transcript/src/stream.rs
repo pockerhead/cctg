@@ -412,6 +412,30 @@ fn channel_message(text: &str) -> Option<(ChannelPlace, i64)> {
     Some((place, id.parse().ok()?))
 }
 
+/// The validated `echo_id` of a frontend channel tag (TASK-112), under the
+/// same checks as [`frontend_channel`]: source cctg, origin frontend, no
+/// `message_id`. The token is `[a-z0-9]{1,32}`; anything else is no token.
+/// Shares the one tag parser with [`frontend_channel`] so the two never
+/// drift.
+pub(crate) fn frontend_echo(text: &str) -> Option<&str> {
+    if channel_attribute(text, "source")? != SOURCE {
+        return None;
+    }
+    if channel_attribute(text, "origin")? != "frontend" {
+        return None;
+    }
+    if channel_attribute(text, "message_id").is_some() {
+        return None;
+    }
+    let echo = channel_attribute(text, "echo_id")?;
+    (!echo.is_empty()
+        && echo.len() <= 32
+        && echo
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()))
+    .then_some(echo)
+}
+
 /// The value of attribute `name` of the `<channel ...>` tag that starts
 /// `text`. Only the opening tag is read: the message body can hold anything.
 fn channel_attribute<'a>(text: &'a str, name: &str) -> Option<&'a str> {

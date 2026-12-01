@@ -18,15 +18,25 @@ pub enum Detail {
 pub enum Row {
     Prompt {
         text: String,
+        at: Option<String>,
     },
     Service {
         text: String,
+        at: Option<String>,
     },
     Answer {
         text: String,
+        at: Option<String>,
     },
     Text {
         text: String,
+        at: Option<String>,
+    },
+    /// The model's thinking (TASK-112), cut like a tool result: rendered
+    /// dimmed, never a wall of text.
+    Thought {
+        text: String,
+        at: Option<String>,
     },
     Call {
         id: String,
@@ -36,12 +46,14 @@ pub enum Row {
         diffs: Vec<Diff>,
         child: Option<String>,
         cut: bool,
+        at: Option<String>,
     },
     Result {
         id: String,
         line: String,
         failed: bool,
         cut: bool,
+        at: Option<String>,
     },
     InProgress,
 }
@@ -87,27 +99,51 @@ fn project_rows<T>(items: &[Item], detail: Detail, wrap: impl Fn(Row, RowId) -> 
             ItemBody::UserMessage {
                 text,
                 origin: Origin::Shell,
+                ..
             } => full.then(|| Row::Service {
                 text: format!("! {text}"),
+                at: item.at.clone(),
             }),
             ItemBody::UserMessage { text, .. } => {
                 finished = false;
-                Some(Row::Prompt { text: text.clone() })
+                Some(Row::Prompt {
+                    text: text.clone(),
+                    at: item.at.clone(),
+                })
             }
             ItemBody::Notice {
                 kind: NoticeKind::Interrupted,
                 text,
             } => {
                 finished = true;
-                Some(Row::Prompt { text: text.clone() })
+                Some(Row::Prompt {
+                    text: text.clone(),
+                    at: item.at.clone(),
+                })
             }
-            ItemBody::Notice { text, .. } => full.then(|| Row::Service { text: text.clone() }),
+            // TASK-112: a local command's output, a compaction note and
+            // the other service records show in the brief view too, cut to
+            // one line like a tool result; the full view keeps them whole.
+            ItemBody::Notice { text, .. } => Some(Row::Service {
+                text: if full {
+                    text.clone()
+                } else {
+                    truncate(text.trim(), RESULT_CHARS)
+                },
+                at: item.at.clone(),
+            }),
             ItemBody::AgentText { text, answer } => {
                 finished = answer.unwrap_or(!tool_after);
                 if finished {
-                    Some(Row::Answer { text: text.clone() })
+                    Some(Row::Answer {
+                        text: text.clone(),
+                        at: item.at.clone(),
+                    })
                 } else {
-                    full.then(|| Row::Text { text: text.clone() })
+                    full.then(|| Row::Text {
+                        text: text.clone(),
+                        at: item.at.clone(),
+                    })
                 }
             }
             ItemBody::ToolCall {
@@ -145,6 +181,7 @@ fn project_rows<T>(items: &[Item], detail: Detail, wrap: impl Fn(Row, RowId) -> 
                     diffs: diffs.clone(),
                     child: child.map(str::to_owned),
                     cut: *cut,
+                    at: item.at.clone(),
                 })
             }
             ItemBody::ToolUpdate {
@@ -167,10 +204,16 @@ fn project_rows<T>(items: &[Item], detail: Detail, wrap: impl Fn(Row, RowId) -> 
                         line: indent(&format!("← {label}: {output}")),
                         failed: *failed,
                         cut: *cut,
+                        at: item.at.clone(),
                     }
                 })
             }
-            ItemBody::Thought { .. } | ItemBody::Other => None,
+            // TASK-112: thinking shows in both views, cut like a result.
+            ItemBody::Thought { text, .. } => Some(Row::Thought {
+                text: truncate(text.trim(), RESULT_CHARS),
+                at: item.at.clone(),
+            }),
+            ItemBody::Other => None,
         };
         if let Some(row) = row {
             rows.push(wrap(
@@ -226,13 +269,15 @@ pub fn rows_text(rows: &[Row]) -> String {
     let mut out = String::new();
     for row in rows {
         match row {
-            Row::Prompt { text } | Row::Service { text } => {
+            Row::Prompt { text, .. } | Row::Service { text, .. } => {
                 if !out.is_empty() {
                     out.push('\n');
                 }
                 push_line(&mut out, &format!("> {text}"));
             }
-            Row::Answer { text } | Row::Text { text } => push_line(&mut out, text),
+            Row::Answer { text, .. } | Row::Text { text, .. } | Row::Thought { text, .. } => {
+                push_line(&mut out, text)
+            }
             Row::Call { line, input, .. } => {
                 push_line(&mut out, line);
                 if let Some(input) = input {

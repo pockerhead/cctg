@@ -1,8 +1,8 @@
 use super::*;
-use crate::item::{Item, ItemBody, ItemPage, PageAt};
+use crate::item::{Item, ItemBody, ItemPage, Origin, PageAt};
 use crate::proto::{
     ActionOutcome, Bye, DeviceView, ErrorCode, FrontMsg, HubFrontMsg, QuestionReply, ReadError,
-    Role,
+    RefusalKind, Role,
 };
 use crate::protocol_fleet::{
     Behavior, Child, ChildKind, Cursor, Event, InteractionKey, Resync, SessionKind, SessionView,
@@ -95,6 +95,7 @@ fn session(id: &str) -> SessionView {
         interrupt_sent: false,
         running: vec![],
         compacting: None,
+        compacted: None,
         metrics: None,
         children: vec![],
     }
@@ -488,6 +489,7 @@ fn tree_keeps_nested_sessions_under_their_parent() {
         folder: "app".into(),
         current_session: current.map(str::to_owned),
         state: SlotPhase::Dead,
+        domain: None,
     };
     frame(
         &mut core,
@@ -775,6 +777,7 @@ fn ended_feed_recovers_on_timer_after_other_slot_gains_reader() {
                 } else {
                     SlotPhase::NoChannel
                 },
+                domain: None,
             };
             let (mut core, wire) = online(Vec::new());
             let publish = |core: &mut Core, seq, sibling: &SessionView, unrelated: &SessionView| {
@@ -2050,7 +2053,575 @@ fn submit(text: &str) -> Command {
     Command::Submit {
         session: ID.into(),
         text: text.into(),
+        echo: None,
     }
+}
+
+/// TASK-112: an interrupt rides the action plane; only a hub that
+/// announced the `interrupt` capability makes the client capable.
+#[test]
+fn an_interrupt_rides_the_action_plane() {
+    let (plain, _plain_wire) = actions_online();
+    assert!(!plain.interrupt_capable(), "no capability, no control");
+    let (mut core, wire) = client(MemStore::with_saved(saved(tcp())));
+    core.on_link(LinkEvent::Up, 0);
+    frame(
+        &mut core,
+        HubFrontMsg::Attached {
+            caps: vec!["items".into(), "actions".into(), "interrupt".into()],
+            frontend_id: "0123abcd".into(),
+            display_name: "Tester".into(),
+        },
+    );
+    snapshot(&mut core, vec![session(ID)]);
+    wire.drain();
+    assert!(core.interrupt_capable());
+    core.command(Command::Interrupt { session: ID.into() }, 0, 0);
+    let sent = frames(&wire);
+    let [FrontMsg::Interrupt { op, session }] = sent.as_slice() else {
+        panic!("one interrupt, got {sent:?}");
+    };
+    assert_eq!((*op, session.as_str()), (1, ID));
+    assert_eq!(
+        core.outbox()[0].kind,
+        OpKind::Interrupt { session: ID.into() }
+    );
+    frame(
+        &mut core,
+        HubFrontMsg::ActionAck {
+            op: 1,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    assert_eq!(
+        core.outbox()[0].state,
+        OpState::Acked(ActionOutcome::Accepted)
+    );
+}
+
+// ---- TASK-112: the local echo of a submit ----
+
+fn submit_echo(text: &str, echo: &str) -> Command {
+    Command::Submit {
+        session: ID.into(),
+        text: text.into(),
+        echo: Some(echo.into()),
+    }
+}
+
+fn echo_message(offset: u64, token: Option<&str>) -> Item {
+    Item {
+        offset,
+        index: 0,
+        at: None,
+        body: ItemBody::UserMessage {
+            text: "hi".into(),
+            origin: Origin::Channel,
+            echo: token.map(str::to_owned),
+        },
+    }
+}
+
+fn live_page(core: &mut Core, from: u64, to: u64, items: Vec<Item>) {
+    frame(
+        core,
+        HubFrontMsg::Live {
+            session: ID.into(),
+            page: ItemPage {
+                from,
+                to,
+                items,
+                ..Default::default()
+            },
+        },
+    );
+}
+
+fn ack(core: &mut Core, op: u64, outcome: ActionOutcome) {
+    frame(core, HubFrontMsg::ActionAck { op, outcome });
+}
+
+/// Attached with `items` and `actions`, one session whose feed is really
+/// watched: the initial read is answered, so the hub's `live` pages are
+/// accepted — and only an item a page really put into the feed confirms an
+/// echo (TASK-112).
+fn echo_online() -> (Core, FakeTransport) {
+    let (mut core, wire) = actions_online();
+    let req = open(&mut core, &wire, ID);
+    frame(
+        &mut core,
+        HubFrontMsg::Items {
+            req,
+            page: ItemPage {
+                from: 0,
+                to: 0,
+                ..Default::default()
+            },
+        },
+    );
+    wire.drain();
+    (core, wire)
+}
+
+#[test]
+fn an_echo_is_confirmed_by_its_token_never_by_its_text() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("hi", "aaaa000000000001"), 0, 0);
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Pending);
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Sent);
+    // The same text without the token (an old record, a Telegram twin)
+    // confirms nothing.
+    live_page(&mut core, 0, 1, vec![echo_message(0, None)]);
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Sent);
+    // The token does.
+    live_page(
+        &mut core,
+        1,
+        2,
+        vec![echo_message(1, Some("aaaa000000000001"))],
+    );
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Delivered);
+}
+
+#[test]
+fn an_echo_confirms_before_its_ack_and_a_late_ack_never_downgrades() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("hi", "aaaa000000000002"), 0, 0);
+    // The mirror arrives before the ack.
+    live_page(
+        &mut core,
+        0,
+        1,
+        vec![echo_message(0, Some("aaaa000000000002"))],
+    );
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Delivered);
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    assert_eq!(
+        core.echoes(ID)[0].state,
+        EchoState::Delivered,
+        "a late ack never downgrades"
+    );
+}
+
+#[test]
+fn two_identical_prompts_confirm_only_their_own_echo() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("hi", "aaaa000000000003"), 0, 0);
+    core.command(submit_echo("hi", "aaaa000000000004"), 0, 0);
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    ack(&mut core, 2, ActionOutcome::Accepted);
+    live_page(
+        &mut core,
+        0,
+        1,
+        vec![echo_message(0, Some("aaaa000000000003"))],
+    );
+    let echoes = core.echoes(ID);
+    assert_eq!(echoes[0].state, EchoState::Delivered);
+    assert_eq!(echoes[1].state, EchoState::Sent);
+}
+
+#[test]
+fn a_refused_or_timed_out_submit_fails_its_echo() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("hi", "aaaa000000000005"), 0, 0);
+    ack(
+        &mut core,
+        1,
+        ActionOutcome::Refused {
+            kind: RefusalKind::Busy,
+            notice: "Сессия занята".into(),
+        },
+    );
+    assert_eq!(
+        core.echoes(ID)[0].state,
+        EchoState::Failed("Сессия занята".into())
+    );
+    // A timeout shows as no delivery proof (before the link's silence
+    // window, so the phase stays attached).
+    core.command(submit_echo("hi", "aaaa000000000006"), 1, 0);
+    core.on_tick(50, 0);
+    assert_eq!(core.echoes(ID)[1].state, EchoState::Unknown);
+    // The token still confirms after the timeout.
+    live_page(
+        &mut core,
+        0,
+        1,
+        vec![echo_message(0, Some("aaaa000000000006"))],
+    );
+    assert_eq!(core.echoes(ID)[1].state, EchoState::Delivered);
+}
+
+#[test]
+fn a_restarted_resync_forgets_unconfirmed_echoes_only() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("one", "aaaa000000000007"), 0, 0);
+    core.command(submit_echo("two", "aaaa000000000008"), 0, 0);
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    live_page(
+        &mut core,
+        0,
+        1,
+        vec![echo_message(0, Some("aaaa000000000008"))],
+    );
+    frame(
+        &mut core,
+        HubFrontMsg::Resync {
+            reason: Resync::Restarted,
+        },
+    );
+    let echoes = core.echoes(ID);
+    assert_eq!(echoes[0].state, EchoState::Unknown, "unconfirmed forgotten");
+    assert_eq!(
+        echoes[1].state,
+        EchoState::Delivered,
+        "delivered is never downgraded"
+    );
+}
+
+#[test]
+fn a_typed_ack_removes_the_echo_of_a_command() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("/compact", "aaaa000000000009"), 0, 0);
+    assert_eq!(core.echoes(ID).len(), 1);
+    ack(&mut core, 1, ActionOutcome::Typed { panel: None });
+    assert!(core.echoes(ID).is_empty());
+}
+
+#[test]
+fn the_echo_book_is_bounded_and_never_drops_an_unfinished_echo_silently() {
+    let (mut core, _wire) = echo_online();
+    for n in 0..33 {
+        core.command(submit_echo("hi", &format!("bbbb{n:012x}")), 0, 0);
+    }
+    let echoes = core.echoes(ID);
+    assert_eq!(echoes.len(), 33, "the overflow stays visible");
+    assert_eq!(
+        echoes[0].state,
+        EchoState::Unknown,
+        "the oldest unfinished one is marked, not dropped"
+    );
+    assert_eq!(echoes[32].state, EchoState::Pending);
+    // The next push does NOT evict the record the overflow just marked: it
+    // is spared while it is the newest mark, and a new mark takes its
+    // place (TASK-112: two quick submits cannot make it vanish unseen).
+    core.command(submit_echo("hi", "bbbb0000000fff"), 0, 0);
+    let echoes = core.echoes(ID);
+    assert_eq!(echoes.len(), 34);
+    assert_eq!(echoes[0].echo, "bbbb000000000000");
+    assert_eq!(echoes[0].state, EchoState::Unknown);
+    assert_eq!(echoes[1].state, EchoState::Unknown, "the new mark");
+    // The push after that evicts the older mark; the book oscillates just
+    // over the cap (the two newest marks plus the cap's pending ones)
+    // instead of growing without bound.
+    core.command(submit_echo("hi", "bbbb0000000ffe"), 0, 0);
+    let echoes = core.echoes(ID);
+    assert_eq!(echoes.len(), 34);
+    assert_eq!(echoes[0].echo, "bbbb000000000001");
+    assert_eq!(echoes[0].state, EchoState::Unknown);
+    assert_eq!(
+        echoes[1].state,
+        EchoState::Unknown,
+        "the newest mark spared"
+    );
+}
+
+/// A page the reducer rejects confirms nothing (TASK-112): a `live` page
+/// for a session without a watch, and an `items` page of an unknown read.
+#[test]
+fn a_rejected_page_never_confirms_an_echo() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("hi", "aaaa00000000ff01"), 0, 0);
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    // No feed for this session: the page is dropped by the reducer.
+    frame(
+        &mut core,
+        HubFrontMsg::Live {
+            session: "bbbbbbbb-0000-4000-8000-000000000009".into(),
+            page: ItemPage {
+                from: 0,
+                to: 1,
+                items: vec![echo_message(0, Some("aaaa00000000ff01"))],
+                ..Default::default()
+            },
+        },
+    );
+    // An items page nobody asked for.
+    frame(
+        &mut core,
+        HubFrontMsg::Items {
+            req: 9999,
+            page: ItemPage {
+                from: 0,
+                to: 1,
+                items: vec![echo_message(0, Some("aaaa00000000ff01"))],
+                ..Default::default()
+            },
+        },
+    );
+    // A gap page of the watched session: from is ahead of the feed.
+    live_page(
+        &mut core,
+        40,
+        41,
+        vec![echo_message(40, Some("aaaa00000000ff01"))],
+    );
+    assert_eq!(
+        core.echoes(ID)[0].state,
+        EchoState::Sent,
+        "only an accepted page confirms"
+    );
+    // The accepted page does.
+    live_page(
+        &mut core,
+        0,
+        1,
+        vec![echo_message(0, Some("aaaa00000000ff01"))],
+    );
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Delivered);
+}
+
+/// Only an item that REMAINS in the feed confirms (TASK-112 QA): an
+/// overlapping page whose record the merge deduplicates against an older
+/// copy without the token leaves the echo unconfirmed — the token never
+/// became a visible row.
+#[test]
+fn an_echo_is_confirmed_only_by_an_item_that_stayed_in_the_feed() {
+    let (mut core, _wire) = echo_online();
+    core.command(submit_echo("hi", "aaaa00000000dd01"), 0, 0);
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    // The feed already holds the record WITHOUT the token.
+    live_page(&mut core, 0, 1, vec![echo_message(0, None)]);
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Sent);
+    // An overlapping page brings the same record WITH the token: the merge
+    // keeps the old item, so nothing confirms.
+    live_page(
+        &mut core,
+        0,
+        2,
+        vec![echo_message(0, Some("aaaa00000000dd01"))],
+    );
+    assert_eq!(
+        core.echoes(ID)[0].state,
+        EchoState::Sent,
+        "a deduplicated item confirms nothing"
+    );
+    // A page whose item really stays does.
+    live_page(
+        &mut core,
+        1,
+        2,
+        vec![echo_message(1, Some("aaaa00000000dd01"))],
+    );
+    assert_eq!(core.echoes(ID)[0].state, EchoState::Delivered);
+}
+
+/// A full outbox of only unsettled entries refuses a new action instead of
+/// evicting one that still owes its timeout, its late ack and its echo
+/// (TASK-112).
+#[test]
+fn a_full_outbox_of_unsettled_entries_refuses_new_actions() {
+    let (mut core, wire) = echo_online();
+    for n in 0..64 {
+        core.command(submit_echo("hi", &format!("cccc{n:012x}")), 0, 0);
+    }
+    wire.drain();
+    core.command(submit_echo("hi", "cccc0000000fff"), 0, 0);
+    assert!(
+        frames(&wire).is_empty(),
+        "the 65th action is a local refusal, no frame"
+    );
+    assert_eq!(core.status().last_error, Some(ErrorCode::Unsupported));
+    assert_eq!(
+        core.echoes(ID)
+            .iter()
+            .filter(|echo| echo.state == EchoState::Pending)
+            .count(),
+        32,
+        "no echo without its outbox owner"
+    );
+    // A settled entry makes room again.
+    ack(&mut core, 1, ActionOutcome::Accepted);
+    core.command(submit_echo("hi", "cccc0000000ffe"), 1, 0);
+    assert_eq!(frames(&wire).len(), 1, "room after an ack");
+}
+
+/// The client announces `files` in its own `attach_frontend` (TASK-112
+/// A1): the hub's two-way handshake answers with the capability only to a
+/// link that asked, so a client that never declares it can never upload.
+#[test]
+fn the_attach_declares_the_files_capability() {
+    let (mut core, wire) = client(MemStore::with_saved(saved(tcp())));
+    core.on_link(LinkEvent::Up, 0);
+    let sent = frames(&wire);
+    let [FrontMsg::AttachFrontend { caps, .. }] = sent.as_slice() else {
+        panic!("one attach_frontend, got {sent:?}");
+    };
+    for cap in ["fleet", "devices", "items", "limit_windows", "files"] {
+        assert!(caps.iter().any(|c| c == cap), "{cap} declared: {caps:?}");
+    }
+}
+
+/// TASK-112: a file upload sends `file_start`, then one chunk per
+/// `file_progress`; the one `action_ack` settles it; a reconnect before it
+/// ends the op `Unknown` with no automatic restart.
+#[test]
+fn a_file_upload_is_paced_by_progress_and_never_resent() {
+    let (mut core, wire) = client(MemStore::with_saved(saved(tcp())));
+    core.on_link(LinkEvent::Up, 0);
+    frame(
+        &mut core,
+        HubFrontMsg::Attached {
+            caps: vec!["items".into(), "actions".into(), "files".into()],
+            frontend_id: "0123abcd".into(),
+            display_name: "Tester".into(),
+        },
+    );
+    snapshot(&mut core, vec![session(ID)]);
+    wire.drain();
+    assert!(core.files_capable());
+    let bytes: Vec<u8> = (0..40_000u32).map(|n| (n % 251) as u8).collect();
+    core.command(
+        Command::SendFile {
+            session: ID.into(),
+            name: "a.bin".into(),
+            bytes: bytes.clone(),
+            caption: "cap".into(),
+        },
+        0,
+        0,
+    );
+    let sent = frames(&wire);
+    let [
+        FrontMsg::FileStart {
+            op,
+            session,
+            name,
+            size,
+            text,
+        },
+    ] = sent.as_slice()
+    else {
+        panic!("one file_start, got {sent:?}");
+    };
+    assert_eq!(
+        (session.as_str(), name.as_str(), *size, text.as_str()),
+        (ID, "a.bin", 40_000, "cap")
+    );
+    assert!(core.uploading());
+    assert!(matches!(core.outbox()[0].kind, OpKind::File { .. }));
+    // Chunks go only on the hub's progress.
+    assert!(frames(&wire).is_empty());
+    frame(
+        &mut core,
+        HubFrontMsg::FileProgress {
+            op: *op,
+            next_offset: 0,
+        },
+    );
+    let sent = frames(&wire);
+    let [
+        FrontMsg::FileChunk {
+            offset: 0, data, ..
+        },
+    ] = sent.as_slice()
+    else {
+        panic!("the first chunk, got {sent:?}");
+    };
+    let first = cctg_front::proto::file_chunk_bytes(data).unwrap();
+    assert_eq!(first, bytes[..cctg_front::proto::FRONT_FILE_CHUNK]);
+    frame(
+        &mut core,
+        HubFrontMsg::FileProgress {
+            op: *op,
+            next_offset: cctg_front::proto::FRONT_FILE_CHUNK as u64,
+        },
+    );
+    let sent = frames(&wire);
+    let [FrontMsg::FileChunk { data, .. }] = sent.as_slice() else {
+        panic!("the second chunk");
+    };
+    assert_eq!(
+        cctg_front::proto::file_chunk_bytes(data).unwrap(),
+        bytes[cctg_front::proto::FRONT_FILE_CHUNK..]
+    );
+    // The one final ack settles the op and closes the upload.
+    frame(
+        &mut core,
+        HubFrontMsg::ActionAck {
+            op: *op,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    assert!(!core.uploading());
+    assert_eq!(
+        core.outbox()[0].state,
+        OpState::Acked(ActionOutcome::Accepted)
+    );
+    // A second upload whose link dies is `Unknown` after the re-attach,
+    // never re-sent.
+    core.command(
+        Command::SendFile {
+            session: ID.into(),
+            name: "b.bin".into(),
+            bytes: vec![1, 2, 3],
+            caption: String::new(),
+        },
+        1,
+        0,
+    );
+    let _ = frames(&wire);
+    core.on_link(LinkEvent::Down { why: Down::Closed }, 2);
+    core.command(Command::Reconnect, 3, 0);
+    wire.drain();
+    core.on_link(LinkEvent::Up, 3);
+    attached_actions(&mut core);
+    assert!(
+        frames(&wire)
+            .iter()
+            .all(|msg| !matches!(msg, FrontMsg::FileStart { .. })),
+        "no automatic restart"
+    );
+    assert_eq!(
+        core.outbox()[1].state,
+        OpState::Acked(ActionOutcome::Unknown)
+    );
+    assert!(!core.uploading());
+}
+
+/// A Forget (or a Join over the account) tears an unfinished upload down
+/// (TASK-112): its bytes are freed and `uploading()` no longer blocks the
+/// next attach's sends.
+#[test]
+fn forget_frees_an_unfinished_upload() {
+    let (mut core, wire) = client(MemStore::with_saved(saved(tcp())));
+    core.on_link(LinkEvent::Up, 0);
+    frame(
+        &mut core,
+        HubFrontMsg::Attached {
+            caps: vec!["items".into(), "actions".into(), "files".into()],
+            frontend_id: "0123abcd".into(),
+            display_name: "Tester".into(),
+        },
+    );
+    snapshot(&mut core, vec![session(ID)]);
+    wire.drain();
+    core.command(
+        Command::SendFile {
+            session: ID.into(),
+            name: "a.bin".into(),
+            bytes: vec![1, 2, 3],
+            caption: String::new(),
+        },
+        0,
+        0,
+    );
+    assert!(core.uploading());
+    core.command(Command::Forget, 1, 0);
+    assert!(!core.uploading(), "the upload died with the account");
+    assert!(core.outbox().is_empty());
+    assert!(core.echoes(ID).is_empty());
 }
 
 #[test]
@@ -2058,13 +2629,27 @@ fn an_action_is_sent_with_an_op_from_the_seed_and_acked() {
     let (mut core, wire) = actions_online();
     core.command(submit("hi"), 0, 0);
     let sent = frames(&wire);
-    let [FrontMsg::Submit { op, session, text }] = sent.as_slice() else {
+    let [
+        FrontMsg::Submit {
+            op,
+            session,
+            text,
+            echo: None,
+        },
+    ] = sent.as_slice()
+    else {
         panic!("one submit, got {sent:?}");
     };
     assert_eq!((*op, session.as_str(), text.as_str()), (1, ID, "hi"));
     assert_eq!(core.outbox().len(), 1);
     assert_eq!(core.outbox()[0].state, OpState::Sending);
-    assert_eq!(core.outbox()[0].kind, OpKind::Submit { session: ID.into() });
+    assert_eq!(
+        core.outbox()[0].kind,
+        OpKind::Submit {
+            session: ID.into(),
+            echo: None,
+        }
+    );
     frame(
         &mut core,
         HubFrontMsg::ActionAck {

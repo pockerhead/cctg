@@ -545,6 +545,7 @@ impl Agent {
         };
         wire::write_msg(&mut write, &hello).await.unwrap();
         let register = AgentMsg::Register(Register {
+            front_files: false,
             session_id: session.into(),
             host: HOST.into(),
             cwd: CWD.into(),
@@ -574,6 +575,7 @@ impl Agent {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                file_grant: true,
             })
         );
         agent
@@ -1580,6 +1582,7 @@ async fn replaying_agent(
         addr: cctg::tls::HubAddr::plain(hub.agent_addr.to_string()),
         secret: Secret::parse(SECRET).unwrap(),
         register: Register {
+            front_files: false,
             session_id: A.into(),
             host: HOST.into(),
             cwd: CWD.into(),

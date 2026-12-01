@@ -155,6 +155,7 @@ async fn a_missing_transcript_is_warned_once_and_the_stream_goes_on() {
         .send(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: r"C:\w".into(),
@@ -174,6 +175,7 @@ async fn a_missing_transcript_is_warned_once_and_the_stream_goes_on() {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .expect("agent");

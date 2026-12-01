@@ -75,6 +75,14 @@
 //! A prompt reaches the agent as the agent wire's `inbound` with meta
 //! `origin=frontend`, `frontend=<id>`, `from_name=<name>` in a team and no
 //! `message_id`.
+//!
+//! Window-tagged limits (TASK-112, capability [`CAP_LIMIT_WINDOWS`]): a hub
+//! that knows the tag of a session's second limit window
+//! (`MetricsView.seven_day_window`, `limits_stale`) sends the cache-derived
+//! windows and both tags only to a link that announced the capability; a
+//! legacy link gets the windows and tags stripped, which is exactly the
+//! pre-TASK-112 view. `VERSION` does not change: the fields are additive
+//! with defaults, and the strip is hub-side policy, not schema.
 
 use std::fmt;
 
@@ -98,10 +106,52 @@ pub const CAP_DEVICES: &str = "devices";
 pub const CAP_PULSE: &str = "pulse";
 pub const CAP_ITEMS: &str = "items";
 pub const CAP_ACTIONS: &str = "actions";
+pub const CAP_LIMIT_WINDOWS: &str = "limit_windows";
+pub const CAP_INTERRUPT: &str = "interrupt";
+pub const CAP_ECHO: &str = "echo";
+pub const CAP_FILES: &str = "files";
+/// Largest file a frontend may upload (TASK-112); the hub refuses a
+/// `file_start` above it at once.
+pub const MAX_FRONT_FILE: u64 = 50 << 20;
+/// Raw bytes of one `file_chunk` (TASK-112): base64 of it is
+/// `4 * ceil(32768 / 3) = 43 692` bytes, well under [`MAX_UP`] (64 KiB)
+/// with the frame around it; a 50 MiB file is 1600 chunks. One chunk is in
+/// flight at a time: the hub answers each with `file_progress`.
+pub const FRONT_FILE_CHUNK: usize = 32 << 10;
+
+/// One `file_chunk` frame of `piece` at the absolute raw-byte `offset`
+/// (TASK-112).
+pub fn file_chunk_frame(op: u64, offset: u64, piece: &[u8]) -> FrontMsg {
+    use base64::Engine;
+    FrontMsg::FileChunk {
+        op,
+        offset,
+        data: base64::engine::general_purpose::STANDARD.encode(piece),
+    }
+}
+
+/// The `file_chunk` frames of one upload, [`FRONT_FILE_CHUNK`] raw bytes
+/// each, standard base64 (TASK-112).
+pub fn file_chunk_frames(op: u64, bytes: &[u8]) -> impl Iterator<Item = FrontMsg> + '_ {
+    bytes
+        .chunks(FRONT_FILE_CHUNK)
+        .enumerate()
+        .map(move |(n, piece)| file_chunk_frame(op, (n * FRONT_FILE_CHUNK) as u64, piece))
+}
+
+/// The decoded bytes of a `file_chunk`'s `data` (TASK-112): `None` when it
+/// is not base64, empty, or over [`FRONT_FILE_CHUNK`].
+pub fn file_chunk_bytes(data: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    (!bytes.is_empty() && bytes.len() <= FRONT_FILE_CHUNK).then_some(bytes)
+}
 
 /// The longest type name an [`FrameError::UnknownType`] keeps, in bytes.
 const TYPE_ECHO: usize = 64;
-const UP_KINDS: [&str; 10] = [
+const UP_KINDS: [&str; 13] = [
     "attach_frontend",
     "ping",
     "pong",
@@ -112,6 +162,9 @@ const UP_KINDS: [&str; 10] = [
     "submit",
     "decide",
     "answer",
+    "interrupt",
+    "file_start",
+    "file_chunk",
 ];
 
 /// A client frame. `Debug` never prints a join code.
@@ -163,6 +216,13 @@ pub enum FrontMsg {
         op: u64,
         session: String,
         text: String,
+        /// An opaque correlation id (capability [`CAP_ECHO`], TASK-112):
+        /// `[a-z0-9]{1,32}`, echoed back as the `echo_id` meta of the
+        /// channel message, so the client can mark its local echo
+        /// "delivered" when the transcript shows the session consumed it.
+        /// Never compared by text, never logged, never an authentication.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo: Option<String>,
     },
     /// Allow or deny a permission prompt; `key` is the interaction key of
     /// the fleet view.
@@ -176,6 +236,35 @@ pub enum FrontMsg {
         op: u64,
         key: fleet::InteractionKey,
         reply: QuestionReply,
+    },
+    /// Write Esc into the session's console (capability [`CAP_INTERRUPT`]),
+    /// interrupting a running turn. Answered with `action_ack` of the same
+    /// `op`; no double-press confirm, one explicit press is the intent.
+    Interrupt {
+        op: u64,
+        session: String,
+    },
+    /// The start of a file upload for the session (capability
+    /// [`CAP_FILES`], TASK-112): `size` raw bytes follow as `file_chunk`s
+    /// of the same `op`, one in flight, each sent after the hub's
+    /// `file_progress`. `text` is the caption (at most 4 KiB). The one
+    /// final `action_ack` of `op` is the only outcome; `file_start` itself
+    /// is refused at once (oversize, a bad name, a busy or over-budget
+    /// hub).
+    FileStart {
+        op: u64,
+        session: String,
+        name: String,
+        size: u64,
+        #[serde(default)]
+        text: String,
+    },
+    /// The next [`FRONT_FILE_CHUNK`] of an open upload, base64, `offset`
+    /// counting raw bytes from the start (continuity is checked).
+    FileChunk {
+        op: u64,
+        offset: u64,
+        data: String,
     },
 }
 
@@ -233,6 +322,24 @@ impl fmt::Debug for FrontMsg {
                 .debug_struct("Answer")
                 .field("op", op)
                 .field("key", key)
+                .finish_non_exhaustive(),
+            Self::Interrupt { op, session } => f
+                .debug_struct("Interrupt")
+                .field("op", op)
+                .field("session", session)
+                .finish(),
+            Self::FileStart {
+                op, session, size, ..
+            } => f
+                .debug_struct("FileStart")
+                .field("op", op)
+                .field("session", session)
+                .field("size", size)
+                .finish_non_exhaustive(),
+            Self::FileChunk { op, offset, .. } => f
+                .debug_struct("FileChunk")
+                .field("op", op)
+                .field("offset", offset)
                 .finish_non_exhaustive(),
         }
     }
@@ -391,6 +498,13 @@ pub enum HubFrontMsg {
         op: u64,
         outcome: ActionOutcome,
     },
+    /// The upload `op` may send its next chunk at `next_offset`
+    /// (capability [`CAP_FILES`], TASK-112): sent only to the link whose
+    /// upload it is. The final outcome is the one `action_ack` of `op`.
+    FileProgress {
+        op: u64,
+        next_offset: u64,
+    },
     /// Decoding only: a type this build does not know. The hub never sends it.
     #[serde(other)]
     Unknown,
@@ -462,6 +576,11 @@ impl fmt::Debug for HubFrontMsg {
                 .debug_struct("ActionAck")
                 .field("op", op)
                 .field("outcome", outcome)
+                .finish(),
+            Self::FileProgress { op, next_offset } => f
+                .debug_struct("FileProgress")
+                .field("op", op)
+                .field("next_offset", next_offset)
                 .finish(),
             Self::Unknown => f.write_str("Unknown"),
         }

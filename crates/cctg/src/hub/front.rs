@@ -45,11 +45,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cctg_front::proto::{
-    self, ActionOutcome, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_FLEET, CAP_ITEMS, CAP_PULSE,
-    DeviceView, ErrorCode, FrameError, FrontMsg, HubFrontMsg, MAX_DOWN, MAX_UP, ReadError,
+    self, ActionOutcome, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_ECHO, CAP_FILES, CAP_FLEET,
+    CAP_INTERRUPT, CAP_ITEMS, CAP_LIMIT_WINDOWS, CAP_PULSE, DeviceView, ErrorCode, FrameError,
+    FrontMsg, HubFrontMsg, MAX_DOWN, MAX_FRONT_FILE, MAX_UP, ReadError, RefusalKind,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -81,6 +82,51 @@ use crate::wire::{self, Beat, Heartbeat, Liveness, WireError};
 /// Frontend links at a time, over TCP and WebSocket together (TASK-101 Q7).
 pub const MAX_FRONT_LINKS: usize = 64;
 
+/// Concurrent file-upload assemblies of the whole hub (TASK-112).
+const MAX_UPLOADS: usize = 2;
+/// Longest caption of a frontend file (TASK-112), raw bytes.
+const MAX_CAPTION: usize = 4 << 10;
+const UPLOAD_INVALID_NOTICE: &str = "Файл не принят: проверьте имя и размер.";
+const UPLOAD_TOO_BIG_NOTICE: &str = "Файл больше 50 МиБ: такой через клиент не отправить.";
+const UPLOAD_BUSY_NOTICE: &str = "Другая загрузка ещё идёт, попробуйте через минуту.";
+const UPLOAD_BROKEN_NOTICE: &str = "Загрузка файла сорвалась, отправьте его ещё раз.";
+const UPLOAD_GONE_NOTICE: &str = "Загрузка этого файла уже закрыта.";
+/// An assembly with no chunk for this long is aborted (TASK-112).
+const UPLOAD_IDLE: Duration = Duration::from_secs(120);
+/// Longest life of one assembly (TASK-112).
+const UPLOAD_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// One of the hub's [`MAX_UPLOADS`] assembly slots (TASK-112): held by the
+/// link's upload, then by the action and the fetch job; dropped on any
+/// completion, which frees the slot.
+#[derive(Debug)]
+pub struct UploadPermit(Arc<AtomicUsize>);
+
+impl UploadPermit {
+    fn take(uploads: &Arc<AtomicUsize>) -> Option<Self> {
+        let taken = uploads.fetch_add(1, Ordering::Relaxed);
+        if taken >= MAX_UPLOADS {
+            uploads.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self(uploads.clone()))
+    }
+}
+
+#[cfg(test)]
+impl UploadPermit {
+    /// A permit outside the budget, for the slots actor's tests.
+    pub(crate) fn for_tests() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+}
+
+impl Drop for UploadPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A snapshot over [`MAX_DOWN`] was logged at warn.
 static TOO_LARGE_TOLD: AtomicBool = AtomicBool::new(false);
 
@@ -101,6 +147,9 @@ pub struct Front {
     pub items: mpsc::Sender<ItemsAsk>,
     /// TASK-107: frontend actions (`Slots::action_asks`).
     pub actions: mpsc::Sender<ActionAsk>,
+    /// Concurrent file-upload assemblies now (TASK-112); at most
+    /// [`MAX_UPLOADS`], ~2x50 MiB plus one in-flight chunk.
+    pub uploads: Arc<AtomicUsize>,
     /// The sessions the links watch (`Slots::watches`).
     pub watches: Watches,
     /// The pulse pages of watched sessions (`Slots::live_pages`).
@@ -267,6 +316,252 @@ struct Link {
     conn: u64,
     out: Out,
     liveness: Liveness,
+    /// The client announced [`CAP_LIMIT_WINDOWS`]: window-tagged cache
+    /// limits go as they are; otherwise they are stripped at encode
+    /// (TASK-112, the pre-TASK-112 view).
+    tagged_limits: bool,
+    /// The client announced [`CAP_FILES`]: uploads are accepted and
+    /// `file_progress` goes out (TASK-112).
+    accepts_files: bool,
+    /// The link's one open upload (TASK-112).
+    upload: Option<Upload>,
+}
+
+/// An upload being assembled on the link (TASK-112). Dropping it (a broken
+/// link included) frees its budget slot.
+struct Upload {
+    op: u64,
+    session: String,
+    name: String,
+    text: String,
+    assembly: crate::files::Assembly,
+    last_chunk: tokio::time::Instant,
+    started: tokio::time::Instant,
+    _permit: UploadPermit,
+}
+
+/// Clears the cache-derived limit fields of every [`MetricsView`] in a hub
+/// frame: exactly the view a client without [`CAP_LIMIT_WINDOWS`] had
+/// before TASK-112 (the hub-side projection of TASK-110 A1). Wire-only
+/// policy: the shared projection and the event ring keep the tagged values.
+fn strip_untagged_limits(msg: &mut HubFrontMsg) {
+    fn strip(metrics: &mut Option<crate::fleet::MetricsView>) {
+        if let Some(metrics) = metrics
+            && (metrics.seven_day_window.is_some() || metrics.limits_stale.is_some())
+        {
+            metrics.five_hour = None;
+            metrics.seven_day = None;
+            metrics.seven_day_window = None;
+            metrics.limits_stale = None;
+        }
+    }
+    match msg {
+        HubFrontMsg::Snapshot { snapshot, .. } => {
+            for session in &mut snapshot.sessions {
+                strip(&mut session.metrics);
+            }
+        }
+        HubFrontMsg::Event {
+            event: crate::fleet::Event::SessionUpsert(session),
+            ..
+        } => strip(&mut session.metrics),
+        _ => {}
+    }
+}
+
+/// Whether a hub frame carries cache-derived (window-tagged) limits at all;
+/// a legacy link pays the strip clone only then.
+fn has_tagged_limits(msg: &HubFrontMsg) -> bool {
+    fn tagged(metrics: &Option<crate::fleet::MetricsView>) -> bool {
+        metrics
+            .as_ref()
+            .is_some_and(|m| m.seven_day_window.is_some() || m.limits_stale.is_some())
+    }
+    match msg {
+        HubFrontMsg::Snapshot { snapshot, .. } => {
+            snapshot.sessions.iter().any(|s| tagged(&s.metrics))
+        }
+        HubFrontMsg::Event {
+            event: crate::fleet::Event::SessionUpsert(session),
+            ..
+        } => tagged(&session.metrics),
+        _ => false,
+    }
+}
+
+/// The immediate answer of a `file_start` (TASK-112): a refusal, or the
+/// first `file_progress` plus, for an empty file, the ready action.
+enum UploadStart {
+    Answer(HubFrontMsg),
+    Ready(HubFrontMsg, Action),
+}
+
+/// What a `file_chunk` gave (TASK-112).
+enum ChunkStep {
+    /// The upload is broken (or unknown): its one final ack.
+    Broken(HubFrontMsg),
+    /// The next chunk may come.
+    More(HubFrontMsg),
+    /// The file is complete: its one final ack comes from the action.
+    Ready(Box<Action>),
+}
+
+fn upload_refused(op: u64, kind: RefusalKind, notice: &str) -> HubFrontMsg {
+    HubFrontMsg::ActionAck {
+        op,
+        outcome: ActionOutcome::Refused {
+            kind,
+            notice: notice.to_owned(),
+        },
+    }
+}
+
+/// Validates a `file_start` and opens the link's one upload (TASK-112).
+/// The whole frame is already under `MAX_UP` (the transport drops a longer
+/// line), so the escaped name and caption were checked whole.
+fn start_upload(
+    front: &Front,
+    link: &mut Link,
+    op: u64,
+    session: String,
+    name: String,
+    size: u64,
+    text: String,
+) -> UploadStart {
+    if !items::plain_session_id(&session)
+        || name.trim().is_empty()
+        || name.len() > crate::files::MAX_NAME
+        || text.len() > MAX_CAPTION
+    {
+        return UploadStart::Answer(upload_refused(
+            op,
+            RefusalKind::Invalid,
+            UPLOAD_INVALID_NOTICE,
+        ));
+    }
+    if size > MAX_FRONT_FILE {
+        return UploadStart::Answer(upload_refused(
+            op,
+            RefusalKind::Invalid,
+            UPLOAD_TOO_BIG_NOTICE,
+        ));
+    }
+    if link.upload.is_some() {
+        return UploadStart::Answer(upload_refused(op, RefusalKind::Busy, UPLOAD_BUSY_NOTICE));
+    }
+    let Some(permit) = UploadPermit::take(&front.uploads) else {
+        return UploadStart::Answer(upload_refused(op, RefusalKind::Busy, UPLOAD_BUSY_NOTICE));
+    };
+    let assembly = crate::files::Assembly::new(size);
+    let complete = assembly.is_complete();
+    link.upload = Some(Upload {
+        op,
+        session: session.clone(),
+        name: name.clone(),
+        text: text.clone(),
+        assembly,
+        last_chunk: tokio::time::Instant::now(),
+        started: tokio::time::Instant::now(),
+        _permit: permit,
+    });
+    if complete {
+        // An empty file is legal: done without a single chunk.
+        let upload = link.upload.take().expect("just set");
+        return UploadStart::Ready(
+            HubFrontMsg::FileProgress { op, next_offset: 0 },
+            finish_upload(upload),
+        );
+    }
+    UploadStart::Answer(HubFrontMsg::FileProgress { op, next_offset: 0 })
+}
+
+/// A `file_chunk` into the link's open upload (TASK-112): continuity and
+/// encoding are checked; anything wrong aborts the upload with its one
+/// final refusal.
+fn push_chunk(link: &mut Link, op: u64, offset: u64, data: &str) -> ChunkStep {
+    let Some(upload) = &mut link.upload else {
+        return ChunkStep::Broken(upload_refused(op, RefusalKind::Invalid, UPLOAD_GONE_NOTICE));
+    };
+    if upload.op != op {
+        // A chunk of another op than the open upload's is a client bug;
+        // the open upload stays (its own chunks may still come).
+        return ChunkStep::Broken(upload_refused(op, RefusalKind::Invalid, UPLOAD_GONE_NOTICE));
+    }
+    let Some(piece) = proto::file_chunk_bytes(data) else {
+        let upload = link.upload.take().expect("checked above");
+        return ChunkStep::Broken(upload_refused(
+            upload.op,
+            RefusalKind::Invalid,
+            UPLOAD_BROKEN_NOTICE,
+        ));
+    };
+    let piece_len = piece.len() as u64;
+    let chunk = crate::wire::FileChunk {
+        transfer_id: 0,
+        offset,
+        data: data.to_owned(),
+    };
+    // `Assembly::push` checks the continuity (`offset` must be exactly
+    // where the last chunk ended) and the overflow of the announced size.
+    match upload.assembly.push(&chunk) {
+        Err(_) => {
+            let upload = link.upload.take().expect("checked above");
+            ChunkStep::Broken(upload_refused(
+                upload.op,
+                RefusalKind::Invalid,
+                UPLOAD_BROKEN_NOTICE,
+            ))
+        }
+        Ok(true) => {
+            let upload = link.upload.take().expect("checked above");
+            ChunkStep::Ready(Box::new(finish_upload(upload)))
+        }
+        Ok(false) => {
+            upload.last_chunk = tokio::time::Instant::now();
+            ChunkStep::More(HubFrontMsg::FileProgress {
+                op,
+                next_offset: offset + piece_len,
+            })
+        }
+    }
+}
+
+/// The finished assembly as the action for the slots actor (TASK-112): the
+/// full digest and the caption dedup a repeated op, the permit rides to
+/// the fetch job.
+fn finish_upload(upload: Upload) -> Action {
+    let bytes = upload.assembly.into_bytes();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+    Action::File {
+        session: upload.session,
+        name: upload.name,
+        size: bytes.len() as u64,
+        digest: hex(digest.as_ref()),
+        bytes,
+        text: upload.text,
+        permit: upload._permit,
+    }
+}
+
+/// lowercase hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Aborts the link's upload when it idled or lived too long (TASK-112);
+/// the refusal to push to `out`.
+fn expire_upload(link: &mut Link) -> Option<HubFrontMsg> {
+    let upload = link.upload.as_ref()?;
+    let now = tokio::time::Instant::now();
+    if now - upload.last_chunk <= UPLOAD_IDLE && now - upload.started <= UPLOAD_FOR {
+        return None;
+    }
+    let upload = link.upload.take().expect("checked above");
+    Some(upload_refused(
+        upload.op,
+        RefusalKind::Failed,
+        UPLOAD_BROKEN_NOTICE,
+    ))
 }
 
 impl Link {
@@ -284,6 +579,11 @@ impl Link {
     }
 
     async fn send(&mut self, msg: &HubFrontMsg) -> bool {
+        if !self.tagged_limits && has_tagged_limits(msg) {
+            let mut stripped = msg.clone();
+            strip_untagged_limits(&mut stripped);
+            return self.send_bytes(proto::encode(&stripped)).await;
+        }
         self.send_bytes(proto::encode(msg)).await
     }
 
@@ -298,10 +598,14 @@ impl Link {
     /// `false`: the link is over (a write failed, or the snapshot is over
     /// [`MAX_DOWN`] and `bye{too_large}` went out).
     async fn snapshot(&mut self, snapshot: Snapshot, devices: &Devices) -> bool {
-        let frame = proto::encode(&HubFrontMsg::Snapshot {
+        let mut msg = HubFrontMsg::Snapshot {
             snapshot,
             devices: device_views(devices),
-        });
+        };
+        if !self.tagged_limits {
+            strip_untagged_limits(&mut msg);
+        }
+        let frame = proto::encode(&msg);
         let bytes = frame.len();
         if bytes > MAX_DOWN {
             // Once per hub run (TASK-101 Q10): a client that comes back in a
@@ -382,10 +686,17 @@ pub async fn run_link(
         conn,
         out,
         liveness: Liveness::new(Some(front.heartbeat)),
+        tagged_limits: false,
+        accepts_files: false,
+        upload: None,
     };
     let since = match tokio::time::timeout_at(deadline, up.recv()).await {
         Ok(Some(Up::Frame(frame))) => match proto::decode_up(&frame) {
-            Ok(FrontMsg::AttachFrontend { since, .. }) => since,
+            Ok(FrontMsg::AttachFrontend { since, caps, .. }) => {
+                link.tagged_limits = caps.iter().any(|cap| cap == CAP_LIMIT_WINDOWS);
+                link.accepts_files = caps.iter().any(|cap| cap == CAP_FILES);
+                since
+            }
             Err(FrameError::Version) => {
                 link.bye(Bye::Version).await;
                 return link.out.close().await;
@@ -420,14 +731,22 @@ pub async fn run_link(
         return link.out.close().await;
     };
     let (start, feed) = Feed::start(attached, Viewer::Owner);
+    let mut caps = vec![
+        CAP_FLEET.to_owned(),
+        CAP_DEVICES.to_owned(),
+        CAP_PULSE.to_owned(),
+        CAP_ITEMS.to_owned(),
+        CAP_ACTIONS.to_owned(),
+        CAP_INTERRUPT.to_owned(),
+        CAP_ECHO.to_owned(),
+    ];
+    // The files handshake is two-way (TASK-112): only a client that
+    // announced `files` is told the hub takes uploads.
+    if link.accepts_files {
+        caps.push(CAP_FILES.to_owned());
+    }
     let attached = HubFrontMsg::Attached {
-        caps: vec![
-            CAP_FLEET.into(),
-            CAP_DEVICES.into(),
-            CAP_PULSE.into(),
-            CAP_ITEMS.into(),
-            CAP_ACTIONS.into(),
-        ],
+        caps,
         frontend_id: id.clone(),
         display_name: display_name(&front, id, *owner),
     };
@@ -501,10 +820,29 @@ async fn relay(
                         // TASK-107: the action plane. Ids and sizes are
                         // checked here; the slots actor dedups by op and
                         // answers with `action_ack`.
-                        Ok(FrontMsg::Submit { op, session, text }) => {
-                            if items::plain_session_id(&session) && text.len() <= MAX_SUBMIT_TEXT {
+                        Ok(FrontMsg::Submit {
+                            op,
+                            session,
+                            text,
+                            echo,
+                        }) => {
+                            let echo_ok = echo.as_ref().is_none_or(|echo| {
+                                !echo.is_empty()
+                                    && echo.len() <= 32
+                                    && echo.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                            });
+                            if items::plain_session_id(&session)
+                                && text.len() <= MAX_SUBMIT_TEXT
+                                && echo_ok
+                            {
                                 actions
-                                    .act(front, who, op, Action::Submit { session, text }, &mut out)
+                                    .act(
+                                        front,
+                                        who,
+                                        op,
+                                        Action::Submit { session, text, echo },
+                                        &mut out,
+                                    )
                                     .await;
                                 true
                             } else {
@@ -525,6 +863,56 @@ async fn relay(
                             if parse_key(&key).is_some() {
                                 actions
                                     .act(front, who, op, Action::Answer { key, reply }, &mut out)
+                                    .await;
+                                true
+                            } else {
+                                link.error(ErrorCode::Malformed, None).await
+                            }
+                        }
+                        // TASK-112: a file upload, assembled on the link,
+                        // one chunk in flight (`file_progress` paces it).
+                        Ok(FrontMsg::FileStart { op, session, name, size, text }) => {
+                            if !link.accepts_files {
+                                link.error(ErrorCode::Unsupported, None).await
+                            } else {
+                                match start_upload(front, link, op, session, name, size, text) {
+                                    UploadStart::Answer(msg) => {
+                                        out.push(msg);
+                                        true
+                                    }
+                                    UploadStart::Ready(progress, action) => {
+                                        out.push(progress);
+                                        actions.act(front, who, op, action, &mut out).await;
+                                        true
+                                    }
+                                }
+                            }
+                        }
+                        Ok(FrontMsg::FileChunk { op, offset, data }) => {
+                            if !link.accepts_files {
+                                link.error(ErrorCode::Unsupported, None).await
+                            } else {
+                                match push_chunk(link, op, offset, &data) {
+                                    ChunkStep::Broken(msg) => {
+                                        out.push(msg);
+                                        true
+                                    }
+                                    ChunkStep::More(progress) => {
+                                        out.push(progress);
+                                        true
+                                    }
+                                    ChunkStep::Ready(action) => {
+                                        actions.act(front, who, op, *action, &mut out).await;
+                                        true
+                                    }
+                                }
+                            }
+                        }
+                        // TASK-112: Esc into the session's console.
+                        Ok(FrontMsg::Interrupt { op, session }) => {
+                            if items::plain_session_id(&session) {
+                                actions
+                                    .act(front, who, op, Action::Interrupt { session }, &mut out)
                                     .await;
                                 true
                             } else {
@@ -588,6 +976,11 @@ async fn relay(
             }
             beat = wire::beat(next_beat) => match beat {
                 Beat::Ping => {
+                    // An upload that stopped mid-way ends refused, its
+                    // budget slot free again (TASK-112).
+                    if let Some(notice) = expire_upload(link) {
+                        out.push(notice);
+                    }
                     if !link.send(&HubFrontMsg::Ping).await {
                         return;
                     }
@@ -1011,6 +1404,7 @@ mod tests {
             names: Names::default(),
             links: Arc::default(),
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
+            uploads: Arc::default(),
             heartbeat: Heartbeat::default(),
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,
@@ -1028,6 +1422,7 @@ mod tests {
             ordinal: 1,
             current_session: None,
             state: SlotPhase::Dead,
+            domain: None,
         }
     }
 
@@ -1053,6 +1448,9 @@ mod tests {
             conn: 1,
             out: Out::Tcp(Box::new(hub)),
             liveness: Liveness::new(Some(Heartbeat::default())),
+            tagged_limits: false,
+            accepts_files: false,
+            upload: None,
         };
         let (_up_tx, mut up) = mpsc::channel(4);
         let who = Who::Frontend {
@@ -1077,6 +1475,435 @@ mod tests {
         ));
         relay.abort();
         drop(tx);
+    }
+
+    /// A session whose metrics carry a window-tagged Kimi month (TASK-112).
+    fn tagged_session() -> crate::fleet::SessionView {
+        use crate::fleet::{MetricsView, SecondWindow, SessionKind, SessionView};
+        SessionView {
+            id: "5e5510n0-0000-4000-8000-000000000000".into(),
+            slot: 1,
+            host: "box".into(),
+            kind: SessionKind::TopLevel,
+            title: None,
+            ended: false,
+            channel: true,
+            waiting: false,
+            turn: false,
+            interrupt_sent: false,
+            running: vec![],
+            compacting: None,
+            compacted: None,
+            metrics: Some(MetricsView {
+                model: Some("Kimi".into()),
+                effort: None,
+                context: Some(40),
+                five_hour: Some(21),
+                seven_day: Some(64),
+                seven_day_window: Some(SecondWindow::Month),
+                limits_stale: Some(false),
+            }),
+            children: vec![],
+        }
+    }
+
+    fn metrics_of(msg: &HubFrontMsg) -> crate::fleet::MetricsView {
+        let session = match msg {
+            HubFrontMsg::Snapshot { snapshot, .. } => snapshot.sessions[0].clone(),
+            HubFrontMsg::Event {
+                event: Event::SessionUpsert(session),
+                ..
+            } => (**session).clone(),
+            other => panic!("no session in {other:?}"),
+        };
+        session.metrics.expect("metrics")
+    }
+
+    /// TASK-112 (D1): a link without `limit_windows` gets the pre-TASK-112
+    /// stripped limits on every egress path (live/replay event, snapshot,
+    /// resync snapshot); a tagged link gets the window tag; the strip never
+    /// mutates the shared message.
+    #[tokio::test]
+    async fn untagged_links_get_stripped_limits() {
+        let dir = TempDir::new("front-strip");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let event = Event::SessionUpsert(Box::new(tagged_session()));
+        let msg = HubFrontMsg::Event {
+            seq: 7,
+            event: event.clone(),
+        };
+        let snapshot = Snapshot {
+            cursor: crate::fleet::Cursor { epoch: 1, seq: 7 },
+            slots: vec![],
+            sessions: vec![tagged_session()],
+            interactions: vec![],
+        };
+        let link = |tagged_limits| {
+            let (client, hub) = tokio::io::duplex(1 << 16);
+            (
+                TokioBufReader::new(client).lines(),
+                Link {
+                    conn: 1,
+                    out: Out::Tcp(Box::new(hub)),
+                    liveness: Liveness::new(Some(Heartbeat::default())),
+                    tagged_limits,
+                    accepts_files: false,
+                    upload: None,
+                },
+            )
+        };
+        let stripped = |metrics: &crate::fleet::MetricsView| {
+            assert_eq!(metrics.five_hour, None);
+            assert_eq!(metrics.seven_day, None);
+            assert_eq!(metrics.seven_day_window, None);
+            assert_eq!(metrics.limits_stale, None);
+            // The native fields stay.
+            assert_eq!(metrics.model.as_deref(), Some("Kimi"));
+            assert_eq!(metrics.context, Some(40));
+        };
+        // A live event through `send`.
+        let (mut lines, mut legacy) = link(false);
+        assert!(legacy.send(&msg).await);
+        stripped(&metrics_of(&next(&mut lines).await));
+        // The shared message kept its fields.
+        assert!(has_tagged_limits(&msg));
+        let (mut lines, mut tagged) = link(true);
+        assert!(tagged.send(&msg).await);
+        let metrics = metrics_of(&next(&mut lines).await);
+        assert_eq!(
+            metrics.seven_day_window,
+            Some(crate::fleet::SecondWindow::Month)
+        );
+        assert_eq!((metrics.five_hour, metrics.seven_day), (Some(21), Some(64)));
+        // The snapshot path.
+        let (mut lines, mut legacy) = link(false);
+        assert!(legacy.snapshot(snapshot.clone(), &devices).await);
+        stripped(&metrics_of(&next(&mut lines).await));
+        let (mut lines, mut tagged) = link(true);
+        assert!(tagged.snapshot(snapshot.clone(), &devices).await);
+        assert_eq!(
+            metrics_of(&next(&mut lines).await).seven_day_window,
+            Some(crate::fleet::SecondWindow::Month)
+        );
+        // Replay and resync go through the same two methods.
+        let (mut lines, mut legacy) = link(false);
+        assert!(
+            legacy
+                .start(FeedStart::Replay(vec![(7, event.clone())]), &devices)
+                .await
+        );
+        stripped(&metrics_of(&next(&mut lines).await));
+        let (mut lines, mut legacy) = link(false);
+        assert!(
+            legacy
+                .start(
+                    FeedStart::Resync(Resync::Overflow, snapshot.clone()),
+                    &devices
+                )
+                .await
+        );
+        assert!(matches!(next(&mut lines).await, HubFrontMsg::Resync { .. }));
+        stripped(&metrics_of(&next(&mut lines).await));
+    }
+
+    /// TASK-112: the link assembles an upload into one `Action::File`
+    /// with the exact bytes; a wrong offset, bad base64 or a chunk of a
+    /// closed upload aborts honestly; the budget refuses a third
+    /// assembly; the caps handshake gates it all.
+    #[tokio::test]
+    async fn uploads_assemble_and_fail_honestly() {
+        use base64::Engine;
+        let dir = TempDir::new("front-upload");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let front = front(&devices, Bus::new(4, Instant::now()));
+        let bytes: Vec<u8> = (0..40_000u32).map(|n| (n % 251) as u8).collect();
+        let b64 = |piece: &[u8]| base64::engine::general_purpose::STANDARD.encode(piece);
+        let new_link = || Link {
+            conn: 1,
+            out: Out::Tcp(Box::new(tokio::io::duplex(1 << 16).1)),
+            liveness: Liveness::new(Some(Heartbeat::default())),
+            tagged_limits: false,
+            accepts_files: true,
+            upload: None,
+        };
+        // The happy path: start, two chunks, one Action::File.
+        let mut link = new_link();
+        let start = start_upload(
+            &front,
+            &mut link,
+            7,
+            S.into(),
+            "a.bin".into(),
+            bytes.len() as u64,
+            "cap".into(),
+        );
+        assert!(matches!(
+            start,
+            UploadStart::Answer(HubFrontMsg::FileProgress {
+                op: 7,
+                next_offset: 0
+            })
+        ));
+        let (first, second) = bytes.split_at(proto::FRONT_FILE_CHUNK);
+        let ChunkStep::More(HubFrontMsg::FileProgress { next_offset, .. }) =
+            push_chunk(&mut link, 7, 0, &b64(first))
+        else {
+            panic!("more");
+        };
+        assert_eq!(next_offset, proto::FRONT_FILE_CHUNK as u64);
+        let ChunkStep::Ready(action) = push_chunk(&mut link, 7, next_offset, &b64(second)) else {
+            panic!("ready");
+        };
+        let Action::File {
+            session,
+            name,
+            size,
+            bytes: got,
+            text,
+            ..
+        } = *action
+        else {
+            panic!("a file action");
+        };
+        assert_eq!(
+            (session.as_str(), name.as_str(), size),
+            (S, "a.bin", bytes.len() as u64)
+        );
+        assert_eq!(got, bytes, "the exact bytes");
+        assert_eq!(text, "cap");
+        assert!(link.upload.is_none(), "the upload closed");
+        // An empty file finishes at the start.
+        let UploadStart::Ready(_, action) = start_upload(
+            &front,
+            &mut link,
+            8,
+            S.into(),
+            "e.bin".into(),
+            0,
+            String::new(),
+        ) else {
+            panic!("an empty file is ready at once");
+        };
+        assert!(matches!(action, Action::File { size: 0, .. }));
+        drop(action); // its permit goes back to the budget
+        // Oversize and a bad name refuse at the start.
+        for (name, size) in [
+            ("big.bin", MAX_FRONT_FILE + 1),
+            ("", 3),
+            (&"x".repeat(200), 3),
+        ] {
+            let start = start_upload(
+                &front,
+                &mut link,
+                9,
+                S.into(),
+                name.to_string(),
+                size,
+                String::new(),
+            );
+            let UploadStart::Answer(HubFrontMsg::ActionAck {
+                outcome: ActionOutcome::Refused { .. },
+                ..
+            }) = start
+            else {
+                panic!("a refusal for {name:?}/{size}");
+            };
+        }
+        // A second upload while one is open is Busy.
+        let _ = start_upload(
+            &front,
+            &mut link,
+            10,
+            S.into(),
+            "a.bin".into(),
+            10,
+            String::new(),
+        );
+        let start = start_upload(
+            &front,
+            &mut link,
+            11,
+            S.into(),
+            "b.bin".into(),
+            10,
+            String::new(),
+        );
+        assert!(matches!(
+            start,
+            UploadStart::Answer(HubFrontMsg::ActionAck {
+                outcome: ActionOutcome::Refused {
+                    kind: RefusalKind::Busy,
+                    ..
+                },
+                ..
+            })
+        ));
+        // A wrong offset aborts the open upload.
+        let ChunkStep::Broken(HubFrontMsg::ActionAck { op: 10, .. }) =
+            push_chunk(&mut link, 10, 5, &b64(b"12345"))
+        else {
+            panic!("broken on a wrong offset");
+        };
+        assert!(link.upload.is_none());
+        // Bad base64 aborts too.
+        let _ = start_upload(
+            &front,
+            &mut link,
+            12,
+            S.into(),
+            "a.bin".into(),
+            10,
+            String::new(),
+        );
+        assert!(matches!(
+            push_chunk(&mut link, 12, 0, "!!!"),
+            ChunkStep::Broken(_)
+        ));
+        // A chunk with no open upload is an honest refusal.
+        assert!(matches!(
+            push_chunk(&mut link, 12, 0, &b64(b"12345")),
+            ChunkStep::Broken(_)
+        ));
+        // The hub budget: two concurrent assemblies, the third is Busy.
+        let mut one = new_link();
+        let mut two = new_link();
+        let mut three = new_link();
+        let _ = start_upload(&front, &mut one, 1, S.into(), "1".into(), 10, String::new());
+        let _ = start_upload(&front, &mut two, 2, S.into(), "2".into(), 10, String::new());
+        let start = start_upload(
+            &front,
+            &mut three,
+            3,
+            S.into(),
+            "3".into(),
+            10,
+            String::new(),
+        );
+        assert!(matches!(
+            start,
+            UploadStart::Answer(HubFrontMsg::ActionAck {
+                outcome: ActionOutcome::Refused {
+                    kind: RefusalKind::Busy,
+                    ..
+                },
+                ..
+            })
+        ));
+        // Dropping a link frees its slot.
+        drop(one);
+        let start = start_upload(
+            &front,
+            &mut three,
+            4,
+            S.into(),
+            "3".into(),
+            10,
+            String::new(),
+        );
+        assert!(matches!(
+            start,
+            UploadStart::Answer(HubFrontMsg::FileProgress { .. })
+        ));
+        // An idle upload expires with its refusal.
+        let upload = three.upload.as_mut().expect("open");
+        upload.last_chunk = tokio::time::Instant::now() - UPLOAD_IDLE - Duration::from_secs(1);
+        assert!(matches!(
+            expire_upload(&mut three),
+            Some(HubFrontMsg::ActionAck {
+                outcome: ActionOutcome::Refused {
+                    kind: RefusalKind::Failed,
+                    ..
+                },
+                ..
+            })
+        ));
+    }
+
+    /// The attach caps decide the strip: two links on one hub, one
+    /// announcing `limit_windows`, one not; the replayed event reaches them
+    /// tagged and stripped respectively.
+    #[tokio::test]
+    async fn attach_caps_decide_the_limit_strip() {
+        use crate::hub::fleet::Start;
+        for (caps, tagged) in [
+            (vec![CAP_LIMIT_WINDOWS.to_owned()], true),
+            (Vec::new(), false),
+        ] {
+            let dir = TempDir::new("front-caps");
+            let devices = Devices::open(dir.path(), None).unwrap();
+            let code = devices.mint_frontend_code(anna(), "Анна").unwrap();
+            let joined = devices
+                .join_as(&code, "desk", wire::Role::Frontend)
+                .unwrap();
+            let (fleet, mut asks) = mpsc::channel::<FleetAsk>(4);
+            tokio::spawn(async move {
+                while let Some(ask) = asks.recv().await {
+                    let (tx, rx) = broadcast::channel(4);
+                    drop(tx);
+                    let _ = ask.reply.send(Attached {
+                        start: Start::Replay(vec![Arc::new(Envelope {
+                            seq: 1,
+                            slot: Some(1),
+                            event: Event::SessionUpsert(Box::new(tagged_session())),
+                        })]),
+                        rx,
+                        cursor: crate::fleet::Cursor { epoch: 1, seq: 1 },
+                    });
+                }
+            });
+            let front = Front {
+                fleet,
+                devices: devices.clone(),
+                allowlist: [anna().expose()].into_iter().collect(),
+                names: Names::default(),
+                links: Arc::default(),
+                cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
+                uploads: Arc::default(),
+                heartbeat: Heartbeat::default(),
+                items: mpsc::channel(1).0,
+                actions: mpsc::channel(1).0,
+                watches: Watches::default(),
+                live: broadcast::channel(1).0,
+                counters: ItemCounters::default(),
+            };
+            let (up_tx, up) = mpsc::channel(4);
+            let attach = FrontMsg::AttachFrontend {
+                since: None,
+                caps,
+                client: Default::default(),
+            };
+            up_tx.send(Up::Frame(proto::encode(&attach))).await.unwrap();
+            let (client, hub) = tokio::io::duplex(1 << 16);
+            let who = Who::Frontend {
+                id: joined.id,
+                owner: anna(),
+            };
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+            let link = tokio::spawn(run_link(
+                1,
+                peer,
+                who,
+                Instant::now() + WAIT,
+                up,
+                Out::Tcp(Box::new(hub)),
+                front,
+            ));
+            let mut lines = TokioBufReader::new(client).lines();
+            let HubFrontMsg::Attached { caps, .. } = next(&mut lines).await else {
+                panic!("attached");
+            };
+            // The hub announces the TASK-112 capabilities (echo, interrupt).
+            assert!(caps.iter().any(|cap| cap == CAP_ECHO));
+            assert!(caps.iter().any(|cap| cap == CAP_INTERRUPT));
+            let metrics = metrics_of(&next(&mut lines).await);
+            assert_eq!(
+                metrics.seven_day_window.is_some(),
+                tagged,
+                "caps {tagged}: {metrics:?}"
+            );
+            drop(up_tx);
+            tokio::time::timeout(WAIT, link).await.unwrap().unwrap();
+        }
     }
 
     /// The link counts itself before its fleet ask: the actor that wakes on
@@ -1106,6 +1933,7 @@ mod tests {
             names: Names::default(),
             links: links.clone(),
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
+            uploads: Arc::default(),
             heartbeat: Heartbeat::default(),
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,
@@ -1187,6 +2015,9 @@ mod tests {
                 })
                 .collect(),
             compacting: None,
+            // The compacted line is computed from numbers only; 80 bytes
+            // covers its longest wording.
+            compacted: Some("c".repeat(80)),
             metrics: None,
             children: vec![Child {
                 id: format!("a{n:016x}"),
@@ -1205,6 +2036,7 @@ mod tests {
                 ordinal: 1,
                 current_session: Some(session.id.clone()),
                 state: SlotPhase::Waiting,
+                domain: None,
             })
             .collect();
         let interactions = (0..MAX_PROMPTS)
@@ -1250,6 +2082,9 @@ mod tests {
             conn: 1,
             out: Out::Tcp(Box::new(hub)),
             liveness: Liveness::new(Some(Heartbeat::default())),
+            tagged_limits: false,
+            accepts_files: false,
+            upload: None,
         };
         let sent = tokio::spawn(async move { link.snapshot(snapshot, &devices).await });
         let mut lines = TokioBufReader::new(client).lines();
@@ -1326,6 +2161,9 @@ mod tests {
             conn: 1,
             out: Out::Tcp(Box::new(hub)),
             liveness: Liveness::new(Some(Heartbeat::default())),
+            tagged_limits: false,
+            accepts_files: false,
+            upload: None,
         };
         let (up, mut up_rx) = mpsc::channel(16);
         let who = Who::Frontend {
@@ -1700,6 +2538,9 @@ mod tests {
             conn: 1,
             out: Out::Tcp(Box::new(hub)),
             liveness: Liveness::new(Some(Heartbeat::default())),
+            tagged_limits: false,
+            accepts_files: false,
+            upload: None,
         };
         let (up, mut up_rx) = mpsc::channel(16);
         let who = Who::Frontend {
@@ -1754,6 +2595,7 @@ mod tests {
             op,
             session: S.into(),
             text: "hi".into(),
+            echo: None,
         }
     }
 
@@ -1765,7 +2607,7 @@ mod tests {
         assert_eq!(ask.frontend, rig.id);
         assert_eq!(ask.by, None, "no name outside a team");
         assert_eq!(ask.op, 7);
-        let Action::Submit { session, text } = ask.action else {
+        let Action::Submit { session, text, .. } = ask.action else {
             panic!("a submit");
         };
         assert_eq!((session.as_str(), text.as_str()), (S, "hi"));
@@ -1777,6 +2619,45 @@ mod tests {
                 outcome: ActionOutcome::Accepted
             }
         );
+    }
+
+    /// TASK-112: an `interrupt` frame is forwarded as an action and acked;
+    /// a malformed session id is an error, never forwarded.
+    #[tokio::test]
+    async fn an_interrupt_is_forwarded_and_acked() {
+        let mut rig = actions_rig("front-interrupt", false);
+        rig.send(FrontMsg::Interrupt {
+            op: 9,
+            session: S.into(),
+        })
+        .await;
+        let ask = rig.ask().await;
+        assert_eq!(ask.op, 9);
+        let Action::Interrupt { session } = ask.action else {
+            panic!("an interrupt");
+        };
+        assert_eq!(session, S);
+        let _ = ask.reply.send(ActionOutcome::Accepted);
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::ActionAck {
+                op: 9,
+                outcome: ActionOutcome::Accepted
+            }
+        );
+        rig.send(FrontMsg::Interrupt {
+            op: 10,
+            session: "../x".into(),
+        })
+        .await;
+        assert!(matches!(
+            rig.frame().await,
+            HubFrontMsg::Error {
+                code: ErrorCode::Malformed,
+                ..
+            }
+        ));
+        assert!(rig.actions.try_recv().is_err(), "never forwarded");
     }
 
     #[tokio::test]
@@ -1796,11 +2677,13 @@ mod tests {
                 op: 1,
                 session: "../x".into(),
                 text: "hi".into(),
+                echo: None,
             },
             FrontMsg::Submit {
                 op: 2,
                 session: S.into(),
                 text: "x".repeat(MAX_SUBMIT_TEXT + 1),
+                echo: None,
             },
             FrontMsg::Decide {
                 op: 3,
@@ -1811,6 +2694,19 @@ mod tests {
                 op: 4,
                 key: InteractionKey("p1".into()),
                 reply: proto::QuestionReply::Terminal,
+            },
+            // TASK-112: an echo token outside [a-z0-9]{1,32}.
+            FrontMsg::Submit {
+                op: 5,
+                session: S.into(),
+                text: "hi".into(),
+                echo: Some("NOT-HEX!".into()),
+            },
+            FrontMsg::Submit {
+                op: 6,
+                session: S.into(),
+                text: "hi".into(),
+                echo: Some("a".repeat(33)),
             },
         ] {
             rig.send(msg).await;

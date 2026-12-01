@@ -179,6 +179,7 @@ async fn permission_relay_logs_carry_no_request_and_no_user_id() {
         .send(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: r"C:\w\p".into(),
@@ -198,6 +199,7 @@ async fn permission_relay_logs_carry_no_request_and_no_user_id() {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .expect("agent");

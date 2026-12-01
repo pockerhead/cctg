@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -78,10 +79,55 @@ impl Fetch for BotApi {
 pub struct Job {
     pub slot: SlotId,
     pub transfer_id: u64,
-    pub file: Attachment,
+    pub source: Source,
     pub content: String,
     pub meta: BTreeMap<String, String>,
     pub to_agent: mpsc::Sender<HubMsg>,
+    /// Set by the slots actor when the job must not go out anymore: its
+    /// session generation ended while it waited (a frontend file and a
+    /// `/clear`, TASK-112). Checked before the first frame and again before
+    /// every next one (TASK-112 QA): a job caught mid-send stops, and the
+    /// frames already queued are dropped unsent by the link's writer.
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    /// A job nobody cancels (the topic's files: their session binding is
+    /// re-checked at the hand-over by the slots actor itself).
+    pub fn uncancellable(
+        slot: SlotId,
+        transfer_id: u64,
+        source: Source,
+        content: String,
+        meta: BTreeMap<String, String>,
+        to_agent: mpsc::Sender<HubMsg>,
+    ) -> Self {
+        Self {
+            slot,
+            transfer_id,
+            source,
+            content,
+            meta,
+            to_agent,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Where a job's bytes come from (TASK-112).
+#[derive(Debug)]
+pub enum Source {
+    /// Telegram: downloaded here, at most [`files::MAX_DOWNLOAD`].
+    Telegram { file: Attachment },
+    /// A frontend's upload, already whole; `front` rides the `file_start`
+    /// so the agent answers with a `front_file_done` receipt. The permit
+    /// is the hub's upload budget, freed when the job is done.
+    Bytes {
+        name: String,
+        bytes: Vec<u8>,
+        front: bool,
+        _permit: super::front::UploadPermit,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +140,9 @@ pub enum Fetched {
     Failed,
     /// The agent's link closed first; the message waits for the next agent.
     LinkClosed,
+    /// The job's session generation ended mid-send (TASK-112): the frames
+    /// not yet queued are never sent, so the agent cannot complete the file.
+    Cancelled,
 }
 
 /// Runs the jobs one at a time until the actor drops the sender; `done`
@@ -104,49 +153,131 @@ pub async fn serve<F: Fetch>(
     done: impl Fn(SlotId, u64, Fetched) + Send + 'static,
 ) {
     while let Some(job) = jobs.recv().await {
-        let outcome = hand(fetch.as_ref(), &job).await;
-        done(job.slot, job.transfer_id, outcome);
+        let (slot, transfer_id) = (job.slot, job.transfer_id);
+        let outcome = hand(fetch.as_ref(), job).await;
+        done(slot, transfer_id, outcome);
     }
 }
 
-async fn hand<F: Fetch>(fetch: &F, job: &Job) -> Fetched {
-    // Nothing is downloaded for an agent that is gone.
+async fn hand<F: Fetch>(fetch: &F, job: Job) -> Fetched {
+    // Nothing is downloaded or sent for an agent that is gone, or for a job
+    // whose session generation ended while it waited in the queue.
     if job.to_agent.is_closed() {
         return Fetched::LinkClosed;
     }
-    let kind = job.file.kind;
-    let download = match download(fetch, &job.file.file_id, files::MAX_DOWNLOAD).await {
-        Ok(download) => download,
-        Err(error) if error.is_too_big() => {
-            info!(
-                kind = kind.as_str(),
-                "file from the topic too big for a bot to download"
-            );
-            return Fetched::TooBig;
+    if job.cancel.load(Ordering::Relaxed) {
+        return Fetched::Cancelled;
+    }
+    // The job's parts move: a 50 MiB upload is sent from its one buffer,
+    // never from a copy of it (the hub's budget counts one).
+    let Job {
+        transfer_id,
+        source,
+        content,
+        meta,
+        to_agent,
+        cancel,
+        ..
+    } = job;
+    match source {
+        Source::Telegram { file } => {
+            let kind = file.kind;
+            let download = match download(fetch, &file.file_id, files::MAX_DOWNLOAD).await {
+                Ok(download) => download,
+                Err(error) if error.is_too_big() => {
+                    info!(
+                        kind = kind.as_str(),
+                        "file from the topic too big for a bot to download"
+                    );
+                    return Fetched::TooBig;
+                }
+                Err(error) => {
+                    warn!(%error, kind = kind.as_str(), "file from the topic not downloaded");
+                    return Fetched::Failed;
+                }
+            };
+            let name = file
+                .name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| files::default_name(kind, download.path.as_deref()));
+            send_file(
+                &to_agent,
+                transfer_id,
+                &content,
+                &meta,
+                name,
+                kind,
+                false,
+                download.bytes,
+                &cancel,
+            )
+            .await
         }
-        Err(error) => {
-            warn!(%error, kind = kind.as_str(), "file from the topic not downloaded");
-            return Fetched::Failed;
+        Source::Bytes {
+            name,
+            bytes,
+            front,
+            // The hub's upload budget stays reserved until the send is over.
+            _permit,
+        } => {
+            let kind = if files::is_photo(&bytes) {
+                crate::wire::FileKind::Photo
+            } else {
+                crate::wire::FileKind::Document
+            };
+            send_file(
+                &to_agent,
+                transfer_id,
+                &content,
+                &meta,
+                name,
+                kind,
+                front,
+                bytes,
+                &cancel,
+            )
+            .await
         }
-    };
-    let size = download.bytes.len() as u64;
-    let name = job
-        .file
-        .name
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| files::default_name(kind, download.path.as_deref()));
+    }
+}
+
+/// `FileStart` and the ordered chunks of one file into the agent's queue,
+/// paced by [`files::room`] (TASK-112: the shared send half of both
+/// sources; the one sequential [`serve`] loop is what keeps two transfers
+/// from ever interleaving on one agent link). The cancel flag is checked
+/// before every frame (TASK-112 QA): a job whose session generation ended
+/// mid-send stops here, so the frames that would complete the file are
+/// never queued behind the full link queue.
+#[allow(clippy::too_many_arguments)]
+async fn send_file(
+    to_agent: &mpsc::Sender<HubMsg>,
+    transfer_id: u64,
+    content: &str,
+    meta: &BTreeMap<String, String>,
+    name: String,
+    kind: crate::wire::FileKind,
+    front: bool,
+    bytes: Vec<u8>,
+    cancel: &AtomicBool,
+) -> Fetched {
+    let size = bytes.len() as u64;
     let start = HubMsg::FileStart {
-        transfer_id: job.transfer_id,
+        transfer_id,
         name,
         size,
         kind,
-        content: job.content.clone(),
-        meta: job.meta.clone(),
+        content: content.to_owned(),
+        meta: meta.clone(),
+        front,
     };
-    let chunks = files::chunks(job.transfer_id, &download.bytes).map(HubMsg::FileChunk);
+    let chunks = files::chunks(transfer_id, &bytes).map(HubMsg::FileChunk);
     for message in std::iter::once(start).chain(chunks) {
-        if !files::room(&job.to_agent).await || job.to_agent.send(message).await.is_err() {
+        if cancel.load(Ordering::Relaxed) {
+            debug!("file of a cancelled transfer not sent on");
+            return Fetched::Cancelled;
+        }
+        if !files::room(to_agent).await || to_agent.send(message).await.is_err() {
             return Fetched::LinkClosed;
         }
     }
@@ -215,19 +346,21 @@ mod tests {
     }
 
     fn job(file_id: &str, to_agent: mpsc::Sender<HubMsg>) -> Job {
-        Job {
-            slot: SlotId(2),
-            transfer_id: 7,
-            file: Attachment {
-                kind: FileKind::Voice,
-                file_id: file_id.into(),
-                name: None,
-                size: None,
+        Job::uncancellable(
+            SlotId(2),
+            7,
+            Source::Telegram {
+                file: Attachment {
+                    kind: FileKind::Voice,
+                    file_id: file_id.into(),
+                    name: None,
+                    size: None,
+                },
             },
-            content: "words".into(),
-            meta: [("message_id".to_owned(), "5".to_owned())].into(),
+            "words".into(),
+            [("message_id".to_owned(), "5".to_owned())].into(),
             to_agent,
-        }
+        )
     }
 
     #[tokio::test]
@@ -245,7 +378,7 @@ mod tests {
             }
             got
         });
-        let outcome = hand(&fetch, &job("f", to_agent)).await;
+        let outcome = hand(&fetch, job("f", to_agent)).await;
         assert_eq!(
             outcome,
             Fetched::Handed {
@@ -263,6 +396,7 @@ mod tests {
                 kind: FileKind::Voice,
                 content: "words".into(),
                 meta: [("message_id".to_owned(), "5".to_owned())].into(),
+                front: false,
             }
         );
         let mut assembly = files::Assembly::new(bytes.len() as u64);
@@ -283,18 +417,75 @@ mod tests {
         };
         let (to_agent, from_hub) = mpsc::channel(8);
         assert_eq!(
-            hand(&fetch, &job("big", to_agent.clone())).await,
+            hand(&fetch, job("big", to_agent.clone())).await,
             Fetched::TooBig
         );
         assert_eq!(
-            hand(&fetch, &job("gone", to_agent.clone())).await,
+            hand(&fetch, job("gone", to_agent.clone())).await,
             Fetched::Failed
         );
         drop(from_hub);
         // A closed link is not downloaded for.
         let calls = *fetch.calls.lock().unwrap();
-        assert_eq!(hand(&fetch, &job("f", to_agent)).await, Fetched::LinkClosed);
+        assert_eq!(hand(&fetch, job("f", to_agent)).await, Fetched::LinkClosed);
         assert_eq!(*fetch.calls.lock().unwrap(), calls);
+    }
+
+    /// A job cancelled while it waited (its session generation ended,
+    /// TASK-112) sends no frame at all.
+    #[tokio::test]
+    async fn a_cancelled_job_sends_nothing() {
+        let fetch = OneFile {
+            bytes: b"x".to_vec(),
+            calls: Mutex::new(0),
+        };
+        let (to_agent, mut from_hub) = mpsc::channel(8);
+        let cancelled = job("f", to_agent);
+        cancelled
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(hand(&fetch, cancelled).await, Fetched::Cancelled);
+        assert!(from_hub.try_recv().is_err(), "no frame went out");
+    }
+
+    /// A job cancelled mid-send (TASK-112 QA: the rebind came while its
+    /// frames filled the link queue) stops at the next frame: the chunks
+    /// that would complete the file are never queued.
+    #[tokio::test]
+    async fn a_job_cancelled_mid_send_sends_no_more_frames() {
+        let bytes = vec![7u8; files::CHUNK * 4];
+        let fetch = OneFile {
+            bytes,
+            calls: Mutex::new(0),
+        };
+        // Room for one frame: the worker is paced by the reading test.
+        let (to_agent, mut from_hub) = mpsc::channel(1);
+        let cancelled = job("f", to_agent);
+        let flag = cancelled.cancel.clone();
+        let handing = tokio::spawn(async move { hand(&fetch, cancelled).await });
+        assert!(matches!(
+            from_hub.recv().await,
+            Some(HubMsg::FileStart { .. })
+        ));
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        // A frame already past its check may still go out; the worker then
+        // stops, and the file can never complete on the agent. The channel
+        // is drained while the worker finishes: its last send may be
+        // blocked on the full one-frame queue.
+        let mut handing = handing;
+        let mut chunks = 0;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut handing => break outcome.unwrap(),
+                msg = from_hub.recv() => {
+                    if msg.is_some() {
+                        chunks += 1;
+                    }
+                }
+            }
+        };
+        assert_eq!(outcome, Fetched::Cancelled);
+        assert!(chunks < 4, "the file was not completed ({chunks} chunks)");
     }
 
     #[tokio::test]
@@ -306,8 +497,11 @@ mod tests {
         };
         let (to_agent, mut from_hub) = mpsc::channel(64);
         let mut named = job("f", to_agent.clone());
-        named.file.name = Some("отчёт.pdf".into());
-        let handing = tokio::spawn(async move { hand(&fetch, &named).await });
+        let Source::Telegram { file } = &mut named.source else {
+            panic!("a telegram source");
+        };
+        file.name = Some("отчёт.pdf".into());
+        let handing = tokio::spawn(async move { hand(&fetch, named).await });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         // Nobody reads: at most AHEAD lines wait in the link queue.
         assert!(to_agent.max_capacity() - to_agent.capacity() <= files::AHEAD);
@@ -354,7 +548,7 @@ mod tests {
             error: || ApiError::RetryAfter(std::time::Duration::from_secs(3)),
         };
         assert_eq!(
-            hand(&flood, &job("f", link())).await,
+            hand(&flood, job("f", link())).await,
             Fetched::Handed { size: 2 }
         );
         let outage = Flaky {
@@ -365,7 +559,7 @@ mod tests {
             },
         };
         assert_eq!(
-            hand(&outage, &job("f", link())).await,
+            hand(&outage, job("f", link())).await,
             Fetched::Handed { size: 2 }
         );
         // A refusal is final; so is an outage that does not end.
@@ -376,7 +570,7 @@ mod tests {
                 description: "Bad Request: wrong file_id".into(),
             },
         };
-        assert_eq!(hand(&refusal, &job("f", link())).await, Fetched::Failed);
+        assert_eq!(hand(&refusal, job("f", link())).await, Fetched::Failed);
         let down = Flaky {
             failures: Mutex::new(u32::MAX),
             error: || ApiError::Telegram {
@@ -384,6 +578,6 @@ mod tests {
                 description: "Internal Server Error".into(),
             },
         };
-        assert_eq!(hand(&down, &job("f", link())).await, Fetched::Failed);
+        assert_eq!(hand(&down, job("f", link())).await, Fetched::Failed);
     }
 }

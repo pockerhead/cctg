@@ -417,7 +417,9 @@ use super::devices::{Devices, Revoked};
 use super::fetch::{self, Fetch, Fetched};
 use super::fleet;
 use super::groups::{self, GroupLookup, KnownGroups, Membership, Missing, PickAction, PickRow};
-use super::ingress::{AgentEvent, MAX_PERMISSION_WAITS, PermissionAsk, QuestionAsk};
+use super::ingress::{
+    AgentEvent, CancelledFiles, MAX_PERMISSION_WAITS, PermissionAsk, QuestionAsk,
+};
 use super::items::{
     self, ItemCounters, ItemsAsk, ItemsReply, LivePage, MAX_AGENT_ITEM_READS,
     MAX_QUEUED_ITEM_READS, ReadKey, Watches,
@@ -1443,13 +1445,45 @@ impl Shown {
     }
 }
 
+/// A frontend's file between the fetch queue and the agent's receipt
+/// (TASK-112): where its one `action_ack` goes. `cancel` stops the queued
+/// job when the session generation it was accepted for ends (a `/clear`
+/// moves the same agent link to a successor): the file must not reach the
+/// successor, and the op never replays the successor's receipt.
+struct FrontFetch {
+    frontend: String,
+    op: u64,
+    session: String,
+    conn: u64,
+    until: Instant,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// How long a queued frontend file may wait for its fetch (TASK-112).
+const FRONT_FETCH_FOR: Duration = Duration::from_secs(15 * 60);
+/// How long the agent may take to save a handed frontend file (TASK-112).
+const FRONT_RECEIPT_FOR: Duration = Duration::from_secs(60);
+const FILE_OLD_AGENT_NOTICE: &str =
+    "Сессия работает на старом агенте: обновите cctg на той машине, чтобы слать файлы.";
+const FILE_FAILED_NOTICE: &str = "Файл не удалось передать сессии, попробуйте ещё раз.";
+const FILE_SAVE_FAILED_NOTICE: &str = "Сессия не смогла сохранить файл на своей машине.";
+
 /// An Esc an agent was asked to write: the slot, session and connection it
 /// was asked for. An answer counts only while all three still hold.
 struct KeyAsk {
     slot: SlotId,
     session: String,
     conn: u64,
+    answer: KeyAnswer,
     until: Instant,
+}
+
+/// Where the outcome of an asked Esc goes: the topic (the status message
+/// shows it), or a frontend's `interrupt` op (TASK-112).
+#[derive(Debug, Clone)]
+enum KeyAnswer {
+    Topic,
+    Front { frontend: String, op: u64 },
 }
 
 /// Where the answer to a typed command goes (TASK-107): the topic message
@@ -1491,8 +1525,14 @@ pub struct ActionAsk {
 /// text of a prompt: none here.
 pub enum Action {
     /// A prompt or a harness `/`/`!` command for the session; the actor
-    /// classifies, like a topic message.
-    Submit { session: String, text: String },
+    /// classifies, like a topic message. `echo` is the client's opaque
+    /// correlation id (TASK-112): it rides the channel meta of a prompt as
+    /// `echo_id`; a command has no echo.
+    Submit {
+        session: String,
+        text: String,
+        echo: Option<String>,
+    },
     /// Allow or deny a permission prompt.
     Decide {
         key: InteractionKey,
@@ -1503,6 +1543,21 @@ pub enum Action {
         key: InteractionKey,
         reply: QuestionReply,
     },
+    /// Write Esc into the session's console, interrupting a running turn
+    /// (TASK-112). One explicit press, no double-press confirm.
+    Interrupt { session: String },
+    /// A file a frontend uploaded (TASK-112): already assembled and
+    /// digest-checked by the link; goes to the session's agent through the
+    /// one sequential fetch queue. `Debug` never prints the bytes.
+    File {
+        session: String,
+        name: String,
+        size: u64,
+        digest: String,
+        bytes: Vec<u8>,
+        text: String,
+        permit: super::front::UploadPermit,
+    },
 }
 
 /// What the dedup book records of an action: its kind and target, not the
@@ -1510,19 +1565,57 @@ pub enum Action {
 /// repeated op with another target is a client bug).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActionShape {
-    Submit { session: String },
-    Decide { key: InteractionKey },
-    Answer { key: InteractionKey },
+    Submit {
+        session: String,
+        echo: Option<String>,
+    },
+    Decide {
+        key: InteractionKey,
+    },
+    Answer {
+        key: InteractionKey,
+    },
+    Interrupt {
+        session: String,
+    },
+    /// A file by its target and identity (TASK-112): a repeated op with
+    /// another name, caption, size or digest is a client bug — the caption
+    /// is part of the identity, a changed one was never delivered.
+    File {
+        session: String,
+        name: String,
+        size: u64,
+        digest: String,
+        text: String,
+    },
 }
 
 impl ActionShape {
     fn of(action: &Action) -> Self {
         match action {
-            Action::Submit { session, .. } => Self::Submit {
+            Action::Submit { session, echo, .. } => Self::Submit {
                 session: session.clone(),
+                echo: echo.clone(),
             },
             Action::Decide { key, .. } => Self::Decide { key: key.clone() },
             Action::Answer { key, .. } => Self::Answer { key: key.clone() },
+            Action::Interrupt { session } => Self::Interrupt {
+                session: session.clone(),
+            },
+            Action::File {
+                session,
+                name,
+                size,
+                digest,
+                text,
+                ..
+            } => Self::File {
+                session: session.clone(),
+                name: name.clone(),
+                size: *size,
+                digest: digest.clone(),
+                text: text.clone(),
+            },
         }
     }
 }
@@ -2081,6 +2174,9 @@ struct Conn {
     client: Option<Client>,
     /// It takes files ([`crate::wire::Register::files`]).
     files: bool,
+    /// It takes a frontend's file and receipts it
+    /// ([`crate::wire::Register::front_files`], TASK-112).
+    front_files: bool,
     /// It reads its session's files ([`crate::wire::Register::session_reads`]).
     session_reads: bool,
     /// It passes status line numbers on and is told its session
@@ -2088,6 +2184,21 @@ struct Conn {
     status_lines: bool,
     /// Its last `bound` found the queue full; told again on a tick.
     untold: bool,
+    /// `file_cancel`s that found the queue full; told again on a tick
+    /// (TASK-112).
+    cancel_untold: Vec<u64>,
+    /// Publish grants that found the queue full; told again on a tick,
+    /// each re-validated against the fetch book first (TASK-112).
+    grant_untold: Vec<u64>,
+    /// When the deferred grants retry, fixed once when the first of them
+    /// was deferred (TASK-112 QA round 7): recomputing `now +
+    /// BOUND_RETRY` after every actor event would let steady unrelated
+    /// traffic postpone the retry past the agent's grant wait. `Some`
+    /// exactly while `grant_untold` is not empty.
+    grant_retry_at: Option<Instant>,
+    /// Shared with the link's writer: frames of a cancelled transfer still
+    /// in the queue are dropped unsent (TASK-112, [`CancelledFiles`]).
+    cancelled_files: CancelledFiles,
     /// It is leaving after an update answer: bound to nothing, never
     /// rebound by its claude pid.
     leaving: bool,
@@ -2312,12 +2423,19 @@ pub struct Slots {
     /// Compactions of live top-level sessions, running or ended and waiting
     /// for their numbers.
     compactions: HashMap<String, Compaction>,
+    /// The summary line of each session's last ended compaction, exactly as
+    /// its topic got it (TASK-112): projected to frontends, never
+    /// synthesized from a running state that expired.
+    compacted: HashMap<String, String>,
     /// Status messages by slot.
     shown: HashMap<SlotId, Shown>,
     /// The bottom of each topic the hub posts into (TASK-062).
     bottoms: HashMap<Place, Bottom>,
     /// Keys agents were asked to press, by key id.
     key_asks: HashMap<u64, KeyAsk>,
+    /// Frontend files between the fetch queue and the agent's receipt
+    /// (TASK-112), by transfer id.
+    front_fetches: HashMap<u64, FrontFetch>,
     /// Commands agents were asked to type, by command id.
     command_asks: HashMap<u64, CommandAsk>,
     /// Update presses by session.
@@ -2607,9 +2725,11 @@ impl Slots {
             reactions: 0,
             activity: HashMap::new(),
             compactions: HashMap::new(),
+            compacted: HashMap::new(),
             shown: HashMap::new(),
             bottoms: HashMap::new(),
             key_asks: HashMap::new(),
+            front_fetches: HashMap::new(),
             command_asks: HashMap::new(),
             updates: HashMap::new(),
             sandbox_asks: HashMap::new(),
@@ -2880,6 +3000,7 @@ impl Slots {
             questions: &self.questions,
             activity: &self.activity,
             compacting,
+            compacted: &self.compacted,
             started_agents: &self.started_agents,
             now,
         };
@@ -3089,11 +3210,25 @@ impl Slots {
         } else {
             deadline.min(now + BODY_RETRY_CHECK)
         };
-        let deadline = if self.conns.values().any(|bound| bound.untold) {
+        let deadline = if self
+            .conns
+            .values()
+            .any(|bound| bound.untold || !bound.cancel_untold.is_empty())
+        {
             deadline.min(now + BOUND_RETRY)
         } else {
             deadline
         };
+        // A deferred publish grant retries at the instant fixed when it was
+        // first deferred (TASK-112 QA round 7), never re-derived from `now`:
+        // a past instant must still wake the actor at once, or an event
+        // burst that outlasted the instant would starve the retry.
+        let deadline = self
+            .conns
+            .values()
+            .filter(|bound| !bound.grant_untold.is_empty())
+            .filter_map(|bound| bound.grant_retry_at)
+            .fold(deadline, Instant::min);
         let deadline = self
             .gathers
             .values()
@@ -3154,6 +3289,7 @@ impl Slots {
                 conn,
                 register,
                 to_agent,
+                cancelled_files,
             } => {
                 let session = self.agent_session(&register);
                 if let Some(hub) = self.options.build.as_deref() {
@@ -3168,7 +3304,7 @@ impl Slots {
                         );
                     }
                 }
-                if self.registry.agent_connected(&session, conn) {
+                if self.bind_agent(&session, conn) {
                     info!(
                         conn,
                         session = short(&session),
@@ -3201,9 +3337,14 @@ impl Slots {
                         },
                         client: register.client,
                         files: register.files,
+                        front_files: register.front_files,
                         session_reads: register.session_reads,
                         status_lines: register.status_lines,
                         untold: false,
+                        cancel_untold: Vec::new(),
+                        grant_untold: Vec::new(),
+                        grant_retry_at: None,
+                        cancelled_files,
                         leaving: false,
                         private_place: register.private_place,
                         enrolled: register.enrolled,
@@ -3260,6 +3401,12 @@ impl Slots {
                     }
                     AgentMsg::ConsoleKeyWritten { key_id, written } => {
                         self.on_key_written(conn, &session, key_id, written);
+                    }
+                    AgentMsg::FrontFileDone { transfer_id, saved } => {
+                        self.on_front_file_done(conn, transfer_id, saved);
+                    }
+                    AgentMsg::FrontFileReady { transfer_id } => {
+                        self.on_front_file_ready(conn, transfer_id);
                     }
                     AgentMsg::ConsoleCommandTyped {
                         command_id,
@@ -3436,7 +3583,7 @@ impl Slots {
         let Some(heir) = self.heir(session) else {
             return;
         };
-        if self.registry.agent_connected(session, heir) {
+        if self.bind_agent(session, heir) {
             info!(
                 conn = heir,
                 gone,
@@ -3512,11 +3659,12 @@ impl Slots {
         let rebound_at = StdInstant::now();
         let old = std::mem::replace(&mut bound.session, session.clone());
         bound.bindings.push((rebound_at, session.clone()));
+        self.cancel_front_fetches(conn, &old);
         self.registry.agent_disconnected(&old, conn);
         if self.pending.get(&old) == Some(&conn) {
             self.pending.remove(&old);
         }
-        if self.registry.agent_connected(&session, conn) {
+        if self.bind_agent(&session, conn) {
             info!(
                 conn,
                 from = short(&old),
@@ -3558,6 +3706,15 @@ impl Slots {
             self.scanned.remove(session);
             self.title_failures.remove(session);
         }
+        // The hook's really-ended sessions — its own SessionEnd (a nested
+        // `claude -p --resume`'s End, which the registry ignores, ends
+        // nothing), a start that replaced them, a reap of their dead claude
+        // processes: their frontend files are retired exactly as on a
+        // rebind (TASK-112 QA rounds 6-7), or a grant queued before the end
+        // would publish into whatever runs next.
+        for gone in &followup.ended_sessions {
+            self.retire_front_fetches_of_session(gone);
+        }
         for gone in &followup.reaped {
             info!(
                 session = short(gone),
@@ -3569,7 +3726,7 @@ impl Slots {
         if self.registry.sessions.contains_key(session)
             && let Some(conn) = self.pending.remove(session)
         {
-            self.registry.agent_connected(session, conn);
+            self.bind_agent(session, conn);
         }
         if let HookEvent::SessionStart {
             claude_pid: Some(pid),
@@ -3800,6 +3957,9 @@ impl Slots {
             return;
         };
         let line = status::compacted_line(took, compaction.before, after);
+        // The frontends get the same computed line (TASK-112), additively;
+        // a compaction whose start no topic saw tells no end anywhere.
+        self.compacted.insert(session.to_owned(), line.clone());
         self.send_messages(vec![message_op(place, line)]);
     }
 
@@ -3830,6 +3990,9 @@ impl Slots {
         for session in late {
             self.compact_told(&session, None);
         }
+        // A session the registry forgot takes its summary with it.
+        self.compacted
+            .retain(|session, _| self.registry.sessions.contains_key(session));
     }
 
     /// When the compactions need the actor next: the wait for numbers, the
@@ -6467,14 +6630,14 @@ impl Slots {
             return FileStep::Gone { delivered: words };
         };
         let transfer_id = self.transfers + 1;
-        let job = fetch::Job {
+        let job = fetch::Job::uncancellable(
             slot,
             transfer_id,
-            file,
-            content: parked.content(),
-            meta: self.inbound_meta(session, parked),
-            to_agent: bound.to_agent.clone(),
-        };
+            fetch::Source::Telegram { file },
+            parked.content(),
+            self.inbound_meta(session, parked),
+            bound.to_agent.clone(),
+        );
         if fetcher.try_send(job).is_err() {
             debug!(ordinal, "download queue full; the file waits in the slot");
             return FileStep::Wait;
@@ -6505,6 +6668,10 @@ impl Slots {
     /// is no longer the slot's live agent (its session ended meanwhile:
     /// TASK-017, the old link never takes the slot's kept messages).
     fn on_fetched(&mut self, slot: SlotId, transfer_id: u64, outcome: Fetched) {
+        // A frontend's file has its own book (TASK-112).
+        if self.on_front_fetched(transfer_id, &outcome) {
+            return;
+        }
         let Some(fetching) = self
             .fetching
             .get(&slot)
@@ -6614,6 +6781,10 @@ impl Slots {
                 self.notify_author(slot, place, buffer::LINK_LOST_WORDS_NOTICE);
             }
             Fetched::LinkClosed => self.notify_author(slot, place, buffer::LINK_LOST_NOTICE),
+            // A topic file's job is never cancelled (its binding is
+            // re-checked at the hand-over); a frontend's cancelled job has
+            // its own book and never reaches this one.
+            Fetched::Cancelled => {}
         }
         // The next kept message goes, or the offline period ends.
         self.flush(slot);
@@ -10053,7 +10224,7 @@ impl Slots {
                 shown.confirm = None;
                 shown.next_at = Some(now);
                 shown.urgent = true;
-                if !self.send_key(slot, &session, conn) {
+                if !self.send_key(slot, &session, conn, KeyAnswer::Topic) {
                     return status::ANSWER_OFFLINE;
                 }
                 info!(
@@ -10445,16 +10616,28 @@ impl Slots {
                 ask.sent = None;
                 ask.left = Some((update_id, conn));
             }
+            let mut current = session.to_owned();
             if let Some(bound) = self.conns.get_mut(&conn) {
                 bound.leaving = true;
                 let _ = bound.to_agent.try_send(HubMsg::Released {
                     update_id,
                     session_id: session.to_owned(),
                 });
+                current.clone_from(&bound.session);
             }
-            self.registry.agent_disconnected(session, conn);
+            // The registration to drop is the link's CURRENT binding: the
+            // answer's session may be historical, its frame read before the
+            // link followed its claude process to a new session (TASK-112
+            // QA round 8). A newer link of that session is not touched —
+            // `agent_disconnected` clears only this conn.
+            self.registry.agent_disconnected(&current, conn);
             // A leaving agent answers no read any more.
             self.fail_reads_of(conn);
+            // A leaving link serves no one: every frontend file booked over
+            // it retires, whichever session booked it (TASK-112 QA round 8).
+            // A booking made after the link followed its claude process on
+            // must not outlive the handover; files of OTHER links continue.
+            self.retire_front_fetches_of_conn(conn);
             return;
         }
         if asked {
@@ -10788,7 +10971,7 @@ impl Slots {
             entry.restart_agents.clear();
             self.registry.dirty = true;
         }
-        if self.registry.agent_connected(session, conn) {
+        if self.bind_agent(session, conn) {
             info!(conn, session = short(session), "leaving agent stays");
         }
     }
@@ -10958,7 +11141,7 @@ impl Slots {
 
     /// Asks agent `conn` of `session` to write Esc. `false`: its queue did
     /// not take it.
-    fn send_key(&mut self, slot: SlotId, session: &str, conn: u64) -> bool {
+    fn send_key(&mut self, slot: SlotId, session: &str, conn: u64, answer: KeyAnswer) -> bool {
         let key = ConsoleKey::Interrupt;
         let key_id = crate::wire::random_u64();
         let asked = self.conns.get(&conn).is_some_and(|bound| {
@@ -10972,15 +11155,16 @@ impl Slots {
             return false;
         }
         let now = Instant::now();
-        self.key_asks.retain(|_, ask| ask.until > now);
+        self.prune_key_asks(now);
         if self.key_asks.len() >= status::MAX_KEY_ASKS
             && let Some(oldest) = self
                 .key_asks
                 .iter()
                 .min_by_key(|(_, ask)| ask.until)
                 .map(|(id, _)| *id)
+            && let Some(ask) = self.key_asks.remove(&oldest)
         {
-            self.key_asks.remove(&oldest);
+            self.drop_key_answer(ask.answer);
         }
         self.key_asks.insert(
             key_id,
@@ -10988,6 +11172,7 @@ impl Slots {
                 slot,
                 session: session.to_owned(),
                 conn,
+                answer,
                 until: now + status::KEY_WAIT,
             },
         );
@@ -11000,25 +11185,57 @@ impl Slots {
         true
     }
 
+    /// Expired key asks: a frontend's op ends `Unknown` (the outcome was
+    /// lost), like an expired command ask.
+    fn prune_key_asks(&mut self, now: Instant) {
+        let mut dropped = Vec::new();
+        self.key_asks.retain(|_, ask| {
+            let keep = ask.until > now;
+            if !keep {
+                dropped.push(ask.answer.clone());
+            }
+            keep
+        });
+        for answer in dropped {
+            self.drop_key_answer(answer);
+        }
+    }
+
+    /// The dropped-ask half of [`Self::prune_key_asks`] and the eviction in
+    /// [`Self::send_key`], shared so they cannot drift.
+    fn drop_key_answer(&mut self, answer: KeyAnswer) {
+        if let KeyAnswer::Front { frontend, op } = answer {
+            self.complete_action(&frontend, op, ActionOutcome::Unknown);
+        }
+    }
+
     /// An agent wrote Esc, or could not. Written is not stopped: the status
     /// shows it as sent until `Stop`, an interrupt note, the next prompt or
-    /// the session's end. A key that was not written is told in the topic.
-    /// An answer for a slot, session or connection that changed meanwhile
-    /// (the session ended, the slot got another session, the agent
-    /// reconnected) changes nothing.
+    /// the session's end. A key that was not written is told in the topic
+    /// (or acks the frontend's op). An answer for another connection or
+    /// session than the ask waits for is stale and changes nothing — the
+    /// ask stays; one that matches the ask but whose run moved on (the
+    /// session ended, the slot got another session) completes a frontend op
+    /// as `Unknown` and touches nothing else.
     fn on_key_written(&mut self, conn: u64, frame_session: &str, key_id: u64, written: bool) {
-        let Some(ask) = self.key_asks.remove(&key_id) else {
+        let Some(ask) = self.key_asks.get(&key_id) else {
             debug!(conn, "answer to a console key nothing waits for");
             return;
         };
-        if ask.conn != conn
-            || ask.session != frame_session
-            || self.live_agent(ask.slot) != Some((ask.session.clone(), conn))
-        {
+        if ask.conn != conn || ask.session != frame_session {
             debug!(
                 conn,
                 "console key answer for a session that moved on; ignored"
             );
+            return;
+        }
+        let ask = self.key_asks.remove(&key_id).expect("checked above");
+        if self.live_agent(ask.slot) != Some((ask.session.clone(), conn)) {
+            debug!(
+                conn,
+                "console key answer for a session that moved on; ignored"
+            );
+            self.drop_key_answer(ask.answer);
             return;
         }
         if written {
@@ -11036,11 +11253,25 @@ impl Slots {
                 shown.next_at = Some(Instant::now());
                 shown.urgent = true;
             }
+            if let KeyAnswer::Front { frontend, op } = ask.answer {
+                self.complete_action(&frontend, op, ActionOutcome::Accepted);
+            }
             return;
         }
         warn!(conn, session = short(&ask.session), "Esc not written");
-        if let Some(place) = self.registry.place(ask.slot) {
-            self.notify(ask.slot, place, status::KEY_FAILED_NOTICE);
+        match ask.answer {
+            KeyAnswer::Topic => {
+                if let Some(place) = self.registry.place(ask.slot) {
+                    self.notify(ask.slot, place, status::KEY_FAILED_NOTICE);
+                }
+            }
+            KeyAnswer::Front { frontend, op } => {
+                self.complete_action(
+                    &frontend,
+                    op,
+                    refused(RefusalKind::Failed, status::KEY_FAILED_NOTICE),
+                );
+            }
         }
     }
 
@@ -11361,7 +11592,7 @@ impl Slots {
                 }
             }
         }
-        match self.execute_action(&key.0, by, op, &action) {
+        match self.execute_action(&key.0, by, op, action) {
             Exec::Done(outcome) => {
                 let _ = reply.send(outcome.clone());
                 self.action_seq += 1;
@@ -11386,12 +11617,25 @@ impl Slots {
         frontend: &str,
         by: Option<String>,
         op: u64,
-        action: &Action,
+        action: Action,
     ) -> Exec {
         match action {
-            Action::Submit { session, text } => self.action_submit(frontend, by, op, session, text),
-            Action::Decide { key, behavior } => self.action_decide(frontend, by, key, *behavior),
-            Action::Answer { key, reply } => self.action_answer(key, reply),
+            Action::Submit {
+                session,
+                text,
+                echo,
+            } => self.action_submit(frontend, by, op, &session, &text, echo.as_deref()),
+            Action::Decide { key, behavior } => self.action_decide(frontend, by, &key, behavior),
+            Action::Answer { key, reply } => self.action_answer(&key, &reply),
+            Action::Interrupt { session } => self.action_interrupt(frontend, op, &session),
+            Action::File {
+                session,
+                name,
+                bytes,
+                text,
+                permit,
+                ..
+            } => self.action_file(frontend, op, &session, &name, bytes, &text, permit),
         }
     }
 
@@ -11428,6 +11672,7 @@ impl Slots {
         op: u64,
         session: &str,
         text: &str,
+        echo: Option<&str>,
     ) -> Exec {
         if !items::plain_session_id(session)
             || text.trim().is_empty()
@@ -11447,8 +11692,9 @@ impl Slots {
             Some(Err(console::Invalid(why))) => {
                 Exec::Done(refused(RefusalKind::Invalid, console::invalid_notice(why)))
             }
+            // A command has no echo: it never becomes a channel message.
             Some(Ok(line)) => self.action_console(frontend, op, session, line),
-            None => self.action_prompt(frontend, by, session, text),
+            None => self.action_prompt(frontend, by, session, text, echo),
         }
     }
 
@@ -11492,6 +11738,7 @@ impl Slots {
         by: Option<String>,
         session: &str,
         text: &str,
+        echo: Option<&str>,
     ) -> Exec {
         let slot = match self.action_target(session) {
             Ok(slot) => slot,
@@ -11519,6 +11766,13 @@ impl Slots {
         ]);
         if let Some(name) = &by {
             meta.insert("from_name".to_owned(), name.clone());
+        }
+        // The client's correlation token (TASK-112): Claude Code renders it
+        // as the `echo_id` attribute of the channel tag, the transcript
+        // adapter lifts it into the item, the client marks its echo
+        // delivered. Validated by the link (`[a-z0-9]{1,32}`).
+        if let Some(echo) = echo {
+            meta.insert("echo_id".to_owned(), echo.to_owned());
         }
         let sent = self.conns.get(&conn).is_some_and(|bound| {
             bound
@@ -11588,6 +11842,397 @@ impl Slots {
             "console command sent to the session agent"
         );
         Exec::Pending
+    }
+
+    /// An `interrupt` (TASK-112): Esc into the session's console, one
+    /// explicit press with no double-press confirm (that is the topic's
+    /// safety, not the client's). The same gates as the topic's ⏹:
+    /// a waiting prompt would eat the Esc as its answer, an idle session
+    /// has nothing to interrupt.
+    fn action_interrupt(&mut self, frontend: &str, op: u64, session: &str) -> Exec {
+        let slot = match self.action_target(session) {
+            Ok(slot) => slot,
+            Err(outcome) => return Exec::Done(outcome),
+        };
+        let Some((session, conn)) = self.live_agent(slot) else {
+            // `action_target` checked; never panic on a race-free actor.
+            return Exec::Done(refused(RefusalKind::Offline, ACTION_OFFLINE_NOTICE));
+        };
+        if !self.conns.get(&conn).is_some_and(|bound| bound.keys) {
+            return Exec::Done(refused(RefusalKind::NoConsole, status::ANSWER_NO_KEYS));
+        }
+        if self.waiting(&session) {
+            return Exec::Done(refused(RefusalKind::Waiting, status::ANSWER_WAITING));
+        }
+        if !self.busy(&session) {
+            return Exec::Done(refused(RefusalKind::Invalid, status::INTERRUPT_IDLE_NOTICE));
+        }
+        let answer = KeyAnswer::Front {
+            frontend: frontend.to_owned(),
+            op,
+        };
+        if !self.send_key(slot, &session, conn, answer) {
+            return Exec::Done(refused(RefusalKind::Failed, status::KEY_FAILED_NOTICE));
+        }
+        Exec::Pending
+    }
+
+    /// A frontend's file (TASK-112): into the one sequential fetch queue
+    /// (the same executor as the topic's files, so two transfers never
+    /// interleave on an agent link), and the book stays pending until the
+    /// agent's `front_file_done` receipt, its deadline, or the fetch
+    /// failing.
+    #[allow(clippy::too_many_arguments)]
+    fn action_file(
+        &mut self,
+        frontend: &str,
+        op: u64,
+        session: &str,
+        name: &str,
+        bytes: Vec<u8>,
+        text: &str,
+        permit: super::front::UploadPermit,
+    ) -> Exec {
+        let slot = match self.action_target(session) {
+            Ok(slot) => slot,
+            Err(outcome) => return Exec::Done(outcome),
+        };
+        let Some((session, conn)) = self.live_agent(slot) else {
+            // `action_target` checked; never panic on a race-free actor.
+            return Exec::Done(refused(RefusalKind::Offline, ACTION_OFFLINE_NOTICE));
+        };
+        let Some(bound) = self.conns.get(&conn) else {
+            return Exec::Done(refused(RefusalKind::Offline, ACTION_OFFLINE_NOTICE));
+        };
+        if !bound.front_files {
+            return Exec::Done(refused(RefusalKind::Unsupported, FILE_OLD_AGENT_NOTICE));
+        }
+        let Some(fetcher) = &self.fetcher else {
+            return Exec::Done(refused(RefusalKind::Failed, FILE_FAILED_NOTICE));
+        };
+        let to_agent = bound.to_agent.clone();
+        let transfer_id = self.transfers + 1;
+        let kind = if crate::files::is_photo(&bytes) {
+            crate::wire::FileKind::Photo
+        } else {
+            crate::wire::FileKind::Document
+        };
+        let content = text.to_owned();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = fetch::Job {
+            slot,
+            transfer_id,
+            source: fetch::Source::Bytes {
+                name: name.to_owned(),
+                bytes,
+                front: true,
+                _permit: permit,
+            },
+            content,
+            meta: BTreeMap::from([
+                ("origin".to_owned(), "frontend".to_owned()),
+                ("frontend".to_owned(), frontend.to_owned()),
+            ]),
+            to_agent,
+            cancel: std::sync::Arc::clone(&cancel),
+        };
+        if fetcher.try_send(job).is_err() {
+            return Exec::Done(refused(RefusalKind::Busy, FILE_FAILED_NOTICE));
+        }
+        self.transfers = transfer_id;
+        self.front_fetches.insert(
+            transfer_id,
+            FrontFetch {
+                frontend: frontend.to_owned(),
+                op,
+                session: session.clone(),
+                conn,
+                until: Instant::now() + FRONT_FETCH_FOR,
+                cancel,
+            },
+        );
+        info!(
+            conn,
+            session = short(&session),
+            kind = kind.as_str(),
+            "frontend file queued for the session agent"
+        );
+        Exec::Pending
+    }
+
+    /// Binds `conn` as `session`'s agent link
+    /// ([`Registry::agent_connected`]) and retires the frontend files
+    /// booked on the link it replaces
+    /// (TASK-112 QA round 7): a grant already queued on the old link's
+    /// writer must not settle its op once the session answers on the new
+    /// link. Scoped to the replaced conn — the session lives on, and files
+    /// booked on the new link are not touched.
+    fn bind_agent(&mut self, session: &str, conn: u64) -> bool {
+        let replaced = self
+            .registry
+            .sessions
+            .get(session)
+            .and_then(|entry| entry.agent)
+            .filter(|old| *old != conn);
+        let bound = self.registry.agent_connected(session, conn);
+        if bound && let Some(old) = replaced {
+            let stale: Vec<u64> = self
+                .front_fetches
+                .iter()
+                .filter(|(_, fetch)| fetch.session == session && fetch.conn == old)
+                .map(|(transfer_id, _)| *transfer_id)
+                .collect();
+            for transfer_id in stale {
+                debug!(
+                    conn = old,
+                    session = short(session),
+                    "frontend file of the replaced agent link retired"
+                );
+                self.retire_front_fetch(transfer_id);
+            }
+        }
+        bound
+    }
+
+    /// The agent link `conn` moved from session `old` to a successor
+    /// (`/clear`, TASK-112): frontend files accepted for `old` over it must
+    /// not reach the successor. A queued job is cancelled before its first
+    /// frame; frames already on the wire and a save already running are
+    /// caught on the receiving side — the agent is told `file_cancel` and
+    /// drops the transfer, published or not; the op ends `Unknown`, never
+    /// `Accepted` off the successor's receipt.
+    fn cancel_front_fetches(&mut self, conn: u64, old: &str) {
+        let stale: Vec<u64> = self
+            .front_fetches
+            .iter()
+            .filter(|(_, fetch)| fetch.conn == conn && fetch.session == old)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in stale {
+            debug!(
+                conn,
+                session = short(old),
+                "frontend file of the previous session generation cancelled"
+            );
+            self.retire_front_fetch(transfer_id);
+        }
+    }
+
+    /// The link `conn` is leaving after an update answer (TASK-112 QA
+    /// round 8): every frontend file booked over it retires, whichever
+    /// session booked it — the conn serves no one from now on, and the
+    /// answer's session may be historical (its frame read before the link
+    /// followed its claude process to a new session).
+    fn retire_front_fetches_of_conn(&mut self, conn: u64) {
+        let stale: Vec<u64> = self
+            .front_fetches
+            .iter()
+            .filter(|(_, fetch)| fetch.conn == conn)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in stale {
+            debug!(conn, "frontend file of the leaving link retired");
+            self.retire_front_fetch(transfer_id);
+        }
+    }
+
+    /// The session's run is over (the registry listed it in the hook's
+    /// `ended_sessions`: its own `SessionEnd`, a start that replaced it, or
+    /// a reap — TASK-112 QA rounds 6-7): its frontend files are retired
+    /// exactly as on a rebind, or
+    /// a grant issued before the successor's `SessionStart` would publish
+    /// into the successor. Keyed by the booking's session, not the conn:
+    /// the registry has already dropped the session's agent, and the
+    /// booking remembers the conn to tell.
+    fn retire_front_fetches_of_session(&mut self, session: &str) {
+        let stale: Vec<u64> = self
+            .front_fetches
+            .iter()
+            .filter(|(_, fetch)| fetch.session == session)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in stale {
+            self.retire_front_fetch(transfer_id);
+        }
+    }
+
+    /// One booking's retirement (a rebind, a session end, an expiry): the
+    /// queued job stops before its first frame, the agent is told
+    /// `file_cancel`, the op ends `Unknown`.
+    fn retire_front_fetch(&mut self, transfer_id: u64) {
+        let Some(fetch) = self.front_fetches.remove(&transfer_id) else {
+            return;
+        };
+        fetch
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.tell_file_cancel(fetch.conn, transfer_id);
+        self.complete_action(&fetch.frontend, fetch.op, ActionOutcome::Unknown);
+    }
+
+    /// Tells the agent a frontend file of a rebound link is cancelled
+    /// (TASK-112): frames of it still on the way are dropped and a finished
+    /// transfer is not published. The writer's cancel set is marked first,
+    /// so frames of the transfer still waiting in a full queue are dropped
+    /// unsent even when the `file_cancel` itself has to wait for a tick
+    /// ([`BOUND_RETRY`]), like `bound`.
+    fn tell_file_cancel(&mut self, conn: u64, transfer_id: u64) {
+        let Some(bound) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        bound.cancelled_files.cancel(transfer_id);
+        match bound.to_agent.try_send(HubMsg::FileCancel { transfer_id }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                debug!(conn, "agent queue full; the file cancel is told later");
+                bound.cancel_untold.push(transfer_id);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// The fetch task is done with a frontend's file (TASK-112): handed to
+    /// the agent's queue is not the outcome — the book waits for the
+    /// `front_file_done` receipt ([`Self::on_front_file_done`]) with a
+    /// deadline; a fetch that failed is the refusal now.
+    fn on_front_fetched(&mut self, transfer_id: u64, outcome: &Fetched) -> bool {
+        if !self.front_fetches.contains_key(&transfer_id) {
+            return false;
+        }
+        match outcome {
+            Fetched::Handed { .. } => {
+                let now = Instant::now();
+                if self
+                    .front_fetches
+                    .get(&transfer_id)
+                    .is_some_and(|fetch| fetch.until <= now)
+                {
+                    // A hand-off past the booking's deadline does not revive
+                    // it (TASK-112 QA round 6): the op is over, the transfer
+                    // is retired exactly as the expiry sweep would.
+                    self.retire_front_fetch(transfer_id);
+                } else if let Some(fetch) = self.front_fetches.get_mut(&transfer_id) {
+                    fetch.until = now + FRONT_RECEIPT_FOR;
+                }
+            }
+            Fetched::LinkClosed | Fetched::Failed | Fetched::TooBig | Fetched::Cancelled => {
+                let fetch = self.front_fetches.remove(&transfer_id).expect("checked");
+                self.complete_action(
+                    &fetch.frontend,
+                    fetch.op,
+                    refused(RefusalKind::Failed, FILE_FAILED_NOTICE),
+                );
+            }
+        }
+        true
+    }
+
+    /// A saved frontend file waits for its publish grant (TASK-112 round
+    /// 5): the actor is the one place where rebind, expiry and cancel are
+    /// serialized, so the grant is given exactly when the transfer is still
+    /// booked on the very link that asks — a rebind or expiry processed
+    /// earlier removed the booking, and one processed later finds the grant
+    /// already queued ahead of its `file_cancel`. No booking, no grant: the
+    /// agent's bounded wait then ends unpublished. The booking alone is not
+    /// enough (TASK-112 QA round 6): the slot's live binding must still be
+    /// the booked session on the booked conn, or a grant after an already
+    /// applied `SessionEnd` or an update handover would publish into
+    /// whatever runs next; and a conn marked leaving gets no grant at all
+    /// (TASK-112 QA round 8). The deferred retry re-enters here, so it
+    /// re-validates the same predicate.
+    fn on_front_file_ready(&mut self, conn: u64, transfer_id: u64) {
+        let current = self.conns.get(&conn).is_some_and(|bound| !bound.leaving)
+            && self.front_fetches.get(&transfer_id).is_some_and(|fetch| {
+                fetch.conn == conn
+                    && fetch.until > Instant::now()
+                    && self.registry.is_live_top_level(&fetch.session)
+                    && self
+                        .registry
+                        .sessions
+                        .get(&fetch.session)
+                        .and_then(|entry| entry.agent)
+                        == Some(conn)
+            });
+        if !current {
+            debug!(
+                conn,
+                "publish grant refused: the frontend file is no longer current"
+            );
+            return;
+        }
+        let Some(bound) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        match bound
+            .to_agent
+            .try_send(HubMsg::FrontFilePublish { transfer_id })
+        {
+            Ok(()) => {
+                // The receipt follows the publish at once; give it a fresh
+                // window from the grant.
+                if let Some(fetch) = self.front_fetches.get_mut(&transfer_id) {
+                    fetch.until = Instant::now() + FRONT_RECEIPT_FOR;
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                debug!(conn, "agent queue full; the publish grant is told later");
+                bound.grant_untold.push(transfer_id);
+                // The retry instant is fixed once, at the first deferral
+                // (TASK-112 QA round 7): a deadline recomputed after every
+                // actor event would let steady unrelated traffic postpone
+                // the retry past the agent's grant wait.
+                bound
+                    .grant_retry_at
+                    .get_or_insert_with(|| Instant::now() + BOUND_RETRY);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// The agent's receipt of a frontend's file (TASK-112): saved is the
+    /// one success; a late or foreign receipt changes nothing.
+    fn on_front_file_done(&mut self, conn: u64, transfer_id: u64, saved: bool) {
+        let Some(fetch) = self.front_fetches.get(&transfer_id) else {
+            debug!(conn, "receipt of a frontend file nothing waits for");
+            return;
+        };
+        if fetch.conn != conn {
+            debug!(conn, "receipt of a frontend file of another agent; ignored");
+            return;
+        }
+        let fetch = self.front_fetches.remove(&transfer_id).expect("checked");
+        if saved {
+            info!(
+                conn,
+                session = short(&fetch.session),
+                "frontend file saved by the session agent"
+            );
+            self.complete_action(&fetch.frontend, fetch.op, ActionOutcome::Accepted);
+        } else {
+            self.complete_action(
+                &fetch.frontend,
+                fetch.op,
+                refused(RefusalKind::Failed, FILE_SAVE_FAILED_NOTICE),
+            );
+        }
+    }
+
+    /// Frontend files whose fetch or receipt is overdue end `Unknown`
+    /// (TASK-112), like expired command asks. The transfer is cancelled as
+    /// on a rebind (TASK-112 QA): the op is over, so its file must not
+    /// appear in the session later — a queued job stops before its first
+    /// frame, frames on the wire and a running save are dropped by the
+    /// agent on `file_cancel`.
+    fn prune_front_fetches(&mut self, now: Instant) {
+        let overdue: Vec<u64> = self
+            .front_fetches
+            .iter()
+            .filter(|(_, fetch)| fetch.until <= now)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in overdue {
+            self.retire_front_fetch(transfer_id);
+        }
     }
 
     /// A `decide`: the same decision core as the topic's press, signed
@@ -16303,7 +16948,8 @@ impl Slots {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
-        self.key_asks.retain(|_, ask| ask.until > now);
+        self.prune_key_asks(now);
+        self.prune_front_fetches(now);
         self.prune_command_asks(now);
         self.prune_sandbox_asks(now);
         self.sandbox_notes
@@ -16342,6 +16988,37 @@ impl Slots {
             .collect();
         for conn in untold {
             self.tell_bound(conn);
+        }
+        let untold_cancels: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, bound)| !bound.cancel_untold.is_empty())
+            .map(|(conn, _)| *conn)
+            .collect();
+        for conn in untold_cancels {
+            let ids = std::mem::take(&mut self.conns.get_mut(&conn).expect("listed").cancel_untold);
+            for transfer_id in ids {
+                self.tell_file_cancel(conn, transfer_id);
+            }
+        }
+        let untold_grants: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, bound)| !bound.grant_untold.is_empty())
+            .map(|(conn, _)| *conn)
+            .collect();
+        for conn in untold_grants {
+            let ids = {
+                let bound = self.conns.get_mut(&conn).expect("listed");
+                // The taken grants re-arm the instant if they defer again.
+                bound.grant_retry_at = None;
+                std::mem::take(&mut bound.grant_untold)
+            };
+            for transfer_id in ids {
+                // Re-validated: a rebind or expiry since the ready wins over
+                // the deferred grant, exactly as if it came first.
+                self.on_front_file_ready(conn, transfer_id);
+            }
         }
     }
 
@@ -17978,6 +18655,7 @@ mod tests {
             let (to_agent, rx) = mpsc::channel(4);
             self._to_agent.push(rx);
             let register = Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -18001,6 +18679,7 @@ mod tests {
                     conn,
                     register,
                     to_agent,
+                    cancelled_files: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -19844,6 +20523,11 @@ again"
             ]
         );
         assert!(slots.compactions.is_empty());
+        // The frontends got the same computed line (TASK-112 A2).
+        assert_eq!(
+            slots.compacted.get(A).map(String::as_str),
+            Some("🗜 Контекст сжат за 0 с: 83% → 12%")
+        );
         // A second SessionStart(compact) with nothing running says nothing.
         slots.on_hook(&hook(A, compacted(10)));
         assert_eq!(compact_lines(&fake).await.len(), 2);
@@ -19866,6 +20550,12 @@ again"
         slots.check_compactions(Instant::now() + COMPACT_MAX);
         assert!(slots.compactions.is_empty());
         assert_eq!(status_head(&slots, A, Instant::now()), "💤 Ждёт вас");
+        // No false summary from the expiry (TASK-112 A2): the frontends
+        // keep the last COMPUTED line, nothing is synthesized.
+        assert_eq!(
+            slots.compacted.get(A).map(String::as_str),
+            Some("🗜 Контекст сжат за 0 с")
+        );
         // And one cut by the session's end leaves no line either.
         slots.on_hook(&hook(A, compact("auto")));
         slots.on_hook(&hook(
@@ -20080,6 +20770,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -20099,6 +20790,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.on_hook(&hook(
             A,
@@ -20138,6 +20830,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -20157,6 +20850,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         // The queue holds A's `bound` and has no room for B's.
         slots.on_hook(&hook(
@@ -20963,6 +21657,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -20982,6 +21677,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
     }
 
@@ -21063,6 +21759,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -21082,6 +21779,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -22127,6 +22825,7 @@ again"
 
     fn reads_register(session: &str, claude_pid: Option<u32>) -> Register {
         Register {
+            front_files: false,
             session_id: session.into(),
             host: "box".into(),
             cwd: CWD.into(),
@@ -22189,6 +22888,7 @@ again"
                     conn,
                     register: reads_register(session, Some(pid)),
                     to_agent,
+                    cancelled_files: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -22204,6 +22904,7 @@ again"
             conn,
             register: reads_register(session, Some(10)),
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -23297,6 +23998,7 @@ again"
             conn,
             register,
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -23789,6 +24491,7 @@ again"
                     conn: 1,
                     register: reads_register(A, Some(10)),
                     to_agent,
+                    cancelled_files: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -24427,6 +25130,7 @@ again"
                 }
             });
             let register = Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -24450,6 +25154,7 @@ again"
                     conn,
                     register,
                     to_agent,
+                    cancelled_files: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -24872,6 +25577,7 @@ again"
             .send(AgentEvent::Registered {
                 conn: 1,
                 register: Register {
+                    front_files: false,
                     session_id: A.into(),
                     host: "box".into(),
                     cwd: CWD.into(),
@@ -24891,6 +25597,7 @@ again"
                     sandbox: None,
                 },
                 to_agent,
+                cancelled_files: Default::default(),
             })
             .await
             .unwrap();
@@ -24930,6 +25637,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -24949,6 +25657,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.pump();
         assert!(matches!(
@@ -24981,6 +25690,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -25000,6 +25710,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.queued_messages = STREAM_QUEUE - 1;
         slots.pump();
@@ -25044,6 +25755,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -25063,6 +25775,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.pump();
         assert!(matches!(
@@ -26470,6 +27183,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -26489,6 +27203,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         (slots, from_hub)
     }
@@ -26685,6 +27400,7 @@ again"
         let (to_agent, rx) = mpsc::channel(64);
         rig._to_agent.push(rx);
         let register = Register {
+            front_files: false,
             session_id: session.into(),
             host: "box".into(),
             cwd: CWD.into(),
@@ -26708,6 +27424,7 @@ again"
                 conn,
                 register,
                 to_agent,
+                cancelled_files: Default::default(),
             })
             .await
             .unwrap();
@@ -27726,6 +28443,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -27745,6 +28463,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -28196,7 +28915,7 @@ again"
         slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
         assert_eq!(slots.press_update(A), status::ANSWER_AFTER_TURN);
         // ⏹ while the press waits: Esc written, the turn's end not seen yet.
-        assert!(slots.send_key(SlotId(0), A, 1));
+        assert!(slots.send_key(SlotId(0), A, 1, KeyAnswer::Topic));
         let Ok(HubMsg::ConsoleKey { key_id, .. }) = first.try_recv() else {
             panic!("no key");
         };
@@ -28230,7 +28949,7 @@ again"
         let mut first = register_client(&mut slots, 1, client(OLD_BUILD, true));
         slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
         assert_eq!(slots.press_update(A), status::ANSWER_AFTER_TURN);
-        assert!(slots.send_key(SlotId(0), A, 1));
+        assert!(slots.send_key(SlotId(0), A, 1, KeyAnswer::Topic));
         let Ok(HubMsg::ConsoleKey { key_id, .. }) = first.try_recv() else {
             panic!("no key");
         };
@@ -28427,6 +29146,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -28446,6 +29166,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         (fake, slots, from_hub)
     }
@@ -28710,6 +29431,7 @@ again"
         Action::Submit {
             session: session.into(),
             text: text.into(),
+            echo: None,
         }
     }
 
@@ -28859,6 +29581,39 @@ again"
         assert_eq!(meta.get("from_name").map(String::as_str), Some("Анна"));
     }
 
+    /// TASK-112: a submit's echo token rides the channel meta as
+    /// `echo_id`; a command has none; a repeated op with another echo is a
+    /// client bug (`Invalid`), with the same one a replay.
+    #[tokio::test]
+    async fn a_frontend_prompt_carries_its_echo_token_in_the_meta() {
+        let dir = TempDir::new("slots-action-echo");
+        let options = Options {
+            inbound_settle: Duration::from_secs(60),
+            ..message_options()
+        };
+        let (_fake, mut slots, mut from_hub) = console_slots_with(&dir, true, options);
+        let echoed = |text: &str, echo: Option<&str>| Action::Submit {
+            session: A.into(),
+            text: text.into(),
+            echo: echo.map(str::to_owned),
+        };
+        let rx = act(&mut slots, None, 1, echoed("с токеном", Some("a1b2c3d4")));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let Some(HubMsg::Inbound { meta, .. }) = from_hub.try_recv().ok() else {
+            panic!("no inbound");
+        };
+        assert_eq!(meta.get("echo_id").map(String::as_str), Some("a1b2c3d4"));
+        // A repeated op with another echo is a client bug.
+        let rx = act(&mut slots, None, 1, echoed("с токеном", Some("ffffffff")));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+        // The same op and echo replays the recorded outcome, nothing sent.
+        let rx = act(&mut slots, None, 1, echoed("с токеном", Some("a1b2c3d4")));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert!(from_hub.try_recv().is_err());
+        // A console command never carries an echo: `action_console` has no
+        // echo parameter at all (structural, nothing to assert here).
+    }
+
     #[tokio::test]
     async fn a_frontend_prompt_never_reaches_a_successor_or_a_dead_session() {
         let dir = TempDir::new("slots-action-stale");
@@ -28887,6 +29642,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 2,
             register: Register {
+                front_files: false,
                 session_id: B.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -28906,6 +29662,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         let rx = act(&mut slots, None, 3, submit(A, "hi"));
         assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Stale);
@@ -29085,7 +29842,10 @@ again"
             slots.actions.insert(
                 (format!("f{n}"), 0),
                 Booked::Pending {
-                    shape: ActionShape::Submit { session: A.into() },
+                    shape: ActionShape::Submit {
+                        session: A.into(),
+                        echo: None,
+                    },
                     waiters: Vec::new(),
                 },
             );
@@ -29096,7 +29856,10 @@ again"
         slots.actions.insert(
             ("f0".to_owned(), 0),
             Booked::Done {
-                shape: ActionShape::Submit { session: A.into() },
+                shape: ActionShape::Submit {
+                    session: A.into(),
+                    echo: None,
+                },
                 outcome: ActionOutcome::Accepted,
                 at: 0,
             },
@@ -29407,6 +30170,1800 @@ again"
         );
     }
 
+    // ---- TASK-112: a file from a frontend ----
+
+    fn front_file(session: &str, name: &str, bytes: &[u8]) -> Action {
+        front_file_text(session, name, bytes, "подпись")
+    }
+
+    fn front_file_text(session: &str, name: &str, bytes: &[u8], text: &str) -> Action {
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+        Action::File {
+            session: session.into(),
+            name: name.into(),
+            size: bytes.len() as u64,
+            digest: digest
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            bytes: bytes.to_vec(),
+            text: text.into(),
+            permit: super::super::front::UploadPermit::for_tests(),
+        }
+    }
+
+    /// A console rig whose agent takes frontend files, with a fetch queue
+    /// the test reads.
+    fn front_file_slots(dir: &TempDir) -> (Slots, mpsc::Receiver<fetch::Job>) {
+        let (_fake, mut slots, _from_hub) = console_slots(dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        (slots, queue)
+    }
+
+    #[tokio::test]
+    async fn a_frontend_file_reaches_the_agent_and_is_acked_by_the_receipt() {
+        let dir = TempDir::new("slots-front-file");
+        let (mut slots, mut queue) = front_file_slots(&dir);
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = queue.try_recv().expect("a fetch job");
+        assert!(matches!(
+            job.source,
+            fetch::Source::Bytes { front: true, .. }
+        ));
+        let transfer_id = job.transfer_id;
+        // Handed to the agent's queue is not the outcome: the book waits.
+        slots.on_fetched(job.slot, transfer_id, Fetched::Handed { size: 3 });
+        assert!(slots.front_fetches.contains_key(&transfer_id));
+        // The receipt settles it.
+        slots.on_front_file_done(1, transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // A repeated op replays; another payload under the same op is a bug.
+        let rx = act(&mut slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let rx = act(&mut slots, None, 1, front_file(A, "другой.pdf", &bytes));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+        // A late or foreign receipt changes nothing.
+        slots.on_front_file_done(9, transfer_id, false);
+        slots.on_front_file_done(1, transfer_id, false);
+    }
+
+    #[tokio::test]
+    async fn a_frontend_file_failed_save_or_deadline_is_honest() {
+        let dir = TempDir::new("slots-front-file-fail");
+        let (mut slots, mut queue) = front_file_slots(&dir);
+        // saved: false
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_front_file_done(1, job.transfer_id, false);
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Failed, FILE_SAVE_FAILED_NOTICE)
+        );
+        // The receipt deadline runs out.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_fetched(job.slot, job.transfer_id, Fetched::Handed { size: 1 });
+        for fetch in slots.front_fetches.values_mut() {
+            fetch.until = Instant::now();
+        }
+        slots.on_tick();
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        // A fetch that failed is the refusal now.
+        let rx = act(&mut slots, None, 3, front_file(A, "c.bin", b"z"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_fetched(job.slot, job.transfer_id, Fetched::LinkClosed);
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_frontend_file_needs_a_new_agent() {
+        let dir = TempDir::new("slots-front-file-old");
+        let (_fake, mut slots, _from_hub) = console_slots(&dir, true);
+        // front_files stays false: an agent from before TASK-112.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Unsupported, FILE_OLD_AGENT_NOTICE)
+        );
+    }
+
+    /// A5: the caption is part of the operation's identity — a repeated op
+    /// with another caption was never delivered, so it is `Invalid`, not a
+    /// replay of the old `Accepted`.
+    #[tokio::test]
+    async fn a_repeated_file_op_with_another_caption_is_a_client_bug() {
+        let dir = TempDir::new("slots-front-file-caption");
+        let (mut slots, mut queue) = front_file_slots(&dir);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_front_file_done(1, job.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let rx = act(
+            &mut slots,
+            None,
+            1,
+            front_file_text(A, "a.bin", b"x", "другая подпись"),
+        );
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Invalid);
+        // The same caption still replays.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    /// A4: a `/clear` moves the agent link to a successor while the file
+    /// job still waits in the fetch queue: the job is cancelled before its
+    /// first frame, the op ends `Unknown`, and neither the job's late
+    /// outcome nor a receipt settles it `Accepted`.
+    #[tokio::test]
+    async fn a_queued_frontend_file_never_reaches_the_successor_session() {
+        let dir = TempDir::new("slots-front-file-clear");
+        let (mut slots, mut queue) = front_file_slots(&dir);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        // /clear: the same claude process (pid 10) now runs session B, and
+        // the hook moves conn 1 with it.
+        slots.on_hook(&start(B, 10));
+        assert_eq!(
+            slots.conns.get(&1).map(|bound| bound.session.as_str()),
+            Some(B),
+            "the link followed its process"
+        );
+        assert_eq!(
+            outcome(rx).await,
+            ActionOutcome::Unknown,
+            "never Accepted off the successor"
+        );
+        assert!(
+            job.cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "the queued job is stopped before its first frame"
+        );
+        assert!(slots.front_fetches.is_empty());
+        // The cancelled job's outcome and a late receipt change nothing.
+        slots.on_fetched(job.slot, job.transfer_id, Fetched::LinkClosed);
+        slots.on_front_file_done(1, job.transfer_id, true);
+    }
+
+    /// The rebind tells the agent `file_cancel` (TASK-112 QA): frames of
+    /// the transfer already on the wire and a save already running are
+    /// dropped on the receiving side, not only the queued job stopped.
+    #[tokio::test]
+    async fn a_rebound_link_tells_the_agent_to_cancel_the_transfer() {
+        let dir = TempDir::new("slots-front-file-cancel");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        let mut told = None;
+        while let Ok(msg) = from_hub.try_recv() {
+            if matches!(msg, HubMsg::FileCancel { .. }) {
+                told = Some(msg);
+            }
+        }
+        assert_eq!(
+            told,
+            Some(HubMsg::FileCancel {
+                transfer_id: job.transfer_id
+            }),
+            "the agent is told to drop the transfer"
+        );
+    }
+
+    /// A full agent queue does not lose the `file_cancel` (TASK-112): it
+    /// waits in `cancel_untold` and a tick tells it once there is room.
+    #[tokio::test]
+    async fn a_file_cancel_waits_for_a_full_agent_queue() {
+        let dir = TempDir::new("slots-front-file-cancel-full");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        // The agent's queue is full when the rebind comes.
+        while from_hub.try_recv().is_ok() {}
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(slots.conns[&1].cancel_untold, vec![job.transfer_id]);
+        // The writer knows already: the transfer's queued frames are
+        // dropped unsent even before the cancel itself goes out (TASK-112
+        // QA).
+        assert!(slots.conns[&1].cancelled_files.contains(job.transfer_id));
+        // A tick tells it once there is room.
+        let _ = from_hub.try_recv();
+        slots.on_tick();
+        assert!(slots.conns[&1].cancel_untold.is_empty());
+        let mut saw = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            saw |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(saw, "the cancel was told on the tick");
+    }
+
+    /// The publish grant is the actor's serialized decision (TASK-112 round
+    /// 5): given while the booking stands on the asking link, refused once
+    /// the transfer settled, the link rebound or the booking expired.
+    #[tokio::test]
+    async fn a_publish_grant_needs_the_current_booking() {
+        let dir = TempDir::new("slots-front-file-grant-book");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // Booked on conn 1: the ready earns the grant.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(granted, "the current booking is granted");
+        // The receipt settles the transfer; a repeated ready earns nothing.
+        slots.on_front_file_done(1, job.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert!(from_hub.try_recv().is_err(), "no booking, no grant");
+        // A rebind removes the booking before the ready is processed.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+        }
+        assert!(!granted, "a rebound booking is never granted");
+        // An expired booking (the prune ran first) is refused too.
+        let rx = act(&mut slots, None, 3, front_file(B, "c.bin", b"z"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.prune_front_fetches(Instant::now() + FRONT_FETCH_FOR + Duration::from_secs(1));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+        }
+        assert!(!granted, "an expired booking is never granted");
+    }
+
+    /// A grant that found the queue full waits in `grant_untold` and is
+    /// re-validated on the tick (TASK-112 round 5): still booked, it goes
+    /// out; cancelled meanwhile, the cancel wins and no grant follows.
+    #[tokio::test]
+    async fn a_deferred_grant_is_revalidated_before_it_goes_out() {
+        let dir = TempDir::new("slots-front-file-grant-deferred");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // The queue is full when the ready comes: the grant is deferred.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        while from_hub.try_recv().is_ok() {}
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert_eq!(slots.conns[&1].grant_untold, vec![job.transfer_id]);
+        // Room again: the tick sends the grant, the booking refreshed.
+        let _ = from_hub.try_recv();
+        slots.on_tick();
+        assert!(slots.conns[&1].grant_untold.is_empty());
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(granted, "the deferred grant went out on the tick");
+        slots.on_front_file_done(1, job.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // Deferred again, but the booking expires before the tick: the
+        // tick tells the cancel and no grant.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        while from_hub.try_recv().is_ok() {}
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert_eq!(slots.conns[&1].grant_untold, vec![job.transfer_id]);
+        slots.prune_front_fetches(Instant::now() + FRONT_FETCH_FOR + Duration::from_secs(1));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        let _ = from_hub.try_recv();
+        slots.on_tick();
+        assert!(slots.conns[&1].grant_untold.is_empty());
+        let mut granted = false;
+        let mut cancelled = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+            cancelled |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(!granted, "a cancelled booking's grant is dropped");
+        assert!(cancelled, "the cancel was told instead");
+    }
+
+    /// TASK-112 QA round 6, B1: the grant is already queued for the writer
+    /// when the rebind is processed — the writer's cancel mark drops it
+    /// unsent like the transfer's frames, so the agent's first word after
+    /// the rebind is the cancel, never a publish into the successor.
+    #[tokio::test]
+    async fn a_grant_queued_before_the_rebind_is_dropped_by_the_writer() {
+        let dir = TempDir::new("slots-front-file-grant-before-rebind");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The writer pauses before the ready reaches the actor: the grant
+        // the actor queues waits in the writer, unsent.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        // /clear moves the link to B: the booking is retired and the cancel
+        // queued behind the grant.
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(rig.slots.front_fetches.is_empty());
+        assert!(
+            rig.slots.conns[&1].cancelled_files.contains(transfer_id),
+            "the writer drops the queued grant"
+        );
+        // The writer resumes: the grant is dropped unsent, the cancel goes
+        // out; the ack of a verdict behind it proves the agent read all of
+        // it — and no receipt of the cancelled file came before the ack.
+        rig.flow.send(true).expect("the bridge listens");
+        rig.read_barrier(97).await;
+        // The successor session's next valid file still delivers, and its
+        // receipt and note are the first ones.
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, second_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 6, B2: the session's `SessionEnd` is applied
+    /// before the agent's ready arrives — the booking is retired like on a
+    /// rebind (the op `Unknown`, the agent told `file_cancel`), and the
+    /// ready gets no grant.
+    #[tokio::test]
+    async fn a_grant_after_the_session_ended_is_refused() {
+        let dir = TempDir::new("slots-front-file-grant-after-end");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_hook(&end(A, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(
+            slots.conns[&1].cancelled_files.contains(job.transfer_id),
+            "the writer drops the transfer's queued frames"
+        );
+        let mut told = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            told |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(told, "the agent is told to drop the transfer");
+        // A ready that was already on the wire gets no grant.
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+        }
+        assert!(!granted, "no grant after the session ended");
+    }
+
+    /// TASK-112 QA round 6, B2, the false-positive guard: a nested
+    /// `claude -p --resume` of the session ends (its `SessionEnd` names
+    /// another claude pid, the registry keeps the session live) — the
+    /// booking stays and the ready is granted.
+    #[tokio::test]
+    async fn a_nested_runs_session_end_keeps_the_booking() {
+        let dir = TempDir::new("slots-front-file-grant-nested-end");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_hook(&hook(
+            A,
+            HookEvent::SessionEnd {
+                reason: None,
+                claude_pid: Some(99),
+            },
+        ));
+        assert!(slots.front_fetches.contains_key(&job.transfer_id));
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(granted, "the live session's booking is granted");
+        slots.on_front_file_done(1, job.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    /// TASK-112 QA round 6, B2: the agent handed over to the next hub build
+    /// (the update's `Reloading`) before the ready arrived — the booking is
+    /// retired, the ready gets no grant.
+    #[tokio::test]
+    async fn a_grant_after_the_agent_left_for_an_update_is_refused() {
+        let dir = TempDir::new("slots-front-file-grant-leaving");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_update_answer(1, A, 7, UpdateOutcome::Reloading);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(slots.conns[&1].leaving);
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+        }
+        assert!(!granted, "no grant after the agent left");
+    }
+
+    /// TASK-112 QA round 6, B2 / round 7, B1: the agent reconnected and the
+    /// registry bound the session to the new link while the old one is
+    /// still open — the replacement itself retires the old link's booking
+    /// (the op `Unknown`, the writer marked, the agent told `file_cancel`),
+    /// and a ready on the stale link gets no grant.
+    #[tokio::test]
+    async fn a_grant_on_a_replaced_link_is_refused() {
+        let dir = TempDir::new("slots-front-file-grant-stale-link");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        // The agent's reconnect: the session's agent is conn 2 now, and the
+        // booking of the replaced link is retired by the binding itself.
+        let _second = connect_queue(&mut slots, 2, A, Some(10), 8);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(
+            slots.conns[&1].cancelled_files.contains(job.transfer_id),
+            "the old writer drops the transfer's queued frames"
+        );
+        let mut told = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            told |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(told, "the old link's agent is told to drop the transfer");
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+        }
+        assert!(!granted, "no grant on the stale link");
+    }
+
+    /// TASK-112 QA round 6, B3: a grant deferred by a full queue is the
+    /// only pending work — the actor's own timer wakes it for the retry
+    /// inside the agent's 15 s wait, not at the minute's general retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_deferred_grant_wakes_the_actor_for_its_retry() {
+        let dir = TempDir::new("slots-front-file-grant-wake");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let _rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert_eq!(slots.conns[&1].grant_untold, vec![job.transfer_id]);
+        // The retry is the actor's nearest deadline.
+        assert!(
+            slots.next_deadline() <= Instant::now() + BOUND_RETRY,
+            "the deferred grant wakes the actor"
+        );
+        // Room again; the real run loop retries the grant within the
+        // agent's grant window (15 s), here after the one-second retry.
+        let _ = from_hub.try_recv();
+        let (agents, agents_rx) = mpsc::channel(16);
+        let (hooks, hooks_rx) = mpsc::channel(16);
+        let (control, control_rx) = mpsc::unbounded_channel();
+        tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
+        // The actor starts and parks on its nearest deadline. The wait is
+        // stepped (100 ms ticks, 10 s in all — inside the agent's 15 s
+        // window, far from the minute's general retry): a plain sleep would
+        // auto-advance the paused clock to whatever timer is pending and
+        // prove nothing.
+        tokio::task::yield_now().await;
+        let mut granted = false;
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            while let Ok(msg) = from_hub.try_recv() {
+                granted |= msg
+                    == (HubMsg::FrontFilePublish {
+                        transfer_id: job.transfer_id,
+                    });
+            }
+            if granted {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(granted, "the actor woke and sent the deferred grant");
+        drop(agents);
+        drop(hooks);
+        drop(control);
+    }
+
+    /// TASK-112 QA round 6, B4a: a hand-off that arrives past the booking's
+    /// deadline does not revive it — the op ends `Unknown`, the transfer is
+    /// cancelled like on expiry, and a later ready gets no grant. A fresh
+    /// hand-off still extends the booking.
+    #[tokio::test]
+    async fn a_late_handoff_does_not_revive_an_expired_booking() {
+        let dir = TempDir::new("slots-front-file-late-handoff");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // A fresh hand-off extends the booking as before.
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.on_front_fetched(job.transfer_id, &Fetched::Handed { size: 1 });
+        assert!(slots.front_fetches.contains_key(&job.transfer_id));
+        slots.on_front_file_done(1, job.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // A hand-off past the deadline retires the booking instead.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots
+            .front_fetches
+            .get_mut(&job.transfer_id)
+            .expect("booked")
+            .until = Instant::now() - Duration::from_secs(1);
+        slots.on_front_fetched(job.transfer_id, &Fetched::Handed { size: 1 });
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(
+            slots.conns[&1].cancelled_files.contains(job.transfer_id),
+            "the writer drops the transfer's queued frames"
+        );
+        let mut told = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            told |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(told, "the agent is told to drop the transfer");
+        slots.on_front_file_ready(1, job.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= matches!(msg, HubMsg::FrontFilePublish { .. });
+        }
+        assert!(!granted, "no grant off a retired booking");
+    }
+
+    /// TASK-112 QA round 7, B1: the grant is already queued for the old
+    /// link's writer when the session's NEW link registers — the
+    /// replacement retires the booking like a rebind, the writer's cancel
+    /// mark drops the queued grant unsent, and the op ends `Unknown`.
+    #[tokio::test]
+    async fn a_grant_queued_before_the_link_was_replaced_is_dropped_by_the_writer() {
+        let dir = TempDir::new("slots-front-file-grant-before-replace");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The writer pauses before the ready reaches the actor: the grant
+        // the actor queues waits in the writer, unsent.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        // The agent reconnects: conn 2 takes the session over while the old
+        // writer still holds the grant.
+        let _second = connect_queue(&mut rig.slots, 2, A, Some(10), 8);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(rig.slots.front_fetches.is_empty());
+        assert!(
+            rig.slots.conns[&1].cancelled_files.contains(transfer_id),
+            "the old writer drops the queued grant"
+        );
+        // The old writer resumes: the grant is dropped unsent, the cancel
+        // goes out; the ack of a verdict behind it proves the agent read
+        // all of it — a leaked grant would have published (the save gate is
+        // open) and its receipt would have come before the ack.
+        rig.flow.send(true).expect("the bridge listens");
+        rig.read_barrier(97).await;
+    }
+
+    /// TASK-112 QA round 7, B1: the session's claude died without a
+    /// SessionEnd and the reaper ended it (another session's start reported
+    /// the device's live pids) — its frontend files are retired like on a
+    /// SessionEnd: the queued grant is marked off the writer, the agent is
+    /// told `file_cancel`, the op ends `Unknown`.
+    #[tokio::test]
+    async fn a_reaped_sessions_queued_grant_is_retired() {
+        let dir = TempDir::new("slots-front-file-grant-reaped");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        // The grant is already queued for the writer.
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert!(matches!(
+            from_hub.try_recv(),
+            Ok(HubMsg::FrontFilePublish { .. })
+        ));
+        // A's claude is gone without a SessionEnd; C's start reports the
+        // live pids and the reaper ends A.
+        slots.registry.forget_recent_starts();
+        let mut next = start(C, 30);
+        next.live_claude_pids = Some(vec![30]);
+        slots.on_hook(&next);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(
+            slots.conns[&1].cancelled_files.contains(job.transfer_id),
+            "the writer drops the queued grant"
+        );
+        let mut told = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            told |= msg
+                == (HubMsg::FileCancel {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(told, "the agent is told to drop the transfer");
+    }
+
+    /// TASK-112 QA round 7, B3: unrelated actor events every 500 ms do not
+    /// postpone a deferred grant's retry — its instant was fixed at the
+    /// deferral, and the real run loop sends the grant at about a second,
+    /// well inside the agent's 15 s wait.
+    #[tokio::test(start_paused = true)]
+    async fn steady_traffic_does_not_postpone_the_deferred_grants_retry() {
+        let dir = TempDir::new("slots-front-file-grant-traffic");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let _rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        let bound = slots.conns.get_mut(&1).expect("conn");
+        for _ in 0..8 {
+            bound
+                .to_agent
+                .try_send(HubMsg::Ping)
+                .expect("fills the queue");
+        }
+        slots.on_front_file_ready(1, job.transfer_id);
+        assert_eq!(slots.conns[&1].grant_untold, vec![job.transfer_id]);
+        assert_eq!(
+            slots.conns[&1].grant_retry_at,
+            Some(Instant::now() + BOUND_RETRY),
+            "the retry instant is fixed at the deferral"
+        );
+        // Room again; the real run loop, with an unrelated event (a command
+        // answer posted in a topic no slot has) every 500 ms of virtual
+        // time.
+        let _ = from_hub.try_recv();
+        let (agents, agents_rx) = mpsc::channel(16);
+        let (hooks, hooks_rx) = mpsc::channel(16);
+        let (control, control_rx) = mpsc::unbounded_channel();
+        tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
+        tokio::task::yield_now().await;
+        let start = Instant::now();
+        let mut granted_at = None;
+        for _ in 0..20 {
+            control
+                .send(Control::Posted {
+                    place: Place::topic(Chat::GROUP, 999),
+                })
+                .expect("the actor listens");
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(500)).await;
+            while let Ok(msg) = from_hub.try_recv() {
+                if msg
+                    == (HubMsg::FrontFilePublish {
+                        transfer_id: job.transfer_id,
+                    })
+                {
+                    granted_at.get_or_insert(Instant::now() - start);
+                }
+            }
+            if granted_at.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let granted_at = granted_at.expect("the grant went out despite the traffic");
+        assert!(
+            granted_at <= Duration::from_secs(3),
+            "the retry kept its fixed instant, not postponed by the traffic: {granted_at:?}"
+        );
+        drop(agents);
+        drop(hooks);
+        drop(control);
+    }
+
+    /// TASK-112 QA round 7, B4: the session moved to a new link, a file is
+    /// in flight on it, and the OLD link's update answer (`Reloading`)
+    /// arrives while the old link is still open — only the leaving link's
+    /// files retire; the live link's file continues and is granted.
+    #[tokio::test]
+    async fn a_leaving_links_answer_retires_only_its_own_links_files() {
+        let dir = TempDir::new("slots-front-file-leaving-scoped");
+        let (_fake, mut slots, _from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // A file booked over the old link; the session then moves to conn 2
+        // (the replacement itself retires the old link's booking, B1 above).
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let _job = queue.try_recv().expect("a fetch job");
+        let mut second = connect_queue(&mut slots, 2, A, Some(10), 8);
+        slots.conns.get_mut(&2).expect("conn").front_files = true;
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        // A file in flight on the session's current link.
+        let rx = act(&mut slots, None, 2, front_file(A, "b.bin", b"y"));
+        let current = queue.try_recv().expect("a fetch job");
+        assert_eq!(slots.front_fetches[&current.transfer_id].conn, 2);
+        // The old link's update answer arrives: the session lives on conn 2,
+        // so only the leaving link's own files retire — none are left.
+        slots.on_update_answer(1, A, 7, UpdateOutcome::Reloading);
+        assert!(slots.conns[&1].leaving);
+        assert!(
+            slots.front_fetches.contains_key(&current.transfer_id),
+            "the live link's file continues"
+        );
+        assert!(
+            !slots.conns[&2]
+                .cancelled_files
+                .contains(current.transfer_id),
+            "the live link's writer is not marked"
+        );
+        // Its ready is granted, and its receipt settles the op.
+        slots.on_front_file_ready(2, current.transfer_id);
+        let mut granted = false;
+        while let Ok(msg) = second.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: current.transfer_id,
+                });
+        }
+        assert!(granted, "the live link's file is granted");
+        slots.on_front_file_done(2, current.transfer_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    /// TASK-112 QA round 8, B4-R7: the update answer's frame was read
+    /// while the link still served A, but the actor first processed the
+    /// Start of B (same claude process — the link followed it) and a file
+    /// for B was booked over the link. The historical answer still marks
+    /// the whole link leaving: its every booking retires, whichever session
+    /// booked it, the link's CURRENT registration is detached, and a ready
+    /// on it gets no grant.
+    #[tokio::test]
+    async fn a_historical_update_answer_retires_the_whole_leaving_link() {
+        let dir = TempDir::new("slots-front-file-leaving-historical");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        // The link follows its claude process to B; the answer's frame is
+        // stamped just before that, so `session_at` reads it as A's.
+        slots.on_hook(&start(B, 10));
+        assert_eq!(slots.conns[&1].session, B);
+        let read_while_a =
+            slots.conns[&1].bindings.last().expect("B binding").0 - Duration::from_nanos(1);
+        assert_eq!(slots.session_at(1, read_while_a), A);
+        // A file for B over the same link, booked before the answer lands.
+        let rx = act(&mut slots, None, 1, front_file(B, "b.bin", b"y"));
+        let job = queue.try_recv().expect("a fetch job");
+        assert_eq!(slots.front_fetches[&job.transfer_id].session, B);
+        assert_eq!(slots.front_fetches[&job.transfer_id].conn, 1);
+        while from_hub.try_recv().is_ok() {}
+        // The answer arrives: historical for A, but the whole link leaves.
+        slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: read_while_a,
+            msg: AgentMsg::UpdateAnswer {
+                update_id: 7,
+                outcome: UpdateOutcome::Restarting,
+            },
+        });
+        assert!(slots.conns[&1].leaving);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(slots.front_fetches.is_empty());
+        assert!(
+            slots.conns[&1].cancelled_files.contains(job.transfer_id),
+            "the writer drops the transfer's queued frames"
+        );
+        // The link's current registration (B, not the historical A) is
+        // detached.
+        assert_eq!(slots.registry.sessions[B].agent, None);
+        // A ready that was already on the wire gets no grant.
+        slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: StdInstant::now(),
+            msg: AgentMsg::FrontFileReady {
+                transfer_id: job.transfer_id,
+            },
+        });
+        let mut granted = false;
+        while let Ok(msg) = from_hub.try_recv() {
+            granted |= msg
+                == (HubMsg::FrontFilePublish {
+                    transfer_id: job.transfer_id,
+                });
+        }
+        assert!(!granted, "no grant on a leaving link");
+    }
+
+    /// An overdue frontend file is cancelled like a rebound one (TASK-112
+    /// QA), not forgotten: the job's flag is set, the agent is told
+    /// `file_cancel`, the op ends `Unknown`, and a late receipt changes
+    /// nothing.
+    #[tokio::test]
+    async fn an_overdue_frontend_file_is_cancelled_not_forgotten() {
+        let dir = TempDir::new("slots-front-file-expired");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, mut queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let rx = act(&mut slots, None, 1, front_file(A, "a.bin", b"x"));
+        let job = queue.try_recv().expect("a fetch job");
+        slots.prune_front_fetches(Instant::now() + FRONT_FETCH_FOR + Duration::from_secs(1));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(
+            job.cancel.load(Ordering::Relaxed),
+            "the queued job is stopped before its first frame"
+        );
+        assert!(slots.front_fetches.is_empty());
+        let mut told = None;
+        while let Ok(msg) = from_hub.try_recv() {
+            if matches!(msg, HubMsg::FileCancel { .. }) {
+                told = Some(msg);
+            }
+        }
+        assert_eq!(
+            told,
+            Some(HubMsg::FileCancel {
+                transfer_id: job.transfer_id
+            }),
+            "the agent is told to drop the transfer"
+        );
+        // A late receipt settles nothing.
+        slots.on_front_file_done(1, job.transfer_id, true);
+    }
+
+    /// The agent half of the full-queue cancel test: a real agent link
+    /// config for session A.
+    fn cancel_test_agent_config(addr: std::net::SocketAddr) -> crate::agent::LinkConfig {
+        crate::agent::LinkConfig {
+            addr: crate::tls::HubAddr::plain(addr.to_string()),
+            secret: crate::wire::Secret::parse("0123456789abcdef-secret").unwrap(),
+            register: Register {
+                front_files: true,
+                session_id: A.into(),
+                host: "box".into(),
+                cwd: CWD.into(),
+                claude_pid: Some(10),
+                verdict_ack: true,
+                transcript_reads: false,
+                console_keys: false,
+                console_commands: false,
+                console_line_chars: 0,
+                client: None,
+                files: false,
+                session_reads: false,
+                status_lines: false,
+                private_place: false,
+                enrolled: None,
+                heartbeat: false,
+                sandbox: None,
+            },
+            backoff: crate::agent::Backoff {
+                initial: Duration::from_millis(10),
+                max: Duration::from_millis(20),
+            },
+            replay: None,
+            heartbeat: crate::wire::Heartbeat::default(),
+            status: None,
+            sandbox: None,
+        }
+    }
+
+    /// A fake Claude Code for the real agent of the cancel test: frames in,
+    /// JSON-RPC lines out.
+    struct CancelTestClaude {
+        frames: mpsc::Sender<crate::agent::Frame>,
+        out: tokio::io::BufReader<tokio::io::DuplexStream>,
+    }
+
+    impl CancelTestClaude {
+        async fn send(&mut self, line: &str) {
+            self.frames
+                .send(crate::agent::Frame::Line(format!("{line}\n").into_bytes()))
+                .await
+                .unwrap();
+        }
+
+        async fn recv(&mut self) -> serde_json::Value {
+            let mut line = Vec::new();
+            tokio::time::timeout(WAIT, crate::wire::read_line(&mut self.out, &mut line))
+                .await
+                .expect("a line in time")
+                .expect("a whole line");
+            serde_json::from_slice(&line).expect("one JSON object per line")
+        }
+    }
+
+    /// The wire between the actor's agent queue and the real agent: the
+    /// handshake is answered at once, hub frames flow while `flow` is true
+    /// (the test pauses it to fill the queue), and frames of a cancelled
+    /// file are dropped unsent exactly like the production connection
+    /// writer drops them ([`CancelledFiles::drop_frame`], TASK-112 QA);
+    /// agent frames go to the test.
+    async fn cancel_test_bridge(
+        mut from_hub: mpsc::Receiver<HubMsg>,
+        stream: tokio::net::TcpStream,
+        ready: oneshot::Sender<()>,
+        mut flow: watch::Receiver<bool>,
+        to_test: mpsc::Sender<AgentMsg>,
+        cancelled: CancelledFiles,
+    ) {
+        let (read, mut write) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(read);
+        let mut line = Vec::new();
+        for _ in 0..2 {
+            crate::wire::read_line(&mut reader, &mut line)
+                .await
+                .expect("the agent handshake");
+            line.clear();
+        }
+        crate::wire::write_msg(
+            &mut write,
+            &HubMsg::Registered {
+                files: false,
+                albums: false,
+                heartbeat: false,
+                file_grant: true,
+            },
+        )
+        .await
+        .expect("the handshake answer");
+        let _ = ready.send(());
+        let pump = tokio::spawn(async move {
+            loop {
+                let mut line = Vec::new();
+                match crate::wire::read_line(&mut reader, &mut line).await {
+                    Ok(()) if !line.is_empty() => {
+                        let msg: AgentMsg = crate::wire::decode(&line).expect("an agent frame");
+                        if to_test.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+        while let Some(msg) = from_hub.recv().await {
+            while !*flow.borrow_and_update() {
+                if flow.changed().await.is_err() {
+                    pump.abort();
+                    return;
+                }
+            }
+            if cancelled.drop_frame(&msg) {
+                continue;
+            }
+            if crate::wire::write_msg(&mut write, &msg).await.is_err() {
+                break;
+            }
+        }
+        pump.abort();
+    }
+
+    /// The shared rig of the publish-gate tests (TASK-112 QA): a real
+    /// `Slots` with a real in-process agent over TCP whose publish holds at
+    /// a test gate, the test standing in for the fetch worker and (through
+    /// the bridge) for the connection writer.
+    struct CancelGateRig {
+        slots: Slots,
+        /// The fetch jobs the actor hands out (the test is the worker).
+        queue: mpsc::Receiver<fetch::Job>,
+        claude: CancelTestClaude,
+        /// Agent frames read off the wire (acks, receipts).
+        agent_rx: mpsc::Receiver<AgentMsg>,
+        /// Pause/resume of the bridge's hub-to-agent forwarding.
+        flow: watch::Sender<bool>,
+        gate: Arc<crate::agent::SaveGate>,
+    }
+
+    async fn cancel_gate_rig(dir: &TempDir, flowing: bool) -> CancelGateRig {
+        let (_fake, mut slots, from_hub) = console_slots(dir, true);
+        slots.conns.get_mut(&1).expect("conn").front_files = true;
+        let (jobs, queue) = mpsc::channel(8);
+        slots.fetcher = Some(jobs);
+        let cancelled = slots.conns[&1].cancelled_files.clone();
+        let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        )))
+        .await
+        .unwrap();
+        let gate = Arc::new(crate::agent::SaveGate::default());
+        let (outbox, events) =
+            crate::agent::spawn(cancel_test_agent_config(listener.local_addr().unwrap()));
+        let (frames, frames_rx) = mpsc::channel(16);
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let dirs = crate::agent::Dirs {
+            project: None,
+            work: Some(dir.path().to_owned()),
+            claude: None,
+            sandbox: None,
+            fallback_inbox: None,
+            switch: None,
+            save_gate: Some(gate.clone()),
+            grant_wait: None,
+        };
+        tokio::spawn(crate::agent::serve_channel(
+            frames_rx,
+            ours,
+            crate::channel::Hub::Link(outbox),
+            Some(events),
+            dirs,
+            None,
+            None,
+        ));
+        let mut claude = CancelTestClaude {
+            frames,
+            out: tokio::io::BufReader::new(theirs),
+        };
+        claude
+            .send(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)
+            .await;
+        assert_eq!(claude.recv().await["id"], 0);
+        claude
+            .send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await;
+        let (stream, _) = listener.accept().await.unwrap();
+        let (ready, handshake) = oneshot::channel();
+        let (flow, flow_rx) = watch::channel(flowing);
+        let (agent_tx, agent_rx) = mpsc::channel(16);
+        tokio::spawn(cancel_test_bridge(
+            from_hub, stream, ready, flow_rx, agent_tx, cancelled,
+        ));
+        handshake.await.expect("the agent registered");
+        CancelGateRig {
+            slots,
+            queue,
+            claude,
+            agent_rx,
+            flow,
+            gate,
+        }
+    }
+
+    fn front_start_of(transfer_id: u64, name: &str, size: usize) -> HubMsg {
+        HubMsg::FileStart {
+            transfer_id,
+            name: name.into(),
+            size: size as u64,
+            kind: crate::wire::FileKind::Document,
+            content: "подпись".into(),
+            meta: BTreeMap::from([("origin".to_owned(), "frontend".to_owned())]),
+            front: true,
+        }
+    }
+
+    impl CancelGateRig {
+        /// The test as the fetch worker: the file's frames into the agent's
+        /// queue.
+        fn send_file_frames(&mut self, transfer_id: u64, name: &str, bytes: &[u8]) {
+            let bound = self.slots.conns.get_mut(&1).expect("conn");
+            bound
+                .to_agent
+                .try_send(front_start_of(transfer_id, name, bytes.len()))
+                .expect("the start fits");
+            for piece in files::chunks(transfer_id, bytes) {
+                bound
+                    .to_agent
+                    .try_send(HubMsg::FileChunk(piece))
+                    .expect("a chunk fits");
+            }
+        }
+
+        /// The agent's queue filled to the brim (the bridge is paused).
+        fn fill_queue(&mut self) {
+            let bound = self.slots.conns.get_mut(&1).expect("conn");
+            while bound.to_agent.try_send(HubMsg::Ping).is_ok() {}
+        }
+
+        /// A verdict with an invalid request id behind everything queued:
+        /// its ack comes once the agent read all of it (the channel drops
+        /// the verdict itself).
+        async fn read_barrier(&mut self, verdict_id: u64) {
+            let to_agent = self.slots.conns[&1].to_agent.clone();
+            to_agent
+                .send(HubMsg::PermissionVerdict {
+                    request_id: "lllll".into(),
+                    behavior: Behavior::Allow,
+                    verdict_id: Some(verdict_id),
+                })
+                .await
+                .expect("the verdict queued");
+            let ack = tokio::time::timeout(WAIT, self.agent_rx.recv())
+                .await
+                .expect("the ack in time")
+                .expect("an agent message");
+            assert_eq!(ack, AgentMsg::PermissionAck { verdict_id });
+        }
+
+        /// The next agent frame off the wire, in time.
+        async fn agent_frame(&mut self) -> AgentMsg {
+            tokio::time::timeout(WAIT, self.agent_rx.recv())
+                .await
+                .expect("an agent frame in time")
+                .expect("an agent message")
+        }
+
+        /// The agent's `front_file_ready`, handed to the actor (TASK-112
+        /// round 5): when the booking still stands the grant flows back
+        /// through the bridge, else nothing comes.
+        async fn ready(&mut self) -> u64 {
+            let msg = self.agent_frame().await;
+            let AgentMsg::FrontFileReady { transfer_id } = msg else {
+                panic!("expected a file ready, got {msg:?}");
+            };
+            self.slots.on_agent(AgentEvent::Message {
+                conn: 1,
+                received_at: std::time::Instant::now(),
+                msg,
+            });
+            transfer_id
+        }
+    }
+
+    /// TASK-112 QA round 2, the full-queue variant with a real agent: the
+    /// rebind's cancel waits in `cancel_untold` behind a full agent queue,
+    /// a tick delivers it while the save still holds, and the publish is
+    /// gated all the same — no note to Claude, no receipt; the successor
+    /// session's next valid file delivers.
+    #[tokio::test]
+    async fn a_file_cancel_held_back_by_a_full_queue_still_gates_the_publish() {
+        let dir = TempDir::new("slots-front-file-cancel-full-gate");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        // A frontend file for A, its frames delivered while its session
+        // generation lives; the save holds before the publish.
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The queue fills (the bridge is paused); /clear moves the link to
+        // B and the cancel does not fit the queue.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.fill_queue();
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(rig.slots.conns[&1].cancel_untold, vec![transfer_id]);
+        assert!(
+            rig.slots.conns[&1].cancelled_files.contains(transfer_id),
+            "the writer drops the transfer's queued frames"
+        );
+        // The queue drains again; the tick tells the cancel, and a verdict
+        // behind it proves the cancel sits in the agent's event queue.
+        rig.flow.send(true).expect("the bridge listens");
+        let to_agent = rig.slots.conns[&1].to_agent.clone();
+        tokio::time::timeout(WAIT, async {
+            while to_agent.capacity() < to_agent.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queue drained");
+        rig.slots.on_tick();
+        assert!(rig.slots.conns[&1].cancel_untold.is_empty());
+        rig.read_barrier(99).await;
+        // The publish is released: the cancel gates it.
+        rig.gate.open();
+        // The successor session's next valid file still delivers.
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        // The publish waits for the hub's grant (TASK-112 round 5): the
+        // ready is the first agent frame, the receipt follows the grant.
+        assert_eq!(rig.ready().await, second_id);
+        // The first receipt is the second file's (never the cancelled
+        // one's), and it settles the second op.
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // The first file note Claude sees is the second file's.
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 3, the other order: the queue frees and the save
+    /// would finish before the retry tick. The writer drops the cancelled
+    /// transfer's frames still waiting in the queue, so the file never
+    /// completes on the agent — there is nothing to publish, tick or no
+    /// tick; the successor session's next valid file delivers.
+    #[tokio::test]
+    async fn a_file_whose_frames_waited_behind_a_full_queue_never_publishes() {
+        let dir = TempDir::new("slots-front-file-cancel-before-retry");
+        let mut rig = cancel_gate_rig(&dir, false).await;
+        // A frontend file for A queued whole, then the queue filled to the
+        // brim — all while the bridge is paused.
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.fill_queue();
+        // /clear: the link moves to B; the cancel does not fit the queue,
+        // but the writer already knows the transfer is cancelled.
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(rig.slots.conns[&1].cancel_untold, vec![transfer_id]);
+        assert!(rig.slots.conns[&1].cancelled_files.contains(transfer_id));
+        // The queue frees long before the retry tick: the file's frames are
+        // dropped unsent, the pings pass, no save ever starts.
+        rig.flow.send(true).expect("the bridge listens");
+        rig.read_barrier(98).await;
+        rig.slots.on_tick();
+        assert!(rig.slots.conns[&1].cancel_untold.is_empty());
+        // Releases the cancelled file's publish if a defect let it start.
+        rig.gate.open();
+        // The successor session's next valid file still delivers — and its
+        // receipt is the FIRST one: the cancelled file was never published.
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        // The ready precedes the receipt: the publish waits for the grant
+        // (TASK-112 round 5).
+        assert_eq!(rig.ready().await, second_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // The first file note Claude sees is the second file's.
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 4, B1: the deterministic order the round-4 gates
+    /// could not close — the save ends BEFORE the retry tick, so the agent
+    /// knows nothing: no `file_cancel` delivered, its queue drained. The
+    /// publish-by-grant round trip is what stops it: the agent asks, the
+    /// actor's book no longer holds the transfer (the rebind removed it),
+    /// no grant comes, nothing is published; the successor session's next
+    /// valid file delivers, its ready, receipt and note all first.
+    #[tokio::test]
+    async fn a_cancel_still_untold_at_the_save_end_never_gets_the_grant() {
+        let dir = TempDir::new("slots-front-file-grant-after-save");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The queue fills (the bridge paused); /clear moves the link to B
+        // and the cancel waits in `cancel_untold`.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.fill_queue();
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(rig.slots.conns[&1].cancel_untold, vec![transfer_id]);
+        // The queue drains, but the save ends BEFORE the retry tick: the
+        // agent's own gates see nothing and it asks for the grant.
+        rig.flow.send(true).expect("the bridge listens");
+        let to_agent = rig.slots.conns[&1].to_agent.clone();
+        tokio::time::timeout(WAIT, async {
+            while to_agent.capacity() < to_agent.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queue drained");
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        // The booking is gone: no grant was queued. The tick now delivers
+        // the cancel, which retires the agent's pending grant.
+        assert!(rig.slots.front_fetches.is_empty());
+        rig.slots.on_tick();
+        assert!(rig.slots.conns[&1].cancel_untold.is_empty());
+        rig.read_barrier(97).await;
+        // The successor session's next valid file delivers — its ready is
+        // the next agent frame (a granted publish of the cancelled file
+        // would have put its receipt first), its receipt and note first.
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, second_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 4, B1b: the rebind is processed while the last
+    /// chunk is already at the agent and the `file_cancel` still sits in
+    /// the paused writer — the save ends knowing nothing. The grant is
+    /// refused all the same: the rebind was processed first, and whichever
+    /// the actor processes first wins.
+    #[tokio::test]
+    async fn a_rebind_before_the_ready_never_gets_the_grant() {
+        let dir = TempDir::new("slots-front-file-grant-after-rebind");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        // The writer pauses with the whole file already at the agent; the
+        // rebind's cancel fits the queue but is not written yet.
+        rig.flow.send(false).expect("the bridge listens");
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(rig.slots.conns[&1].cancel_untold.is_empty());
+        // The save ends knowing nothing and asks; the actor refuses: its
+        // book dropped the transfer when it processed the rebind.
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        assert!(rig.slots.front_fetches.is_empty());
+        // The written cancel retires the pending grant; the next valid
+        // file's ready, receipt and note come first.
+        rig.flow.send(true).expect("the bridge listens");
+        rig.read_barrier(96).await;
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(B, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, second_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 round 5: a pending publish grant starves neither the
+    /// receipt of the next transfer nor its cancel — the loop keeps
+    /// serving while it waits, and both stale grants are refused after the
+    /// rebind.
+    #[tokio::test]
+    async fn a_waiting_grant_does_not_starve_the_next_transfer() {
+        let dir = TempDir::new("slots-front-file-grant-starving");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "one.bin", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let first_id = job.transfer_id;
+        rig.send_file_frames(first_id, "one.bin", &bytes);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        // The first file's ready is held here: its grant stays pending.
+        let msg = rig.agent_frame().await;
+        assert_eq!(
+            msg,
+            AgentMsg::FrontFileReady {
+                transfer_id: first_id
+            }
+        );
+        // The second transfer is received and saved while the first waits.
+        let rx2 = act(&mut rig.slots, None, 2, front_file(A, "two.bin", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "two.bin", &bytes);
+        rig.gate.wait_arrived().await;
+        // The rebind cancels both bookings while the second save holds; a
+        // verdict behind the cancels (acked once the link read them, TASK-014)
+        // proves they sit in the agent's event queue.
+        rig.slots.on_hook(&start(B, 10));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert_eq!(outcome(rx2).await, ActionOutcome::Unknown);
+        rig.read_barrier(95).await;
+        rig.gate.open();
+        // The second save's drain sees its cancel: no ready for it. The
+        // first file's grant is refused too; the third file's ready is the
+        // next agent frame.
+        let third: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx3 = act(&mut rig.slots, None, 3, front_file(B, "three.bin", &third));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let third_id = job.transfer_id;
+        rig.send_file_frames(third_id, "three.bin", &third);
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg,
+        });
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, third_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: third_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx3).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("three.bin"), "{content}");
+    }
+
+    /// TASK-112 round 5, the happy path: save, ready, grant, publish —
+    /// exactly once; the receipt settles the op and no second receipt or
+    /// note of the transfer follows.
+    #[tokio::test]
+    async fn a_saved_frontend_file_publishes_on_the_grant_exactly_once() {
+        let dir = TempDir::new("slots-front-file-grant-happy");
+        let mut rig = cancel_gate_rig(&dir, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 1, front_file(A, "отчёт.pdf", &bytes));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let transfer_id = job.transfer_id;
+        rig.send_file_frames(transfer_id, "отчёт.pdf", &bytes);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, transfer_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("отчёт.pdf"), "{content}");
+        // A repeated ready of the settled transfer earns no second grant:
+        // the next ready, receipt and note all belong to the second file.
+        rig.slots.on_front_file_ready(1, transfer_id);
+        let second: Vec<u8> = (0..17).map(|n| (n % 7) as u8).collect();
+        let rx = act(&mut rig.slots, None, 2, front_file(A, "ok.bin", &second));
+        let job = rig.queue.try_recv().expect("a fetch job");
+        let second_id = job.transfer_id;
+        rig.send_file_frames(second_id, "ok.bin", &second);
+        rig.gate.wait_arrived().await;
+        rig.gate.open();
+        assert_eq!(rig.ready().await, second_id);
+        let receipt = rig.agent_frame().await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: second_id,
+                saved: true
+            }
+        );
+        rig.slots.on_agent(AgentEvent::Message {
+            conn: 1,
+            received_at: std::time::Instant::now(),
+            msg: receipt,
+        });
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        let note = rig.claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    // ---- TASK-112: interrupt from a frontend ----
+
+    fn interrupt(session: &str) -> Action {
+        Action::Interrupt {
+            session: session.into(),
+        }
+    }
+
+    /// The key id of the one console key the agent got.
+    fn key_of(agent: &mut mpsc::Receiver<HubMsg>) -> u64 {
+        match agent.try_recv() {
+            Ok(HubMsg::ConsoleKey { key_id, .. }) => key_id,
+            other => panic!("no console key: {other:?}"),
+        }
+    }
+
+    /// A busy session (a running turn) in the console rig.
+    fn busy_console_slots(dir: &TempDir) -> (Arc<Fake>, Slots, mpsc::Receiver<HubMsg>) {
+        let rig = console_slots(dir, true);
+        let mut slots = rig.1;
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        (rig.0, slots, rig.2)
+    }
+
+    #[tokio::test]
+    async fn a_frontend_interrupt_writes_esc_and_acks_the_outcome() {
+        let dir = TempDir::new("slots-interrupt");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let key_id = key_of(&mut from_hub);
+        slots.on_key_written(1, A, key_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        // A repeated op replays the recorded outcome, no second Esc.
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+        assert!(from_hub.try_recv().is_err());
+        // The activity shows the interrupt (the fleet's `interrupt_sent`).
+        assert!(slots.activity[A].interrupt_sent());
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_the_terminal_refused_is_a_failure() {
+        let dir = TempDir::new("slots-interrupt-refused");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let key_id = key_of(&mut from_hub);
+        slots.on_key_written(1, A, key_id, false);
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Failed, status::KEY_FAILED_NOTICE)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_refuses_idle_waiting_keyless_and_offline_sessions() {
+        let dir = TempDir::new("slots-interrupt-refusals");
+        let (_fake, mut slots, mut from_hub) = console_slots(&dir, true);
+        // Idle: nothing to interrupt.
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Invalid, status::INTERRUPT_IDLE_NOTICE)
+        );
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        // A waiting prompt would eat the Esc as its answer.
+        slots.registry.sessions.get_mut(A).expect("session").waiting = true;
+        let rx = act(&mut slots, None, 2, interrupt(A));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::Waiting, status::ANSWER_WAITING)
+        );
+        slots.registry.sessions.get_mut(A).expect("session").waiting = false;
+        // An agent without the console-keys capability.
+        slots.conns.get_mut(&1).expect("conn").keys = false;
+        let rx = act(&mut slots, None, 3, interrupt(A));
+        assert_eq!(
+            refusal(&outcome(rx).await),
+            (RefusalKind::NoConsole, status::ANSWER_NO_KEYS)
+        );
+        slots.conns.get_mut(&1).expect("conn").keys = true;
+        // Offline.
+        slots.on_agent(AgentEvent::Disconnected { conn: 1 });
+        let rx = act(&mut slots, None, 4, interrupt(A));
+        assert_eq!(refusal(&outcome(rx).await).0, RefusalKind::Offline);
+        assert!(from_hub.try_recv().is_err(), "no key ever sent");
+    }
+
+    #[tokio::test]
+    async fn a_foreign_key_answer_keeps_the_interrupt_waiting() {
+        let dir = TempDir::new("slots-interrupt-foreign");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let key_id = key_of(&mut from_hub);
+        // An answer naming another session does not settle the ask.
+        slots.on_key_written(1, B, key_id, true);
+        assert!(slots.key_asks.contains_key(&key_id), "the ask stays");
+        slots.on_key_written(1, A, key_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Accepted);
+    }
+
+    #[tokio::test]
+    async fn an_expired_interrupt_is_unknown() {
+        let dir = TempDir::new("slots-interrupt-expired");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let _key_id = key_of(&mut from_hub);
+        for ask in slots.key_asks.values_mut() {
+            ask.until = Instant::now();
+        }
+        slots.on_tick();
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        // A late answer changes nothing.
+        assert!(slots.key_asks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_evicted_interrupt_ask_is_unknown() {
+        let dir = TempDir::new("slots-interrupt-evicted");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let _key_id = key_of(&mut from_hub);
+        for _ in 0..status::MAX_KEY_ASKS {
+            slots.key_asks.insert(
+                crate::wire::random_u64(),
+                KeyAsk {
+                    slot: SlotId(0),
+                    session: A.into(),
+                    conn: 1,
+                    answer: KeyAnswer::Topic,
+                    until: Instant::now() + Duration::from_secs(600),
+                },
+            );
+        }
+        // The next key evicts the oldest ask: the frontend's.
+        assert!(slots.send_key(SlotId(0), A, 1, KeyAnswer::Topic));
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_of_a_session_that_moved_on_is_unknown() {
+        let dir = TempDir::new("slots-interrupt-moved");
+        let (_fake, mut slots, mut from_hub) = busy_console_slots(&dir);
+        let rx = act(&mut slots, None, 1, interrupt(A));
+        let key_id = key_of(&mut from_hub);
+        slots.on_agent(AgentEvent::Disconnected { conn: 1 });
+        slots.on_key_written(1, A, key_id, true);
+        assert_eq!(outcome(rx).await, ActionOutcome::Unknown);
+        assert!(
+            !slots.activity.get(A).is_some_and(Activity::interrupt_sent),
+            "no interrupt marked on a moved-on session"
+        );
+    }
+
     /// Telegram's files for the download task, by id; `big` is too big for
     /// a bot, any other unknown id fails.
     struct TelegramFiles(HashMap<String, Vec<u8>>);
@@ -29472,6 +32029,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -29491,6 +32049,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -33056,6 +35615,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -33075,6 +35635,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -34142,6 +36703,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: A.into(),
                 host: "box".into(),
                 cwd: CWD.into(),
@@ -34161,6 +36723,7 @@ again"
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         slots.pump();
         assert!(matches!(
@@ -34431,12 +36994,14 @@ again"
             slots.on_agent(AgentEvent::Registered {
                 conn: 1,
                 register: Register {
+                    front_files: false,
                     transcript_reads: true,
                     session_reads: false,
                     private_place: true,
                     ..reads_register(A, Some(10))
                 },
                 to_agent,
+                cancelled_files: Default::default(),
             });
             slots.pump();
             let mut work = capture_dispatch(&mut slots);
@@ -35137,6 +37702,7 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 host: host.into(),
                 client: client(HUB_BUILD, true),
                 console_keys: true,
@@ -35146,6 +37712,7 @@ again"
                 ..reads_register(session, Some(pid))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -35491,12 +38058,14 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 client: client(HUB_BUILD, true),
                 enrolled: Some(mac),
                 sandbox: mode(false, false),
                 ..reads_register(A, Some(10))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         assert_eq!(
             answers(&mut slots, &mut work, "menu:sb:0:0"),
@@ -35516,12 +38085,14 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn: 3,
             register: Register {
+                front_files: false,
                 client: client(HUB_BUILD, true),
                 enrolled: Some(laptop),
                 sandbox: mode(false, false),
                 ..reads_register(A, Some(10))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         // 🔓 of a folder that is not marked, a confirmation never asked.
         for data in ["menu:sf:0:0", "menu:sfc:0:0"] {
@@ -35826,12 +38397,14 @@ again"
             slots.on_agent(AgentEvent::Registered {
                 conn,
                 register: Register {
+                    front_files: false,
                     client: client(HUB_BUILD, true),
                     enrolled: Some(id.to_owned()),
                     sandbox: mode(false, false),
                     ..reads_register(session, Some(pid))
                 },
                 to_agent,
+                cancelled_files: Default::default(),
             });
             from_hub
         };
@@ -35912,12 +38485,14 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 client,
                 console_keys: true,
                 session_reads: false,
                 ..reads_register(session, Some(pid))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -38099,11 +40674,13 @@ again"
         slots.on_agent(AgentEvent::Registered {
             conn,
             register: Register {
+                front_files: false,
                 private_place: true,
                 files,
                 ..reads_register(A, Some(10))
             },
             to_agent,
+            cancelled_files: Default::default(),
         });
         from_hub
     }
@@ -43875,6 +46452,7 @@ again"
             transcript::ItemBody::UserMessage {
                 text: "next".into(),
                 origin: transcript::Origin::Terminal,
+                echo: None,
             },
         )
     }

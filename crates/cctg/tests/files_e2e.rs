@@ -241,6 +241,7 @@ struct Claude {
 impl Claude {
     async fn start(addr: SocketAddr, pid: u32, work: &Path) -> Self {
         let register = Register {
+            front_files: false,
             session_id: SESSION.into(),
             host: "box".into(),
             cwd: r"C:\w\p".into(),
@@ -754,6 +755,7 @@ async fn files_go_both_ways_and_never_reach_the_logs() {
             files: true,
             heartbeat: true,
             albums: true,
+            file_grant: true,
         }
     );
     // `registered` goes out before the actor binds the agent. A topic

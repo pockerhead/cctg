@@ -419,10 +419,13 @@ fn spawn_sweep(config: &LinkConfig) {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LinkEvent {
     /// Registered with the hub (again, after a reconnect). `files`: the hub
-    /// takes `file_offer`; `albums`: also album offers ([`HubMsg::Registered`]).
+    /// takes `file_offer`; `albums`: also album offers; `file_grant`: the
+    /// hub grants the publish of a saved frontend file
+    /// ([`HubMsg::Registered`]).
     Up {
         files: bool,
         albums: bool,
+        file_grant: bool,
     },
     /// The link dropped; reconnecting.
     Down,
@@ -470,6 +473,7 @@ async fn run(
                 files,
                 albums,
                 heartbeat,
+                file_grant,
             }) => {
                 attempt = 0;
                 last_error.clear();
@@ -479,7 +483,15 @@ async fn run(
                 replaying.not_before = None;
                 spawn_replay(&config, replay_sessions(&config), &mut replaying);
                 spawn_sweep(&config);
-                if events.send(LinkEvent::Up { files, albums }).await.is_err() {
+                if events
+                    .send(LinkEvent::Up {
+                        files,
+                        albums,
+                        file_grant,
+                    })
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 let heartbeat =
@@ -538,6 +550,7 @@ struct Linked {
     files: bool,
     albums: bool,
     heartbeat: bool,
+    file_grant: bool,
 }
 
 async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
@@ -567,12 +580,14 @@ async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
                 files,
                 albums,
                 heartbeat,
+                file_grant,
             } => Ok(Linked {
                 reader,
                 write,
                 files,
                 albums,
                 heartbeat,
+                file_grant,
             }),
             HubMsg::Rejected { reason } => Err(ConnectError::Rejected(reason)),
             _ => Err(ConnectError::Wire(WireError::Malformed)),
@@ -791,6 +806,43 @@ pub struct Dirs {
     /// What the agent switches the folder's sandbox with (TASK-090); `None`:
     /// every `sandbox_set` is answered `failed`.
     pub switch: Option<Switch>,
+    /// Test-only hold between a finished file save and its publish
+    /// (TASK-112 QA); `None` outside the tests that set one.
+    #[cfg(test)]
+    pub save_gate: Option<Arc<SaveGate>>,
+    /// Test-only shortening of the publish-grant wait (TASK-112);
+    /// `None` keeps [`FILE_GRANT_FOR`].
+    #[cfg(test)]
+    pub grant_wait: Option<Duration>,
+}
+
+/// A test hold between a finished save and its publish (TASK-112 QA): the
+/// loop signals the arrival and waits for [`SaveGate::open`], so a test
+/// can deliver a `file_cancel` into the event queue in between.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct SaveGate {
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl SaveGate {
+    /// Signals the arrival, then blocks until [`SaveGate::open`].
+    async fn hold(&self) {
+        self.arrived.notify_one();
+        self.release.notified().await;
+    }
+
+    /// Waits until a publish holds at the gate.
+    pub async fn wait_arrived(&self) {
+        self.arrived.notified().await;
+    }
+
+    /// Lets the publish that holds at the gate (or the next one) through.
+    pub fn open(&self) {
+        self.release.notify_one();
+    }
 }
 
 /// What the agent switches the sandbox with (TASK-090).
@@ -895,6 +947,7 @@ pub async fn run_stdio() -> i32 {
     let (hub, events) = match link_plan(session_id, entrypoint.as_deref(), &config) {
         Ok(plan) => {
             let register = Register {
+                front_files: true,
                 session_id: plan.session_id,
                 host: config.host.clone(),
                 cwd: device::canonical_cwd(&current_dir()),
@@ -970,6 +1023,10 @@ pub async fn run_stdio() -> i32 {
         switch: Some(Switch {
             probe: Arc::new(sandbox::preflight::RealProbe),
         }),
+        #[cfg(test)]
+        save_gate: None,
+        #[cfg(test)]
+        grant_wait: None,
     };
     let worker = Some(Arc::new(worker));
     let ended = serve_channel(
@@ -1208,11 +1265,29 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
     }
     // What the hub said at the last registration; nothing while it is away.
     let mut hub_files = false;
+    // The hub on line grants the publish of a saved frontend file
+    // (TASK-112 round 5); a hub before that gets the publish on the
+    // agent's own authority, as before.
+    let mut file_grant = false;
+    let grant_wait = FILE_GRANT_FOR;
+    #[cfg(test)]
+    let grant_wait = dirs.grant_wait.unwrap_or(grant_wait);
+    // Saved frontend files whose publish waits for the hub's grant, each
+    // with the end of its wait; the loop keeps serving everything else
+    // meanwhile. Cleared unpublished on `down`.
+    let mut grants: Vec<PendingGrant> = Vec::new();
     let mut inbox: Option<Incoming> = None;
+    // Transfers the hub cancelled (a `/clear` rebound the link, TASK-112):
+    // their frames are dropped and a finished one is never published.
+    let mut cancelled: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // Hub events taken in ahead of their turn: the publish check of a
+    // finished save drains the queue for cancels (TASK-112 QA); these are
+    // served before the channel, in their order.
+    let mut pending: VecDeque<LinkEvent> = VecDeque::new();
     // A complete file from the topic being written to disk, off the loop:
     // hub events wait until its message went to Claude, so the ones after it
     // stay after it; Claude Code's lines are answered meanwhile.
-    let mut saving: Option<tokio::task::JoinHandle<HubMsg>> = None;
+    let mut saving: Option<tokio::task::JoinHandle<Saved>> = None;
     let mut leaving: Option<Leaving> = None;
     // The hub's release being downloaded for an `update` (TASK-050).
     let mut downloading: Option<(u64, Download, Arc<download::Gate>)> = None;
@@ -1232,6 +1307,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
     };
     loop {
         let deadline = leaving.as_ref().and_then(Leaving::until);
+        let grant_deadline = grants.iter().map(|(_, at, ..)| *at).min();
         let lines = tokio::select! {
             frame = frames.recv(), if frames_open => match frame {
                 Some(Frame::Line(line)) => {
@@ -1279,6 +1355,22 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                 }
                 Vec::new()
             }
+            () = sleep_until(grant_deadline.unwrap_or_else(Instant::now)), if grant_deadline.is_some() => {
+                // A publish grant that did not come in time never comes:
+                // the hub refused it (cancel, rebind, expiry) or the link
+                // is gone. The file stays unpublished; the hub's book ends
+                // the op `Unknown` on its own deadline.
+                let now = Instant::now();
+                grants.retain(|(transfer_id, at, ..)| {
+                    if *at <= now {
+                        info!(transfer_id, "no publish grant in time; the file is not published");
+                        false
+                    } else {
+                        true
+                    }
+                });
+                Vec::new()
+            }
             fetched = async {
                 match downloading.as_mut() {
                     Some((_, task, _)) => task.await,
@@ -1316,15 +1408,76 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                 }
             }, if saving.is_some() => {
                 saving = None;
+                // A test holds the publish here to slip a cancel in
+                // (TASK-112 QA).
+                #[cfg(test)]
+                if let Some(gate) = &dirs.save_gate {
+                    gate.hold().await;
+                }
+                // The events queued while the save ran are taken in before
+                // the publish decision (TASK-112 QA), in their order: a
+                // cancel of this transfer among them gates the publish,
+                // while a `down` followed by the next link's events must
+                // not — that link's cancels are applied when their turn
+                // comes, not ahead of the `down` that would wipe them.
+                if let Some(events) = events.as_mut() {
+                    while let Ok(event) = events.try_recv() {
+                        pending.push_back(event);
+                    }
+                }
                 match saved {
-                    Ok(inbound) => server.on_link(LinkEvent::Message(inbound)),
+                    // A transfer the hub cancelled while it saved (a
+                    // `/clear` rebound the link, TASK-112) is not
+                    // published: neither the note to Claude nor the receipt.
+                    Ok((transfer_id, _))
+                        if cancelled.contains(&transfer_id)
+                            || cancel_before_down(&pending, transfer_id) =>
+                    {
+                        info!("a cancelled file from the hub not published");
+                        Vec::new()
+                    }
+                    // Publish-by-grant (TASK-112 round 5): a hub that
+                    // grants decides against its own book of rebinds,
+                    // cancels and expiries; nothing is published without
+                    // its `front_file_publish`.
+                    Ok((transfer_id, (inbound, receipt @ Some(_))))
+                        if file_grant && outbox.is_some() =>
+                    {
+                        let outbox = outbox.as_ref().expect("checked");
+                        if outbox
+                            .send(AgentMsg::FrontFileReady { transfer_id })
+                            .await
+                            .is_err()
+                        {
+                            debug!("hub link closed before the file ready; the file is not published");
+                            Vec::new()
+                        } else {
+                            grants.push((
+                                transfer_id,
+                                Instant::now() + grant_wait,
+                                inbound,
+                                receipt.expect("checked"),
+                            ));
+                            Vec::new()
+                        }
+                    }
+                    Ok((_, (inbound, receipt))) => {
+                        // The receipt of a frontend's file goes first: the
+                        // hub's action waits for it (TASK-112).
+                        if let (Some(outbox), Some(receipt)) = (&outbox, receipt)
+                            && outbox.send(receipt).await.is_err()
+                        {
+                            debug!("hub link closed before the file receipt");
+                        }
+                        server.on_link(LinkEvent::Message(inbound))
+                    }
                     Err(_) => {
                         warn!("saving a file from the topic failed");
                         Vec::new()
                     }
                 }
             }
-            event = recv_event(&mut events), if events.is_some() && saving.is_none() => match event {
+            event = recv_event(&mut events, &mut pending), if events.is_some() && saving.is_none() => match event {
                 Some(LinkEvent::Message(HubMsg::Update { update_id, release, sandbox_folder })) => {
                     let Some(worker) = worker
                         .clone()
@@ -1493,10 +1646,18 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     }
                     Vec::new()
                 }
-                Some(LinkEvent::Message(HubMsg::FileStart { transfer_id, name, size, kind, content, meta })) => {
-                    // One file at a time: a new start drops an unfinished one.
-                    if size > files::MAX_DOWNLOAD {
-                        warn!(size, "file from the topic larger than the hub may send; dropped");
+                Some(LinkEvent::Message(HubMsg::FileStart { transfer_id, name, size, kind, content, meta, front })) => {
+                    // One file at a time: a new start drops an unfinished
+                    // one (the hub's one fetch queue never interleaves two
+                    // transfers on this link, TASK-112).
+                    let limit = if front { files::MAX_FRONT_FILE } else { files::MAX_DOWNLOAD };
+                    if cancelled.contains(&transfer_id) {
+                        // The cancel overtook the start (the hub sent it
+                        // while the fetch was still reading the file).
+                        debug!("start of a cancelled file from the hub; dropped");
+                        Vec::new()
+                    } else if size > limit {
+                        warn!(size, front, "file from the hub over the limit; dropped");
                         inbox = None;
                         Vec::new()
                     } else {
@@ -1506,11 +1667,12 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                             kind,
                             content,
                             meta,
+                            front,
                             assembly: files::Assembly::new(size),
                         };
                         if incoming.assembly.is_complete() {
                             inbox = None;
-                            saving = Some(tokio::spawn(deliver(incoming, dirs.work.clone(), dirs.fallback_inbox.clone(), dirs.sandbox.clone())));
+                            saving = Some(spawn_deliver(incoming, &dirs));
                             Vec::new()
                         } else {
                             inbox = Some(incoming);
@@ -1518,24 +1680,76 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                         }
                     }
                 }
+                Some(LinkEvent::Message(HubMsg::FileCancel { transfer_id })) => {
+                    // The transfer's session generation ended (a `/clear`,
+                    // TASK-112): frames still on the way are dropped, a save
+                    // already running is not published, a publish already
+                    // waiting for its grant never happens.
+                    cancelled.insert(transfer_id);
+                    if let Some(at) = grants.iter().position(|(id, ..)| *id == transfer_id) {
+                        grants.remove(at);
+                        info!("a cancelled file from the hub not published");
+                    }
+                    if inbox
+                        .as_ref()
+                        .is_some_and(|incoming| incoming.transfer_id == transfer_id)
+                    {
+                        inbox = None;
+                        info!("a cancelled file from the hub dropped");
+                    }
+                    Vec::new()
+                }
+                Some(LinkEvent::Message(HubMsg::FrontFilePublish { transfer_id })) => {
+                    // The hub's publish grant (TASK-112 round 5): the
+                    // transfer's binding was current when the hub processed
+                    // the ready, and this grant is ordered before any later
+                    // `bound` of a rebind on the same link. A grant polled
+                    // past the wait's deadline is dropped, not published
+                    // (TASK-112 QA round 6).
+                    match take_live_grant(&mut grants, transfer_id, Instant::now()) {
+                        Some((inbound, receipt)) => {
+                            // The receipt of a frontend's file goes first:
+                            // the hub's action waits for it (TASK-112).
+                            if let Some(outbox) = &outbox
+                                && outbox.send(receipt).await.is_err()
+                            {
+                                debug!("hub link closed before the file receipt");
+                            }
+                            server.on_link(LinkEvent::Message(inbound))
+                        }
+                        None => {
+                            debug!("publish grant of a transfer not waited for; dropped");
+                            Vec::new()
+                        }
+                    }
+                }
                 Some(LinkEvent::Message(HubMsg::FileChunk(chunk))) => {
                     match receive(&mut inbox, &chunk) {
                         Some(incoming) => {
-                            saving = Some(tokio::spawn(deliver(incoming, dirs.work.clone(), dirs.fallback_inbox.clone(), dirs.sandbox.clone())));
+                            saving = Some(spawn_deliver(incoming, &dirs));
                             Vec::new()
                         }
                         None => Vec::new(),
                     }
                 }
-                Some(event @ LinkEvent::Up { files, albums }) => {
+                Some(event @ LinkEvent::Up { files, albums, file_grant: grant }) => {
                     hub_files = files;
+                    file_grant = grant;
                     hub_albums.send_replace(files && albums);
                     server.on_link(event)
                 }
                 Some(LinkEvent::Down) => {
                     // A transfer of either way ends with its link.
                     hub_files = false;
+                    file_grant = false;
                     hub_albums.send_replace(false);
+                    cancelled.clear();
+                    if !grants.is_empty() {
+                        // No grant can arrive over a dead link; the hub ends
+                        // the ops `Unknown` on its own deadline.
+                        info!("hub link lost; unpublished frontend files stay unpublished");
+                        grants.clear();
+                    }
                     if inbox.take().is_some() {
                         info!("hub link lost; the unfinished file from the topic is dropped");
                     }
@@ -1711,6 +1925,9 @@ struct Incoming {
     kind: FileKind,
     content: String,
     meta: BTreeMap<String, String>,
+    /// A frontend's file (TASK-112): the hub waits for a `front_file_done`
+    /// receipt of this transfer.
+    front: bool,
     assembly: files::Assembly,
 }
 
@@ -1735,6 +1952,37 @@ fn receive(inbox: &mut Option<Incoming>, chunk: &FileChunk) -> Option<Incoming> 
     }
 }
 
+/// A finished [`deliver`]: the transfer id (a cancel while it saved drops
+/// the publish, TASK-112), the message for Claude and the frontend's
+/// receipt.
+type Saved = (u64, (HubMsg, Option<AgentMsg>));
+
+/// How long a saved frontend file waits for the hub's publish grant
+/// (TASK-112 round 5). The hub's own receipt deadline is longer, so its
+/// expiry never outruns this wait; a grant that cannot come (a hub that
+/// cancelled the transfer, a lost link) ends unpublished here.
+const FILE_GRANT_FOR: Duration = Duration::from_secs(15);
+
+/// A saved frontend file whose publish waits for the hub's grant: the
+/// transfer id, the end of the wait, the message for Claude and the
+/// receipt.
+type PendingGrant = (u64, Instant, HubMsg, AgentMsg);
+
+/// Spawns [`deliver`] off the loop, carrying the transfer id so the
+/// publish drops a transfer the hub cancelled while it saved (TASK-112).
+fn spawn_deliver(incoming: Incoming, dirs: &Dirs) -> tokio::task::JoinHandle<Saved> {
+    let transfer_id = incoming.transfer_id;
+    let work = dirs.work.clone();
+    let fallback = dirs.fallback_inbox.clone();
+    let sandbox = dirs.sandbox.clone();
+    tokio::spawn(async move {
+        (
+            transfer_id,
+            deliver(incoming, work, fallback, sandbox).await,
+        )
+    })
+}
+
 /// Saves a complete file from the topic and makes the message Claude reads:
 /// where the file is, then the words that came with it; meta `file_kind`,
 /// `file_size` and, when it was saved, `file_path`.
@@ -1743,14 +1991,15 @@ async fn deliver(
     work: Option<PathBuf>,
     fallback: Option<PathBuf>,
     sandbox: Option<Arc<Guard>>,
-) -> HubMsg {
+) -> (HubMsg, Option<AgentMsg>) {
     let Incoming {
+        transfer_id,
         name,
         kind,
         content,
         mut meta,
+        front,
         assembly,
-        ..
     } = incoming;
     let size = assembly.size();
     let name = files::clean_name(&name, kind.as_str());
@@ -1783,27 +2032,48 @@ async fn deliver(
     if let Some(path) = &saved {
         meta.insert("file_path".to_owned(), path.to_string_lossy().into_owned());
     }
-    HubMsg::Inbound {
-        content: file_content(kind, saved.as_deref(), size, &content),
-        meta,
-    }
+    // Only a frontend's transfer is receipted (TASK-112); the inbound goes
+    // either way, as it always did.
+    let receipt = front.then_some(AgentMsg::FrontFileDone {
+        transfer_id,
+        saved: saved.is_some(),
+    });
+    (
+        HubMsg::Inbound {
+            content: file_content(kind, saved.as_deref(), size, &content, front),
+            meta,
+        },
+        receipt,
+    )
 }
 
-/// What Claude reads for a file from the topic.
-fn file_content(kind: FileKind, saved: Option<&Path>, size: u64, words: &str) -> String {
+/// What Claude reads for a file from the topic or the client (TASK-112:
+/// `front` names the cctg client as the source).
+fn file_content(
+    kind: FileKind,
+    saved: Option<&Path>,
+    size: u64,
+    words: &str,
+    front: bool,
+) -> String {
     let kind = kind.as_str();
     let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
         "An"
     } else {
         "A"
     };
+    let from = if front {
+        "the cctg client"
+    } else {
+        "the Telegram topic"
+    };
     let mut content = match saved {
         Some(path) => format!(
-            "{article} {kind} from the Telegram topic is saved at {} ({size} bytes).",
+            "{article} {kind} from {from} is saved at {} ({size} bytes).",
             path.display()
         ),
         None => format!(
-            "{article} {kind} ({size} bytes) came from the Telegram topic but could not be saved on this machine."
+            "{article} {kind} ({size} bytes) came from {from} but could not be saved on this machine."
         ),
     };
     if !words.is_empty() {
@@ -2574,10 +2844,55 @@ fn run_switch(
     answer(outcome, reason, Some(state), Some(folder))
 }
 
-async fn recv_event(events: &mut Option<mpsc::Receiver<LinkEvent>>) -> Option<LinkEvent> {
+async fn recv_event(
+    events: &mut Option<mpsc::Receiver<LinkEvent>>,
+    pending: &mut VecDeque<LinkEvent>,
+) -> Option<LinkEvent> {
+    if let Some(event) = pending.pop_front() {
+        return Some(event);
+    }
     match events {
         Some(events) => events.recv().await,
         None => None,
+    }
+}
+
+/// A `file_cancel` of `transfer_id` among the events taken in at a save's
+/// end, before the link's `down` (TASK-112 QA). A cancel after a `down`
+/// belongs to the next link and cannot concern this save; the transfer ids
+/// of one hub run are never reused, so the two never collide.
+fn cancel_before_down(pending: &VecDeque<LinkEvent>, transfer_id: u64) -> bool {
+    pending
+        .iter()
+        .take_while(|event| !matches!(event, LinkEvent::Down))
+        .any(|event| {
+            matches!(
+                event,
+                LinkEvent::Message(HubMsg::FileCancel { transfer_id: id }) if *id == transfer_id
+            )
+        })
+}
+
+/// The waited grant's payload when its wait still runs (TASK-112 QA round
+/// 6): a grant polled past the deadline — a `select!` that took the event
+/// branch while the timer branch was ready too — is dropped exactly like
+/// the timer branch drops it, never published. The grant leaves the list
+/// either way, as on the timer's expiry.
+fn take_live_grant(
+    grants: &mut Vec<PendingGrant>,
+    transfer_id: u64,
+    now: Instant,
+) -> Option<(HubMsg, AgentMsg)> {
+    let at = grants.iter().position(|(id, ..)| *id == transfer_id)?;
+    let (_, until, inbound, receipt) = grants.remove(at);
+    if until > now {
+        Some((inbound, receipt))
+    } else {
+        info!(
+            transfer_id,
+            "publish grant past the wait deadline; the file is not published"
+        );
+        None
     }
 }
 
@@ -2617,6 +2932,7 @@ mod tests {
 
     fn register() -> Register {
         Register {
+            front_files: false,
             session_id: "5e551017-0000-4000-8000-000000000001".into(),
             host: "box".into(),
             cwd: "/w".into(),
@@ -2770,7 +3086,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: true,
-                albums: true
+                albums: true,
+                file_grant: true
             }
         );
         let (got, to_agent) = registered(&mut hub_rx).await;
@@ -2780,6 +3097,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: true,
+                file_grant: false,
             })
             .await
             .unwrap();
@@ -2789,6 +3107,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: true,
+                file_grant: false,
             })
         );
 
@@ -3244,6 +3563,7 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                file_grant: false,
             },
         )
         .await
@@ -3252,7 +3572,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
 
@@ -3344,6 +3665,7 @@ mod tests {
             files: false,
             heartbeat,
             albums: false,
+            file_grant: false,
         };
         wire::write_msg(&mut write, &registered).await.unwrap();
         (reader, write)
@@ -3367,7 +3689,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
         // The agent pings the quiet hub.
@@ -3386,7 +3709,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
     }
@@ -3407,7 +3731,8 @@ mod tests {
                 next(&mut events).await,
                 LinkEvent::Up {
                     files: false,
-                    albums: false
+                    albums: false,
+                    file_grant: false
                 }
             );
             let mut line = Vec::new();
@@ -3441,7 +3766,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: true,
-                albums: true
+                albums: true,
+                file_grant: true
             }
         );
 
@@ -3630,6 +3956,8 @@ mod tests {
             sandbox: None,
             fallback_inbox: None,
             switch: None,
+            save_gate: None,
+            grant_wait: None,
         };
         tokio::spawn(serve_channel(
             frames_rx, ours, hub, events, dirs, None, None,
@@ -3803,7 +4131,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
         wire::write_msg(&mut write, &verdict(Some(7)))
@@ -3825,7 +4154,8 @@ mod tests {
             next(&mut events).await,
             LinkEvent::Up {
                 files: false,
-                albums: false
+                albums: false,
+                file_grant: false
             }
         );
         wire::write_msg(&mut write, &verdict(Some(7)))
@@ -4354,6 +4684,7 @@ mod tests {
                 files: false,
                 albums: false,
                 heartbeat: false,
+                file_grant: false,
             },
         )
         .await
@@ -4793,6 +5124,17 @@ mod tests {
         files: bool,
         albums: bool,
     ) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
+        raw_hub_full(listener, files, albums, false).await
+    }
+
+    /// A raw hub that says whether it takes files and whether it grants the
+    /// publish of a saved frontend file (TASK-112 round 5).
+    async fn raw_hub_full(
+        listener: &TcpListener,
+        files: bool,
+        albums: bool,
+        file_grant: bool,
+    ) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
         let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
             .await
             .expect("agent connects")
@@ -4810,6 +5152,7 @@ mod tests {
                 files,
                 albums,
                 heartbeat: false,
+                file_grant,
             },
         )
         .await
@@ -4820,11 +5163,19 @@ mod tests {
     /// Claude Code with the channel initialized, over a link to `addr`,
     /// keeping files in `work`.
     async fn claude_in(addr: SocketAddr, work: &Path) -> Claude {
-        claude_in_folder(addr, work, None).await
+        claude_in_folder(addr, work, None, None, None).await
     }
 
-    /// [`claude_in`] with the sandbox guard `sandbox`.
-    async fn claude_in_folder(addr: SocketAddr, work: &Path, sandbox: Option<Guard>) -> Claude {
+    /// [`claude_in`] with the sandbox guard `sandbox` and, for the cancel
+    /// race tests (TASK-112 QA), a save gate; `grant_wait` shortens the
+    /// publish-grant wait of the grant tests (TASK-112 round 5).
+    async fn claude_in_folder(
+        addr: SocketAddr,
+        work: &Path,
+        sandbox: Option<Guard>,
+        save_gate: Option<Arc<SaveGate>>,
+        grant_wait: Option<Duration>,
+    ) -> Claude {
         let backoff = Backoff {
             initial: Duration::from_millis(10),
             max: Duration::from_millis(20),
@@ -4839,6 +5190,8 @@ mod tests {
             sandbox: sandbox.map(Arc::new),
             fallback_inbox: None,
             switch: None,
+            save_gate,
+            grant_wait,
         };
         tokio::spawn(serve_channel(
             frames_rx,
@@ -4882,7 +5235,620 @@ mod tests {
             kind: FileKind::Photo,
             content: "> quoted\n\nlook".into(),
             meta: [("message_id".to_owned(), "9".to_owned())].into(),
+            front: false,
         }
+    }
+
+    /// TASK-112: a frontend's file is saved, receipted with
+    /// `front_file_done` and named as the client's in Claude's note; an
+    /// over-limit start is dropped without a receipt.
+    #[tokio::test]
+    async fn a_front_file_is_saved_receipted_and_named_as_the_clients() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-inbox");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in(listener.local_addr().unwrap(), dir.path()).await;
+        let (mut reader, mut write) = raw_hub(&listener).await;
+        // Over the frontend limit: dropped at the start, no receipt.
+        let mut too_big = file_start(1, "big.bin", 1);
+        if let HubMsg::FileStart { size, front, .. } = &mut too_big {
+            *size = files::MAX_FRONT_FILE + 1;
+            *front = true;
+        }
+        wire::write_msg(&mut write, &too_big).await.unwrap();
+        // Over the legacy (topic) limit: dropped the same way — the one
+        // receipt below proves neither start was taken.
+        let mut legacy_big = file_start(3, "legacy.bin", 1);
+        if let HubMsg::FileStart { size, .. } = &mut legacy_big {
+            *size = files::MAX_DOWNLOAD + 1;
+        }
+        wire::write_msg(&mut write, &legacy_big).await.unwrap();
+        // A whole frontend file.
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let mut start = file_start(2, "отчёт.pdf", bytes.len());
+        if let HubMsg::FileStart { front, .. } = &mut start {
+            *front = true;
+        }
+        wire::write_msg(&mut write, &start).await.unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        // The receipt reaches the hub; the note names the client.
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 2,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(
+            content.contains("from the cctg client is saved at"),
+            "{content}"
+        );
+        assert_eq!(note["params"]["meta"]["file_size"], bytes.len().to_string());
+    }
+
+    /// TASK-112: a frontend file that could not be saved is receipted
+    /// `saved: false` and Claude's note says so, without a `file_path`.
+    #[tokio::test]
+    async fn a_front_file_that_cannot_be_saved_is_receipted_false() {
+        let incoming = Incoming {
+            transfer_id: 7,
+            name: "x.bin".into(),
+            kind: FileKind::Document,
+            content: String::new(),
+            meta: BTreeMap::new(),
+            front: true,
+            assembly: {
+                let mut assembly = files::Assembly::new(1);
+                assembly
+                    .push(&FileChunk {
+                        transfer_id: 7,
+                        offset: 0,
+                        data: {
+                            use base64::Engine;
+                            base64::engine::general_purpose::STANDARD.encode(b"x")
+                        },
+                    })
+                    .unwrap();
+                assembly
+            },
+        };
+        // Nowhere to save: both directories are missing.
+        let (inbound, receipt) = deliver(incoming, None, None, None).await;
+        assert_eq!(
+            receipt,
+            Some(AgentMsg::FrontFileDone {
+                transfer_id: 7,
+                saved: false
+            })
+        );
+        let HubMsg::Inbound { content, meta } = inbound else {
+            panic!("an inbound");
+        };
+        assert!(content.contains("could not be saved"), "{content}");
+        assert!(!meta.contains_key("file_path"));
+    }
+
+    /// TASK-112 QA: a frontend file whose transfer the hub cancels (a
+    /// `/clear` rebound the link) is never published — no note to Claude,
+    /// no receipt — neither when the cancel lands between its chunks nor
+    /// when it overtakes the start.
+    #[tokio::test]
+    async fn a_cancelled_front_file_is_never_published() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-cancel");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in(listener.local_addr().unwrap(), dir.path()).await;
+        let (mut reader, mut write) = raw_hub(&listener).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        // Transfer 2: the cancel lands between its chunks.
+        wire::write_msg(&mut write, &front_start(2, "cancelled.bin"))
+            .await
+            .unwrap();
+        let mut pieces = files::chunks(2, &bytes);
+        wire::write_msg(&mut write, &HubMsg::FileChunk(pieces.next().unwrap()))
+            .await
+            .unwrap();
+        wire::write_msg(&mut write, &HubMsg::FileCancel { transfer_id: 2 })
+            .await
+            .unwrap();
+        for piece in pieces {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        // Transfer 4: the cancel overtakes the start.
+        wire::write_msg(&mut write, &HubMsg::FileCancel { transfer_id: 4 })
+            .await
+            .unwrap();
+        wire::write_msg(&mut write, &front_start(4, "late.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(4, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        // Neither note reached Claude: the next one is the settle inbound.
+        settle(&mut claude, &mut write).await;
+        // A whole, never cancelled transfer still works; its receipt is the
+        // first the hub reads.
+        wire::write_msg(&mut write, &front_start(3, "отчёт.pdf"))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 3,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("отчёт.pdf"), "{content}");
+    }
+
+    /// TASK-112 QA round 2: the cancel lands while the save runs — after
+    /// the last chunk, before the publish. The publish check drains the
+    /// event queue and sees it: no note to Claude, no receipt; the next
+    /// valid file still delivers.
+    #[tokio::test]
+    async fn a_cancel_during_the_save_is_not_published() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-cancel-mid-save");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let gate = Arc::new(SaveGate::default());
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            dir.path(),
+            None,
+            Some(gate.clone()),
+            None,
+        )
+        .await;
+        let (mut reader, mut write) = raw_hub(&listener).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        // The whole transfer; its save holds at the gate before the publish.
+        wire::write_msg(&mut write, &front_start(2, "cancelled.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        gate.wait_arrived().await;
+        // The rebind's cancel reaches the agent while the save holds; a
+        // verdict behind it (acked once read, dropped by the channel for
+        // its invalid request id) proves the cancel sits in the agent's
+        // event queue.
+        wire::write_msg(&mut write, &HubMsg::FileCancel { transfer_id: 2 })
+            .await
+            .unwrap();
+        wire::write_msg(
+            &mut write,
+            &HubMsg::PermissionVerdict {
+                request_id: "lllll".into(),
+                behavior: wire::Behavior::Allow,
+                verdict_id: Some(99),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::PermissionAck { verdict_id: 99 }
+        );
+        gate.open();
+        // Neither the note nor the receipt came: the next note is the
+        // settle inbound, the next agent line the next file's receipt.
+        settle(&mut claude, &mut write).await;
+        wire::write_msg(&mut write, &front_start(3, "отчёт.pdf"))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        gate.open();
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 3,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("отчёт.pdf"), "{content}");
+    }
+
+    /// TASK-112 QA round 3: the link dies during a save and the next
+    /// link's frames — a start and its cancel — queue up behind the `down`.
+    /// The `down` clears only the old link's cancels: the first file (its
+    /// transfer was live when it saved) publishes, the second — cancelled
+    /// on the new link, the cancel already delivered — does not.
+    #[tokio::test]
+    async fn a_cancel_of_the_new_link_survives_the_down_of_the_old() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-cancel-relink");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let gate = Arc::new(SaveGate::default());
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            dir.path(),
+            None,
+            Some(gate.clone()),
+            None,
+        )
+        .await;
+        let (reader, mut write) = raw_hub(&listener).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str, size: usize| {
+            let mut start = file_start(transfer_id, name, size);
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        // The whole first transfer; its save holds at the gate.
+        wire::write_msg(&mut write, &front_start(1, "first.bin", bytes.len()))
+            .await
+            .unwrap();
+        for piece in files::chunks(1, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        gate.wait_arrived().await;
+        // The link dies mid-save; the agent reconnects (`down`, then `up`
+        // in its event queue).
+        drop(write);
+        drop(reader);
+        let (mut reader, mut write) = raw_hub(&listener).await;
+        // On the new link: a whole second file and its cancel, then a
+        // verdict whose ack proves both sit in the agent's event queue.
+        wire::write_msg(&mut write, &front_start(2, "second.bin", bytes.len()))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        wire::write_msg(&mut write, &HubMsg::FileCancel { transfer_id: 2 })
+            .await
+            .unwrap();
+        wire::write_msg(
+            &mut write,
+            &HubMsg::PermissionVerdict {
+                request_id: "lllll".into(),
+                behavior: wire::Behavior::Allow,
+                verdict_id: Some(99),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::PermissionAck { verdict_id: 99 }
+        );
+        // The first file publishes: nothing cancelled it on its own link.
+        gate.open();
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 1,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("first.bin"), "{content}");
+        // The second file's save runs into its surviving cancel: no
+        // receipt, no note. The next of either is the third file's.
+        gate.wait_arrived().await;
+        gate.open();
+        wire::write_msg(&mut write, &front_start(3, "third.bin", bytes.len()))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        gate.wait_arrived().await;
+        gate.open();
+        let receipt = agent_line(&mut reader).await;
+        assert_eq!(
+            receipt,
+            AgentMsg::FrontFileDone {
+                transfer_id: 3,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("third.bin"), "{content}");
+    }
+
+    /// TASK-112 round 5, the happy path over the wire: a hub that grants
+    /// gets the `front_file_ready` first; the receipt and Claude's note
+    /// come only after its `front_file_publish`, exactly once.
+    #[tokio::test]
+    async fn a_saved_front_file_publishes_only_on_the_hubs_grant() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-grant-happy");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in(listener.local_addr().unwrap(), dir.path()).await;
+        let (mut reader, mut write) = raw_hub_full(&listener, false, false, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        wire::write_msg(&mut write, &front_start(2, "отчёт.pdf"))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        // The ready comes first; nothing is published before the grant.
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 2 }
+        );
+        wire::write_msg(&mut write, &HubMsg::FrontFilePublish { transfer_id: 2 })
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileDone {
+                transfer_id: 2,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("отчёт.pdf"), "{content}");
+        // Exactly once: the next note is the settle inbound, and the next
+        // agent line the second file's ready — no repeated receipt.
+        settle(&mut claude, &mut write).await;
+        wire::write_msg(&mut write, &front_start(3, "ok.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 3 }
+        );
+    }
+
+    /// TASK-112 round 5: a grant that comes after the wait is over is
+    /// dropped — the file stays unpublished; the loop served everything
+    /// else meanwhile and the next granted file publishes.
+    #[tokio::test]
+    async fn a_late_grant_is_dropped_and_the_file_stays_unpublished() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-grant-late");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            dir.path(),
+            None,
+            None,
+            Some(Duration::from_millis(100)),
+        )
+        .await;
+        let (mut reader, mut write) = raw_hub_full(&listener, false, false, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        wire::write_msg(&mut write, &front_start(2, "late.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 2 }
+        );
+        // The wait runs out; the grant after it is dropped.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        wire::write_msg(&mut write, &HubMsg::FrontFilePublish { transfer_id: 2 })
+            .await
+            .unwrap();
+        settle(&mut claude, &mut write).await;
+        // The next granted file publishes; its ready and receipt are the
+        // next agent lines, its note the next after the settle one.
+        wire::write_msg(&mut write, &front_start(3, "ok.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(3, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 3 }
+        );
+        wire::write_msg(&mut write, &HubMsg::FrontFilePublish { transfer_id: 3 })
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileDone {
+                transfer_id: 3,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 6, B4b: a grant the loop polls past the wait's
+    /// deadline (the `select!` took the event branch while the timer branch
+    /// was ready too — that race has no deterministic integration test, the
+    /// ready branch is chosen at random) is dropped by the handler itself,
+    /// exactly like the timer branch drops it.
+    #[tokio::test]
+    async fn a_grant_polled_past_its_wait_is_dropped_not_published() {
+        let receipt = AgentMsg::FrontFileDone {
+            transfer_id: 7,
+            saved: true,
+        };
+        // Inside the wait: taken for the publish.
+        let mut grants = vec![(
+            7,
+            Instant::now() + Duration::from_secs(5),
+            HubMsg::Ping,
+            receipt.clone(),
+        )];
+        assert_eq!(
+            take_live_grant(&mut grants, 7, Instant::now()),
+            Some((HubMsg::Ping, receipt.clone()))
+        );
+        assert!(grants.is_empty());
+        // Past the wait: dropped, and gone from the list like the timer's
+        // expiry leaves it.
+        let mut grants = vec![(
+            7,
+            Instant::now() - Duration::from_millis(1),
+            HubMsg::Ping,
+            receipt.clone(),
+        )];
+        assert_eq!(take_live_grant(&mut grants, 7, Instant::now()), None);
+        assert!(grants.is_empty());
+        // Another transfer's grant is left alone.
+        let mut grants = vec![(
+            8,
+            Instant::now() + Duration::from_secs(5),
+            HubMsg::Ping,
+            receipt,
+        )];
+        assert_eq!(take_live_grant(&mut grants, 7, Instant::now()), None);
+        assert_eq!(grants.len(), 1);
+    }
+
+    /// TASK-112 QA round 4, B1c: the link dies after the ready went out but
+    /// before any grant could come. The reconnect publishes nothing of the
+    /// old transfer — no receipt over the new link, no note — while a fresh
+    /// granted file still delivers.
+    #[tokio::test]
+    async fn a_link_loss_before_the_grant_never_publishes() {
+        let dir = crate::hub::testdir::TempDir::new("agent-front-grant-relink");
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let mut claude = claude_in(listener.local_addr().unwrap(), dir.path()).await;
+        let (mut reader, mut write) = raw_hub_full(&listener, false, false, true).await;
+        let bytes: Vec<u8> = (0..files::CHUNK + 3).map(|n| (n % 251) as u8).collect();
+        let front_start = |transfer_id: u64, name: &str| {
+            let mut start = file_start(transfer_id, name, bytes.len());
+            if let HubMsg::FileStart { front, .. } = &mut start {
+                *front = true;
+            }
+            start
+        };
+        wire::write_msg(&mut write, &front_start(1, "first.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(1, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 1 }
+        );
+        // The link dies before the grant; the agent reconnects.
+        drop(write);
+        drop(reader);
+        let (mut reader, mut write) = raw_hub_full(&listener, false, false, true).await;
+        // Nothing of the old transfer comes over the new link: the next
+        // note is the settle inbound, the next agent line the new file's
+        // ready — a stale receipt would precede it.
+        settle(&mut claude, &mut write).await;
+        wire::write_msg(&mut write, &front_start(2, "second.bin"))
+            .await
+            .unwrap();
+        for piece in files::chunks(2, &bytes) {
+            wire::write_msg(&mut write, &HubMsg::FileChunk(piece))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileReady { transfer_id: 2 }
+        );
+        wire::write_msg(&mut write, &HubMsg::FrontFilePublish { transfer_id: 2 })
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_line(&mut reader).await,
+            AgentMsg::FrontFileDone {
+                transfer_id: 2,
+                saved: true
+            }
+        );
+        let note = claude.recv().await;
+        let content = note["params"]["content"].as_str().unwrap();
+        assert!(content.contains("second.bin"), "{content}");
     }
 
     #[tokio::test]
@@ -5051,7 +6017,14 @@ mod tests {
             root: root.clone(),
             marks_file: None,
         };
-        let mut claude = claude_in_folder(listener.local_addr().unwrap(), &root, Some(guard)).await;
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            &root,
+            Some(guard),
+            None,
+            None,
+        )
+        .await;
         let (mut reader, mut write) = raw_hub_files(&listener, true, false).await;
         settle(&mut claude, &mut write).await;
         let call = |id: u32, path: &str| {
@@ -5107,7 +6080,14 @@ mod tests {
             root: root.clone(),
             marks_file: None,
         };
-        let mut claude = claude_in_folder(listener.local_addr().unwrap(), &root, Some(guard)).await;
+        let mut claude = claude_in_folder(
+            listener.local_addr().unwrap(),
+            &root,
+            Some(guard),
+            None,
+            None,
+        )
+        .await;
         let (_reader, mut write) = raw_hub(&listener).await;
         wire::write_msg(&mut write, &file_start(1, "x.png", 0))
             .await
@@ -5124,14 +6104,14 @@ mod tests {
     fn claude_reads_where_a_file_is_or_that_it_could_not_be_kept() {
         let path = Path::new("/w/.cctg/inbox/2026-09-25-voice.oga");
         assert_eq!(
-            file_content(FileKind::Voice, Some(path), 7, ""),
+            file_content(FileKind::Voice, Some(path), 7, "", false),
             format!(
                 "A voice from the Telegram topic is saved at {} (7 bytes).",
                 path.display()
             )
         );
         assert_eq!(
-            file_content(FileKind::Audio, None, 9, "words"),
+            file_content(FileKind::Audio, None, 9, "words", false),
             "An audio (9 bytes) came from the Telegram topic but could not be saved on this machine.\n\nwords"
         );
     }

@@ -137,6 +137,7 @@ async fn slot_logs_warn_once_and_carry_no_private_text() {
         .send(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: session.into(),
                 host: "box".into(),
                 cwd: cwd.clone(),
@@ -156,6 +157,7 @@ async fn slot_logs_warn_once_and_carry_no_private_text() {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .expect("agent");
@@ -202,6 +204,7 @@ async fn slot_logs_warn_once_and_carry_no_private_text() {
         .send(AgentEvent::Registered {
             conn: 9,
             register: Register {
+                front_files: false,
                 session_id: "0dd0dd0d-0000-4000-8000-000000000009".into(),
                 host: "box".into(),
                 cwd: cwd.clone(),
@@ -221,6 +224,7 @@ async fn slot_logs_warn_once_and_carry_no_private_text() {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .expect("agent");

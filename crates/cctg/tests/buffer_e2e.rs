@@ -191,6 +191,7 @@ async fn kept_messages_reach_the_resumed_session_over_tcp_once_in_order() {
         .await
         .expect("hello");
     let register = Register {
+        front_files: false,
         session_id: SESSION.into(),
         host: "box".into(),
         cwd: CWD.into(),
@@ -229,6 +230,7 @@ async fn kept_messages_reach_the_resumed_session_over_tcp_once_in_order() {
             files: true,
             heartbeat: true,
             albums: true,
+            file_grant: true,
         }
     );
     let kept: Vec<(String, String)> = got[1..]
@@ -346,6 +348,7 @@ async fn a_burst_reaches_a_live_session_over_tcp_as_one_inbound() {
         .await
         .expect("hello");
     let register = Register {
+        front_files: false,
         session_id: SESSION.into(),
         host: "box".into(),
         cwd: CWD.into(),

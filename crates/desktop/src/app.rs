@@ -41,11 +41,20 @@ pub fn app() -> App<State> {
     let app = App::new(spec()).compositor(stage::Stage::default());
     let handle = app.handle();
     let app = app.init(move || {
-        State::new(
+        let state = State::new(
             driver::transport(handle.clone()),
             driver::store(),
             driver::prefs(),
-        )
+        );
+        // The attach worker posts the file read's result back through it
+        // (TASK-112).
+        #[cfg(not(target_arch = "wasm32"))]
+        let state = {
+            let mut state = state;
+            state.app_handle = Some(handle.clone());
+            state
+        };
+        state
     });
     #[cfg(target_arch = "wasm32")]
     let app = app.font_url("NotoSansJP-subset.ttf");
@@ -182,6 +191,7 @@ mod tests {
                         body: ItemBody::UserMessage {
                             text: copy["prompt"].as_str().unwrap().into(),
                             origin: Origin::Terminal,
+                            echo: None,
                         },
                     };
                     let tools: Vec<Item> = serde_json::from_value(copy["tools"].clone()).unwrap();

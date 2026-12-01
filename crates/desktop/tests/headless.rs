@@ -2,12 +2,13 @@ use cctg_client_core::{
     Detail, Down, LinkEvent, Phase,
     item::{Diff, Item, ItemBody, ItemPage, Origin, ToolKind},
     proto::{
-        ActionOutcome, CAP_ACTIONS, CAP_FLEET, CAP_ITEMS, FrontMsg, HubFrontMsg, RefusalKind,
-        decode_up, encode,
+        ActionOutcome, CAP_ACTIONS, CAP_FILES, CAP_FLEET, CAP_INTERRUPT, CAP_ITEMS, FrontMsg,
+        HubFrontMsg, RefusalKind, decode_up, encode,
     },
     protocol_fleet::{
         Behavior, Body, Child, ChildKind, Cursor, Event, InteractionKey, InteractionState,
-        InteractionView, Resync, SessionKind, SessionView, SlotPhase, SlotView, Snapshot, Via,
+        InteractionView, MetricsView, Resync, SecondWindow, SessionKind, SessionView, SlotPhase,
+        SlotView, Snapshot, Via,
     },
     test_support::{FakeTransport, MemStore, Sent},
 };
@@ -159,6 +160,7 @@ fn fleet(rt: &mut Ui, removed: bool) {
         ordinal,
         current_session: session.map(str::to_owned),
         state,
+        domain: None,
     };
     let session = |id: &str, slot, host: &str, kind, ended, children| SessionView {
         id: id.into(),
@@ -174,6 +176,7 @@ fn fleet(rt: &mut Ui, removed: bool) {
         interrupt_sent: false,
         running: Vec::new(),
         compacting: None,
+        compacted: None,
         metrics: None,
     };
     let mut slots = vec![
@@ -329,6 +332,14 @@ fn tree_focus_does_not_change_the_open_feed_or_accesskit_selection() {
     let root_label = find(&rt, ROOT).unwrap().label.unwrap();
     let open_feed = rt.state.open.clone();
     wire.drain();
+    // TASK-112: unfold the finished children; the running nested child and
+    // the expander come first now.
+    rt.update(|s, _| {
+        s.children_open.insert(PARENT.into());
+    });
+    settle(&mut rt);
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Down);
     key(&mut rt, Key::Down);
     assert!(focused(&rt, CHILD));
     assert_eq!(rt.state.open, open_feed);
@@ -353,7 +364,10 @@ fn tree_focus_does_not_change_the_open_feed_or_accesskit_selection() {
     rt.update(|_, tx| tx.focus(CHILD, true));
     settle(&mut rt);
     wire.drain();
-    key(&mut rt, Key::Down);
+    // TASK-112: the finished child is the last entry now (running first,
+    // then the expander); two steps up reach the running nested child.
+    key(&mut rt, Key::Up);
+    key(&mut rt, Key::Up);
     assert!(focused(&rt, NESTED));
     assert_eq!(rt.state.open, open_feed);
     assert!(has(&rt, "Child feed marker"));
@@ -380,7 +394,9 @@ fn entirely_by_keyboard() {
     assert!(has(&rt, "alpha") && has(&rt, "beta") && has(&rt, "app #2"));
     focus_first_slot(&mut rt);
     key(&mut rt, Key::Right);
-    assert!(has(&rt, "↳ Explore crate") && has(&rt, "⇣ nested nested-f"));
+    // TASK-112: the finished child sits under the collapsed expander.
+    assert!(has(&rt, "⇣ nested nested-f") && !has(&rt, "↳ Explore crate"));
+    assert!(has(&rt, "Завершённые (1)"));
     key(&mut rt, Key::Enter);
     assert!(focused(&rt, "conversation"));
     let req = request(&wire, PARENT, None);
@@ -510,6 +526,14 @@ fn selected_slot_follows_its_current_session_but_keeps_a_valid_child() {
         focus_first_slot(&mut rt);
         if child {
             key(&mut rt, Key::Right);
+            // TASK-112: unfold the finished children; running child, the
+            // expander, then the finished subagent.
+            rt.update(|s, _| {
+                s.children_open.insert(PARENT.into());
+            });
+            settle(&mut rt);
+            key(&mut rt, Key::Down);
+            key(&mut rt, Key::Down);
             key(&mut rt, Key::Down);
         }
         key(&mut rt, Key::Enter);
@@ -1109,6 +1133,7 @@ fn a_tall_prompt_retains_its_own_keyboard_scroll() {
         body: ItemBody::UserMessage {
             text: tall_text(),
             origin: Origin::Terminal,
+            echo: None,
         },
         ..answer(0, String::new())
     };
@@ -1200,6 +1225,7 @@ fn fleet_ranks_before_host_and_filter_does_not_replace_selection() {
         ordinal: 1,
         current_session: Some(worker.id.clone()),
         state: SlotPhase::Alive,
+        domain: None,
     };
     for (seq, event) in [
         (12, Event::SessionUpsert(Box::new(worker))),
@@ -1297,6 +1323,14 @@ fn exact_child_and_measured_row_restore_after_restart() {
     fleet(&mut rt, false);
     focus_first_slot(&mut rt);
     key(&mut rt, Key::Right);
+    // TASK-112: unfold the finished children; running child, the expander,
+    // then the finished subagent.
+    rt.update(|s, _| {
+        s.children_open.insert(PARENT.into());
+    });
+    settle(&mut rt);
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Down);
     key(&mut rt, Key::Down);
     key(&mut rt, Key::Enter);
     items(
@@ -1305,11 +1339,18 @@ fn exact_child_and_measured_row_restore_after_restart() {
         history(),
         4_000,
     );
+    assert!(find(&rt, "conversation").is_some(), "feed open after Enter");
     key(&mut rt, Key::PageUp);
     key(&mut rt, Key::PageUp);
     for _ in 0..80 {
         rt.frame(DT);
     }
+    assert!(
+        find(&rt, "conversation").is_some(),
+        "feed open after PageUps; open={:?} route={:?}",
+        rt.state.open,
+        rt.state.route
+    );
     let saved: serde_json::Value = Prefs::at(&path).get("view_v2").unwrap();
     let position = saved["position"]
         .as_array()
@@ -1318,6 +1359,14 @@ fn exact_child_and_measured_row_restore_after_restart() {
     let inset = position[2].as_f64().unwrap() as f32;
     assert!(offset > 0 && offset < 3_800);
     let marker = format!("Reading marker {}", offset / 20);
+    if text_element(&rt, &marker).is_none() {
+        let visible: Vec<_> = elements(&rt)
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .filter(|t| t.contains("Reading marker"))
+            .collect();
+        panic!("marker {marker} missing; offset {offset}; visible: {visible:?}");
+    }
     let before =
         text_element(&rt, &marker).unwrap().rect[1] - find(&rt, "conversation").unwrap().rect[1];
     assert!(
@@ -1334,6 +1383,19 @@ fn exact_child_and_measured_row_restore_after_restart() {
     typed(&mut rt, "f");
     for _ in 0..30 {
         rt.frame(DT);
+    }
+    if text_element(&rt, &marker).is_none() {
+        let visible: Vec<_> = elements(&rt)
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .filter(|t| t.contains("Reading marker"))
+            .take(4)
+            .collect();
+        panic!(
+            "after gf: marker {marker} missing; conv={:?} open={:?} visible={visible:?}",
+            find(&rt, "conversation").is_some(),
+            rt.state.open,
+        );
     }
     assert!(
         (relative(&rt) - before).abs() < 2.0,
@@ -1464,7 +1526,10 @@ fn action_frame(wire: &FakeTransport) -> Option<FrontMsg> {
     wire.drain().into_iter().find_map(|s| match s {
         Sent::Frame(bytes) => match decode_up(&bytes) {
             Ok(
-                msg @ (FrontMsg::Submit { .. } | FrontMsg::Decide { .. } | FrontMsg::Answer { .. }),
+                msg @ (FrontMsg::Submit { .. }
+                | FrontMsg::Decide { .. }
+                | FrontMsg::Answer { .. }
+                | FrontMsg::Interrupt { .. }),
             ) => Some(msg),
             _ => None,
         },
@@ -1485,6 +1550,205 @@ fn open_parent(rt: &mut Ui, wire: &FakeTransport) {
     wire.drain();
 }
 
+/// TASK-112: the stop button appears for a running turn only when the hub
+/// announced `interrupt`, sends the op, and reflects `interrupt_sent`.
+#[test]
+fn interrupt_button_follows_capability_and_turn() {
+    // Without the capability: no button even mid-turn.
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    let mut parent = rt.state.client.fleet().sessions[PARENT].clone();
+    parent.turn = true;
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 12,
+            event: Event::SessionUpsert(Box::new(parent)),
+        },
+    );
+    assert!(
+        find(&rt, "interrupt-stop").is_none(),
+        "no capability, no button"
+    );
+    drop(wire);
+    // With it: the button sends the op and disables on `interrupt_sent`.
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(
+        &mut rt,
+        &wire,
+        &[CAP_FLEET, CAP_ITEMS, CAP_ACTIONS, CAP_INTERRUPT],
+    );
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    assert!(find(&rt, "interrupt-stop").is_none(), "no turn, no button");
+    let mut parent = rt.state.client.fleet().sessions[PARENT].clone();
+    parent.turn = true;
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 12,
+            event: Event::SessionUpsert(Box::new(parent.clone())),
+        },
+    );
+    assert!(find(&rt, "interrupt-stop").is_some());
+    rt.update(|_, tx| tx.focus("interrupt-stop", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    let Some(FrontMsg::Interrupt { op, session }) = action_frame(&wire) else {
+        panic!("an interrupt frame");
+    };
+    assert_eq!(session, PARENT);
+    frame(
+        &mut rt,
+        HubFrontMsg::ActionAck {
+            op,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    parent.interrupt_sent = true;
+    frame(
+        &mut rt,
+        HubFrontMsg::Event {
+            seq: 13,
+            event: Event::SessionUpsert(Box::new(parent)),
+        },
+    );
+    assert!(has(&rt, "Прерывание отправлено…"));
+}
+
+/// TASK-112: the second limit window is labelled by its wire tag; an
+/// unknown tag shows no second window; a stale cache is called out.
+#[test]
+fn window_tagged_limits_render_with_the_right_label() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    let metrics = |rt: &Ui, window, stale| {
+        let mut parent = rt.state.client.fleet().sessions[PARENT].clone();
+        parent.metrics = Some(MetricsView {
+            model: Some("Kimi".into()),
+            effort: None,
+            context: Some(40),
+            five_hour: Some(21),
+            seven_day: Some(64),
+            seven_day_window: window,
+            limits_stale: stale,
+        });
+        parent
+    };
+    let upsert = |rt: &mut Ui, seq, parent: SessionView| {
+        frame(
+            rt,
+            HubFrontMsg::Event {
+                seq,
+                event: Event::SessionUpsert(Box::new(parent)),
+            },
+        );
+    };
+    let parent = metrics(&rt, Some(SecondWindow::Month), Some(true));
+    upsert(&mut rt, 12, parent);
+    assert!(has(&rt, "мес 64%"), "month label");
+    assert!(has(&rt, "5ч 21%"));
+    assert!(has(&rt, "лимиты устарели"));
+    assert!(!has(&rt, "7д 64%"), "no week label on a month");
+    let parent = metrics(&rt, None, None);
+    upsert(&mut rt, 13, parent);
+    assert!(has(&rt, "7д 64%"), "untagged stays a week");
+    assert!(!has(&rt, "лимиты устарели"));
+    let parent = metrics(&rt, Some(SecondWindow::Other), None);
+    upsert(&mut rt, 14, parent);
+    assert!(!has(&rt, "7д 64%"), "an unknown tag shows no window");
+    assert!(!has(&rt, "мес 64%"));
+    assert!(has(&rt, "5ч 21%"), "the 5h window stays");
+}
+
+/// TASK-112: the fleet groups by domain — collapsible sections ordered by
+/// title with the private one last; a collapsed section leaves the keyboard
+/// navigation; a search renders flat; Join/Forget resets the folds.
+#[test]
+fn fleet_groups_by_domain() {
+    use cctg_client_core::protocol_fleet::Domain;
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    let domain = |key: &str, title: Option<&str>| Domain {
+        key: key.into(),
+        title: title.map(str::to_owned),
+    };
+    for (seq, id, domain) in [
+        (12, 1, domain("g1", Some("Флот"))),
+        (13, 2, domain("g1", Some("Флот"))),
+        (14, 3, domain("private", None)),
+    ] {
+        let mut slot = rt.state.client.fleet().slots[&id].clone();
+        slot.domain = Some(domain);
+        frame(
+            &mut rt,
+            HubFrontMsg::Event {
+                seq,
+                event: Event::SlotUpsert(slot),
+            },
+        );
+    }
+    assert!(has(&rt, "Флот (2)"), "grouped header with the count");
+    assert!(has(&rt, "Личка (1)"), "the private domain");
+    let top = |rt: &Ui, value: &str| {
+        elements(rt)
+            .into_iter()
+            .find(|e| e.text.as_ref().is_some_and(|t| t.contains(value)))
+            .map(|e| e.rect[1])
+            .expect("a text element")
+    };
+    assert!(top(&rt, "Флот (2)") < top(&rt, "Личка (1)"), "Личка last");
+    // Collapse «Флот»: its slots leave the render and the navigation.
+    rt.update(|_, tx| tx.focus("domain-g1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(find(&rt, "domain-g1").is_some(), "the header stays");
+    assert!(find(&rt, "slot-1").is_none() && find(&rt, "slot-2").is_none());
+    assert!(find(&rt, "slot-3").is_some());
+    assert!(rt.state.collapsed_domains.contains("g1"));
+    // Expand again.
+    rt.update(|_, tx| tx.focus("domain-g1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(find(&rt, "slot-1").is_some());
+    assert!(rt.state.collapsed_domains.is_empty());
+    // A search renders flat and keeps the saved folds.
+    rt.update(|_, tx| tx.focus("domain-g1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    rt.update(|_, tx| tx.focus("session-search", true));
+    settle(&mut rt);
+    rt.paste("app");
+    settle(&mut rt);
+    assert!(find(&rt, "domain-g1").is_none(), "flat while searching");
+    assert!(
+        find(&rt, "slot-1").is_some(),
+        "the fold does not hide search hits"
+    );
+    assert!(rt.state.collapsed_domains.contains("g1"), "fold kept");
+    press(
+        &mut rt,
+        Key::Command('a'),
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    key(&mut rt, Key::Backspace);
+    settle(&mut rt);
+    assert!(find(&rt, "domain-g1").is_some());
+    assert!(find(&rt, "slot-1").is_none(), "the fold applies again");
+    // Join/Forget resets the folds.
+    rt.update(|s, tx| s.command(cctg_client_core::Command::Forget, tx));
+    settle(&mut rt);
+    assert!(rt.state.collapsed_domains.is_empty());
+}
+
 #[test]
 fn composer_sends_a_prompt_and_shows_the_outcome() {
     let (mut rt, wire) = runtime((1440.0, 900.0));
@@ -1497,7 +1761,10 @@ fn composer_sends_a_prompt_and_shows_the_outcome() {
     rt.update(|_, tx| tx.focus("composer", true));
     typed(&mut rt, "привет из клиента");
     key(&mut rt, Key::Enter);
-    let Some(FrontMsg::Submit { op, session, text }) = action_frame(&wire) else {
+    let Some(FrontMsg::Submit {
+        op, session, text, ..
+    }) = action_frame(&wire)
+    else {
         panic!("a submit frame");
     };
     assert_eq!(
@@ -1516,6 +1783,223 @@ fn composer_sends_a_prompt_and_shows_the_outcome() {
         },
     );
     assert!(has(&rt, "Сессия занята, попробуйте позже"));
+}
+
+/// TASK-112 (item 9, D2): finished children sit under a collapsed
+/// «Завершённые (N)» expander; the sidebar shows them after a toggle;
+/// the details panel lists running children only.
+#[test]
+fn finished_children_live_under_a_collapsed_expander() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    // Expand slot 1: the running child... the fixture child is finished.
+    focus_first_slot(&mut rt);
+    press(&mut rt, Key::Right, Mods::default());
+    settle(&mut rt);
+    assert!(find(&rt, "finished-1").is_some(), "the expander");
+    assert!(!has(&rt, "Explore crate"), "collapsed by default");
+    rt.update(|_, tx| tx.focus("finished-1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(has(&rt, "Explore crate"), "unfolded");
+    assert!(rt.state.children_open.contains(PARENT));
+    // Fold again.
+    rt.update(|_, tx| tx.focus("finished-1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(!has(&rt, "Explore crate"));
+    assert!(rt.state.children_open.is_empty());
+}
+
+/// A pointer press in the middle of the element `key`.
+fn click(rt: &mut Ui, key: &str) {
+    let rect = find(rt, key).expect("the element").rect;
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+/// TASK-112 QA round 3: the «Завершённые» expander answers a pointer
+/// press, not only Enter.
+#[test]
+fn the_finished_expander_opens_on_a_click() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    focus_first_slot(&mut rt);
+    press(&mut rt, Key::Right, Mods::default());
+    settle(&mut rt);
+    assert!(find(&rt, "finished-1").is_some(), "the expander");
+    assert!(!has(&rt, "Explore crate"), "collapsed by default");
+    click(&mut rt, "finished-1");
+    assert!(has(&rt, "Explore crate"), "unfolded by the click");
+    assert!(rt.state.children_open.contains(PARENT));
+    click(&mut rt, "finished-1");
+    assert!(!has(&rt, "Explore crate"), "folded by the click");
+    assert!(rt.state.children_open.is_empty());
+}
+
+/// TASK-112 (items 11-13): thinking renders dimmed and capped, a local
+/// command's output shows in the brief view, and a row with a timestamp
+/// carries its human-readable time.
+#[test]
+fn thinking_outputs_and_timestamps_render() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join(&mut rt, &wire);
+    fleet(&mut rt, false);
+    focus_first_slot(&mut rt);
+    key(&mut rt, Key::Enter);
+    let req = request(&wire, PARENT, None);
+    let stamp = |item: Item, at: &str| Item {
+        at: Some(at.into()),
+        ..item
+    };
+    items(
+        &mut rt,
+        req,
+        vec![
+            stamp(answer(0, "Вопрос".into()), "2026-12-01T10:00:00.000Z"),
+            Item {
+                body: ItemBody::Thought {
+                    text: "думаю о глубоком".into(),
+                },
+                ..answer(1, String::new())
+            },
+            Item {
+                body: ItemBody::Notice {
+                    kind: transcript::NoticeKind::Output,
+                    text: "Set effort level to low".into(),
+                },
+                ..answer(2, String::new())
+            },
+            stamp(answer(3, "Ответ".into()), "2026-12-01T10:00:05.000Z"),
+        ],
+        20,
+    );
+    assert!(has(&rt, "думаю о глубоком"), "the thinking");
+    assert!(has(&rt, "Set effort level to low"), "the command output");
+    // 10:00 UTC is a fixed instant; the label is HH:MM (today) or
+    // DD.MM HH:MM (older) — either way the local time of the record shows.
+    let stamped = elements(&rt)
+        .iter()
+        .filter(|e| {
+            e.text
+                .as_ref()
+                .is_some_and(|t| t.ends_with(":00") || t.contains(" 10:") || t.contains(':'))
+        })
+        .count();
+    assert!(stamped >= 2, "timestamps on the rows");
+}
+
+/// TASK-112: the attach button is there with the hub's `files`
+/// capability and absent without it (an old hub).
+#[test]
+fn the_attach_button_follows_the_files_capability() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    assert!(find(&rt, "composer-attach").is_none(), "no capability");
+    drop(wire);
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(
+        &mut rt,
+        &wire,
+        &[CAP_FLEET, CAP_ITEMS, CAP_ACTIONS, CAP_FILES],
+    );
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    assert!(find(&rt, "composer-attach").is_some());
+}
+
+/// TASK-112: a submitted prompt shows its echo at once, the ack moves it
+/// to "Передано агенту", and the mirrored record with its token replaces
+/// it with "Доставлено"; the token rides the submit frame.
+#[test]
+fn a_submitted_prompt_echoes_until_the_mirror_confirms_it() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    typed(&mut rt, "привет из клиента");
+    key(&mut rt, Key::Enter);
+    let Some(FrontMsg::Submit {
+        op,
+        echo: Some(token),
+        ..
+    }) = action_frame(&wire)
+    else {
+        panic!("a submit frame with an echo token");
+    };
+    assert!(has(&rt, "привет из клиента"), "the echo bubble");
+    assert!(has(&rt, "Отправляется…"));
+    frame(
+        &mut rt,
+        HubFrontMsg::ActionAck {
+            op,
+            outcome: ActionOutcome::Accepted,
+        },
+    );
+    assert!(has(&rt, "Передано агенту…"));
+    // The transcript mirror shows the session consumed it.
+    frame(
+        &mut rt,
+        HubFrontMsg::Live {
+            session: PARENT.into(),
+            page: ItemPage {
+                from: 20,
+                to: 21,
+                items: vec![Item {
+                    body: ItemBody::UserMessage {
+                        text: "привет из клиента".into(),
+                        origin: Origin::Channel,
+                        echo: Some(token),
+                    },
+                    ..answer(20, String::new())
+                }],
+                ..Default::default()
+            },
+        },
+    );
+    assert!(has(&rt, "Доставлено"), "the delivered mark");
+    assert!(!has(&rt, "Передано агенту…"), "the bubble is gone");
+}
+
+/// TASK-112: Shift+Enter inserts a newline into the composer; Enter sends
+/// the multiline text as one prompt.
+#[test]
+fn composer_shift_enter_inserts_a_newline() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ACTIONS);
+    fleet(&mut rt, false);
+    open_parent(&mut rt, &wire);
+    rt.update(|_, tx| tx.focus("composer", true));
+    typed(&mut rt, "первая");
+    press(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    typed(&mut rt, "вторая");
+    assert!(
+        !wire
+            .drain()
+            .iter()
+            .any(|s| matches!(s, Sent::Frame(bytes) if matches!(decode_up(bytes), Ok(FrontMsg::Submit { .. })))),
+        "no submit before plain Enter"
+    );
+    rt.update(|_, tx| tx.focus("composer", true));
+    key(&mut rt, Key::Enter);
+    let Some(FrontMsg::Submit { text, .. }) = action_frame(&wire) else {
+        panic!("a submit frame");
+    };
+    assert_eq!(text, "первая\nвторая");
 }
 
 #[test]

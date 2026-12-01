@@ -115,6 +115,7 @@ async fn ingress_logs_carry_no_secrets_or_contents() {
 
     // A registered agent sending junk that carries the secret and content.
     let register = Register {
+        front_files: false,
         session_id: "5e551017-0000-4000-8000-000000000001".into(),
         host: format!("host-{content}"),
         cwd: format!("/home/{content}"),

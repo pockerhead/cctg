@@ -265,6 +265,18 @@ pub(crate) fn change_entries(s: &mut State, tx: &mut Tx, edit: impl FnOnce(&mut 
     reconcile_entries(s, tx, prior);
 }
 
+/// The finished-children expander (TASK-112): folds or unfolds the history,
+/// keyed by the root session id. Enter and the pointer press share it.
+pub(crate) fn toggle_finished(s: &mut State, tx: &mut Tx, session: Option<String>) {
+    change_entries(s, tx, move |s| {
+        if let Some(session) = session
+            && !s.children_open.remove(&session)
+        {
+            s.children_open.insert(session);
+        }
+    });
+}
+
 pub(crate) fn entry_location(s: &State, tx: &Tx) -> Option<(usize, u32)> {
     let key = tx.focused()?;
     tree::entries(s)
@@ -386,6 +398,22 @@ fn step(ev: &KeyEvent, tx: &Tx) -> Option<isize> {
 }
 
 pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // A focused domain header (TASK-112) is not an entry: Enter folds or
+    // unfolds its section instead of opening entries[0].
+    if s.route == Route::Fleet
+        && let Some(key) = tx.focused().and_then(|k| k.strip_prefix("domain-"))
+    {
+        if is(ev, tx, "enter") {
+            let key = key.to_owned();
+            change_entries(s, tx, move |s| {
+                if !s.collapsed_domains.remove(&key) {
+                    s.collapsed_domains.insert(key.clone());
+                }
+            });
+            return true;
+        }
+        return global(s, ev, tx);
+    }
     let entries: Vec<_> = tree::entries(s).collect();
     let at = entries
         .iter()
@@ -414,6 +442,9 @@ pub fn tree(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.open_feed(id, feed, tx);
                     focus(s, Region::Feed, tx);
                 }
+                // The finished-children expander (TASK-112): Enter folds or
+                // unfolds, keyed by the root session id.
+                Entry::Finished(slot, _) => toggle_finished(s, tx, slot.session.clone()),
             }
             return true;
         }
@@ -492,7 +523,7 @@ pub fn feed(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let key = s.row_keys[i].clone();
             s.cursor = Some(key.clone());
             let long = match &s.rows[i] {
-                Row::Prompt { text } | Row::Service { text } => list::is_long(text),
+                Row::Prompt { text, .. } | Row::Service { text, .. } => list::is_long(text),
                 Row::Result { line, .. } => list::is_long(line),
                 Row::Call {
                     input,

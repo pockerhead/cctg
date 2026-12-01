@@ -157,6 +157,7 @@ mod tests {
             ItemBody::UserMessage {
                 text: "next".into(),
                 origin: Origin::Terminal,
+                echo: None,
             },
         )
     }

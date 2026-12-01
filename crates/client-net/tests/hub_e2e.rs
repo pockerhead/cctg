@@ -154,6 +154,7 @@ impl Hub {
         );
         let fleet = slots.fleet_asks();
         let front = Front {
+            uploads: Default::default(),
             fleet: fleet.clone(),
             devices: devices.clone(),
             allowlist: [OWNER_FIXTURE].into_iter().collect(),

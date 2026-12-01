@@ -100,6 +100,10 @@ windows-sys = { version = "0.61", features = [
 tokio = { workspace = true, features = ["test-util"] }
 # Self-signed certificates for the TLS tests (TASK-035).
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The real hello/attached exchange of the shipping client core against the
+# real hub (TASK-112 A1); both are workspace crates.
+cctg-client-core = { path = "../client-core", features = ["test-support"] }
+cctg-client-net = { path = "../client-net" }
 
 # The supervisor e2e test stops the supervisor with Ctrl+Break
 # (GenerateConsoleCtrlEvent).

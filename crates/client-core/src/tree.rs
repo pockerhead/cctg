@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::Fleet;
-use crate::protocol_fleet::{Child, ChildKind, InteractionState, SessionKind, SlotPhase};
+use crate::protocol_fleet::{Child, ChildKind, Domain, InteractionState, SessionKind, SlotPhase};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
@@ -25,6 +25,9 @@ pub struct SlotNode {
     pub waiting: bool,
     pub busy: bool,
     pub title: String,
+    /// The slot's fleet domain (TASK-112); `None` from a hub that does not
+    /// group.
+    pub domain: Option<Domain>,
 }
 
 pub(crate) fn tree(fleet: &Fleet) -> Vec<Host> {
@@ -91,6 +94,7 @@ pub(crate) fn tree(fleet: &Fleet) -> Vec<Host> {
                 waiting,
                 busy,
                 title,
+                domain: slot.domain.clone(),
             });
     }
     hosts

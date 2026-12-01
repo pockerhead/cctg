@@ -44,7 +44,18 @@ async fn snapshot_then_live_events_over_tls() {
             frontend_id,
             display_name,
         } => {
-            assert_eq!(caps, ["fleet", "devices", "pulse", "items", "actions"]);
+            assert_eq!(
+                caps,
+                [
+                    "fleet",
+                    "devices",
+                    "pulse",
+                    "items",
+                    "actions",
+                    "interrupt",
+                    "echo"
+                ]
+            );
             assert_eq!(frontend_id, book.first_id);
             assert_eq!(display_name, "Анна");
         }
@@ -898,6 +909,7 @@ async fn a_submit_reaches_the_agent() {
             op: 1,
             session: session.into(),
             text: "привет".into(),
+            echo: None,
         })
         .await;
     let (content, meta) = agent.inbound().await;
@@ -1034,6 +1046,7 @@ async fn a_repeated_op_over_a_reconnect_is_one_effect() {
             op: 7,
             session: session.into(),
             text: "once".into(),
+            echo: None,
         })
         .await;
     let (content, _) = agent.inbound().await;
@@ -1047,6 +1060,7 @@ async fn a_repeated_op_over_a_reconnect_is_one_effect() {
             op: 7,
             session: session.into(),
             text: "once".into(),
+            echo: None,
         })
         .await;
     assert_eq!(ack(&mut again, 7).await, ActionOutcome::Accepted);
@@ -1069,6 +1083,7 @@ async fn a_revoked_client_cannot_submit() {
             op: 1,
             session: session.into(),
             text: "late".into(),
+            echo: None,
         })
         .await;
     // The link ends (the revoke watch) or answers `unknown`; the agent
@@ -1093,6 +1108,7 @@ async fn a_submit_works_over_websocket() {
         op: 5,
         session: session.into(),
         text: "по ws".into(),
+        echo: None,
     })
     .await;
     let (content, meta) = agent.inbound().await;

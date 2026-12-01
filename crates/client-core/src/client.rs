@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 
 use crate::proto::{
-    self, ActionOutcome, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_FLEET, CAP_ITEMS, ClientInfo,
-    ErrorCode, FrameError, FrontMsg, HubFrontMsg, QuestionReply, ReadError,
+    self, ActionOutcome, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_FILES, CAP_FLEET, CAP_INTERRUPT,
+    CAP_ITEMS, CAP_LIMIT_WINDOWS, ClientInfo, ErrorCode, FrameError, FrontMsg, HubFrontMsg,
+    QuestionReply, ReadError,
 };
 use crate::protocol_fleet::{Behavior, Event, InteractionKey, Resync};
 use crate::{
@@ -52,10 +53,13 @@ pub enum Command {
     Close(FeedKey),
     Older(FeedKey),
     /// A prompt or a harness `/`/`!` command for the session (TASK-107);
-    /// the hub classifies.
+    /// the hub classifies. `echo` is the caller-generated correlation token
+    /// (TASK-112, `[a-z0-9]{1,32}`): the local echo of the prompt is marked
+    /// delivered when the transcript mirror shows it; reused on resend.
     Submit {
         session: String,
         text: String,
+        echo: Option<String>,
     },
     /// Allow or deny a permission prompt.
     Decide {
@@ -67,14 +71,44 @@ pub enum Command {
         key: InteractionKey,
         reply: QuestionReply,
     },
+    /// Write Esc into the session's console (TASK-112); needs the hub's
+    /// `interrupt` capability ([`crate::Client::interrupt_capable`]).
+    Interrupt {
+        session: String,
+    },
+    /// A file for the session (TASK-112); needs the hub's `files`
+    /// capability ([`crate::Client::files_capable`]). Chunks go one in
+    /// flight, paced by the hub's `file_progress`; the one `action_ack` is
+    /// the outcome. A reconnect before it ends the op `Unknown`; a retry
+    /// is the user's.
+    SendFile {
+        session: String,
+        name: String,
+        bytes: Vec<u8>,
+        caption: String,
+    },
 }
 
 /// What an outbox entry is, for the UI (the text of a submit is not kept).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpKind {
-    Submit { session: String },
-    Decide { key: InteractionKey },
-    Answer { key: InteractionKey },
+    Submit {
+        session: String,
+        echo: Option<String>,
+    },
+    Decide {
+        key: InteractionKey,
+    },
+    Answer {
+        key: InteractionKey,
+    },
+    Interrupt {
+        session: String,
+    },
+    File {
+        session: String,
+        name: String,
+    },
 }
 
 /// The state of one action of the outbox.
@@ -96,6 +130,56 @@ pub struct OpView {
     pub op: u64,
     pub kind: OpKind,
     pub state: OpState,
+}
+
+/// A submitted prompt's local echo (TASK-112): rendered at once, marked
+/// delivered when the transcript mirror shows the session consumed it.
+/// Lives in memory for the app's run; cleared with the account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Echo {
+    pub echo: String,
+    pub session: String,
+    pub text: String,
+    pub state: EchoState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EchoState {
+    /// Queued in the outbox, not acked yet.
+    Pending,
+    /// The hub handed it to the session agent.
+    Sent,
+    /// The transcript mirror carries its token: the session consumed it.
+    /// Never downgraded by a later ack.
+    Delivered,
+    /// The hub refused it; the notice is the topic's exact one.
+    Failed(String),
+    /// The outcome was lost (a hub restart, a timeout): no delivery proof.
+    Unknown,
+}
+
+impl Echo {
+    /// A state that will not change again; only these leave the book.
+    fn finished(&self) -> bool {
+        matches!(
+            self.state,
+            EchoState::Delivered | EchoState::Failed(_) | EchoState::Unknown
+        )
+    }
+}
+
+/// Echoes kept per session; finished ones are evicted first, and with only
+/// unfinished ones the oldest becomes `Unknown` (visible), never silently
+/// gone.
+const MAX_ECHOES: usize = 32;
+
+/// The one file upload in flight (TASK-112): its bytes and how far they
+/// went. The hub paces the chunks with `file_progress`; the op's outbox
+/// entry carries the `file_start` frame and settles by the one
+/// `action_ack`.
+struct Upload {
+    op: u64,
+    bytes: Vec<u8>,
 }
 
 /// One action waiting for its `action_ack`.
@@ -174,6 +258,11 @@ pub struct Client<T, S> {
     fleet: Fleet,
     feeds: Feeds,
     outbox: VecDeque<PendingOp>,
+    upload: Option<Upload>,
+    echoes: VecDeque<Echo>,
+    /// The echo the overflow last marked `Unknown` (TASK-112): spared from
+    /// eviction while it is the newest such mark ([`Self::push_echo`]).
+    echo_spared: Option<(String, String)>,
     next_op: u64,
     attempt: u32,
     last_heard: u64,
@@ -209,6 +298,9 @@ impl<T: Transport, S: Store> Client<T, S> {
             fleet: Fleet::default(),
             feeds: Feeds::default(),
             outbox: VecDeque::new(),
+            upload: None,
+            echoes: VecDeque::new(),
+            echo_spared: None,
             next_op: seed,
             attempt: 0,
             last_heard: now_ms,
@@ -254,6 +346,32 @@ impl<T: Transport, S: Store> Client<T, S> {
             .collect()
     }
 
+    /// The attached hub accepts `interrupt` frames (TASK-112). An old hub
+    /// does not: the client hides the control instead of erroring.
+    pub fn interrupt_capable(&self) -> bool {
+        matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_INTERRUPT))
+    }
+
+    /// The attached hub accepts file uploads (TASK-112). An old hub does
+    /// not: the client hides the attach control instead of erroring.
+    pub fn files_capable(&self) -> bool {
+        matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_FILES))
+    }
+
+    /// A file upload is in flight (TASK-112): the attach control shows it.
+    pub fn uploading(&self) -> bool {
+        self.upload.is_some()
+    }
+
+    /// The local echoes of `session`, oldest first (TASK-112).
+    pub fn echoes(&self, session: &str) -> Vec<Echo> {
+        self.echoes
+            .iter()
+            .filter(|echo| echo.session == session)
+            .cloned()
+            .collect()
+    }
+
     pub fn next_wake(&self) -> Option<u64> {
         let ack = self
             .outbox
@@ -280,11 +398,22 @@ impl<T: Transport, S: Store> Client<T, S> {
     pub fn on_tick(&mut self, now_ms: u64, jitter: u32) {
         self.jitter = jitter;
         let mut changed = false;
+        let mut timed_out = Vec::new();
         for entry in &mut self.outbox {
             if entry.state == OpState::Sending && now_ms >= entry.deadline {
                 entry.state = OpState::Unknown;
                 changed = true;
+                if let OpKind::Submit {
+                    session,
+                    echo: Some(token),
+                } = &entry.kind
+                {
+                    timed_out.push((session.clone(), token.clone()));
+                }
             }
+        }
+        for (session, token) in timed_out {
+            self.settle_echo(&session, &token, &ActionOutcome::Unknown);
         }
         match self.phase {
             Phase::Redeeming if self.enrollment_expired(now_ms) => {
@@ -332,11 +461,29 @@ impl<T: Transport, S: Store> Client<T, S> {
                 }
             }
             Command::Older(key) => self.feeds.older(&key),
-            Command::Submit { session, text } => {
+            Command::Submit {
+                session,
+                text,
+                echo,
+            } => {
                 let kind = OpKind::Submit {
                     session: session.clone(),
+                    echo: echo.clone(),
                 };
-                self.act(now_ms, kind, |op| FrontMsg::Submit { op, session, text });
+                let queued = self.act(now_ms, kind, |op| FrontMsg::Submit {
+                    op,
+                    session: session.clone(),
+                    text: text.clone(),
+                    echo: echo.clone(),
+                });
+                if queued && let Some(token) = echo {
+                    self.push_echo(Echo {
+                        echo: token,
+                        session,
+                        text,
+                        state: EchoState::Pending,
+                    });
+                }
             }
             Command::Decide { key, behavior } => {
                 let kind = OpKind::Decide { key: key.clone() };
@@ -346,19 +493,37 @@ impl<T: Transport, S: Store> Client<T, S> {
                 let kind = OpKind::Answer { key: key.clone() };
                 self.act(now_ms, kind, |op| FrontMsg::Answer { op, key, reply });
             }
+            Command::Interrupt { session } => {
+                let kind = OpKind::Interrupt {
+                    session: session.clone(),
+                };
+                self.act(now_ms, kind, |op| FrontMsg::Interrupt { op, session });
+            }
+            Command::SendFile {
+                session,
+                name,
+                bytes,
+                caption,
+            } => self.send_file(now_ms, session, name, bytes, caption),
         }
         self.pump();
         self.rev += 1;
     }
 
-    /// Queues one action and sends it. Without the hub's `actions`
-    /// capability the command is a local no-op (`Unsupported`): an old hub
-    /// stays read-only.
-    fn act(&mut self, now_ms: u64, kind: OpKind, frame: impl FnOnce(u64) -> FrontMsg) {
+    /// Queues one action and sends it; `true` when it was queued. Without
+    /// the hub's `actions` capability the command is a local no-op
+    /// (`Unsupported`): an old hub stays read-only. A full outbox of only
+    /// unacked entries refuses too: evicting a `Sending` entry would orphan
+    /// its echo and its late ack (TASK-112).
+    fn act(&mut self, now_ms: u64, kind: OpKind, frame: impl FnOnce(u64) -> FrontMsg) -> bool {
         if !matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_ACTIONS))
         {
             self.status.last_error = Some(ErrorCode::Unsupported);
-            return;
+            return false;
+        }
+        if !self.make_outbox_room() {
+            self.status.last_error = Some(ErrorCode::Unsupported);
+            return false;
         }
         let op = self.next_op;
         self.next_op = self.next_op.wrapping_add(1);
@@ -371,8 +536,16 @@ impl<T: Transport, S: Store> Client<T, S> {
             deadline: now_ms.saturating_add(self.config.action_timeout_ms),
             state: OpState::Sending,
         });
-        while self.outbox.len() > MAX_OUTBOX {
-            let oldest = self
+        true
+    }
+
+    /// Room for one more outbox entry: the oldest settled entries go first;
+    /// a `Sending`/`Unknown`-deadline entry is never evicted (it still owes
+    /// its timeout, its late ack and its echo). `false`: the outbox is all
+    /// unsettled, the caller refuses the new action.
+    fn make_outbox_room(&mut self) -> bool {
+        while self.outbox.len() >= MAX_OUTBOX {
+            let settled = self
                 .outbox
                 .iter()
                 .position(|entry| matches!(entry.state, OpState::Acked(_)))
@@ -380,9 +553,178 @@ impl<T: Transport, S: Store> Client<T, S> {
                     self.outbox
                         .iter()
                         .position(|entry| entry.state == OpState::Unknown)
-                })
-                .unwrap_or(0);
-            self.outbox.remove(oldest);
+                });
+            match settled {
+                Some(at) => {
+                    self.outbox.remove(at);
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Books the echo of a queued submit (TASK-112), enforcing
+    /// [`MAX_ECHOES`] per session. The overflow policy, explicitly:
+    /// finished echoes leave oldest-first; when only unfinished ones are
+    /// left, the oldest is MARKED `Unknown` (visible) — never dropped — and
+    /// the book may run over the cap until a later push. A record the
+    /// overflow marked is spared while it is the newest such mark: it
+    /// survives the push that marked it and the next one, so two quick
+    /// submits cannot make it vanish unseen.
+    fn push_echo(&mut self, echo: Echo) {
+        let session = echo.session.clone();
+        self.echoes.push_back(echo);
+        loop {
+            let count = self
+                .echoes
+                .iter()
+                .filter(|echo| echo.session == session)
+                .count();
+            if count <= MAX_ECHOES {
+                break;
+            }
+            if let Some(at) = self.echoes.iter().position(|echo| {
+                echo.session == session
+                    && echo.finished()
+                    && self
+                        .echo_spared
+                        .as_ref()
+                        .is_none_or(|(of, token)| of != &echo.session || token != &echo.echo)
+            }) {
+                self.echoes.remove(at);
+                continue;
+            }
+            // Nothing evictable: mark the oldest unfinished one and stop.
+            // Further marks this push would buy nothing (the marked record
+            // is spared), they would only hide more pending prompts.
+            if let Some(oldest) = self
+                .echoes
+                .iter_mut()
+                .find(|echo| echo.session == session && !echo.finished())
+            {
+                oldest.state = EchoState::Unknown;
+                self.echo_spared = Some((oldest.session.clone(), oldest.echo.clone()));
+            }
+            break;
+        }
+    }
+
+    /// Moves the echo `token` of `session` by the ack's outcome. A late ack
+    /// never downgrades `Delivered`; a `Typed` ack is a command, which has
+    /// no echo.
+    fn settle_echo(&mut self, session: &str, token: &str, outcome: &ActionOutcome) {
+        let Some(echo) = self
+            .echoes
+            .iter_mut()
+            .find(|echo| echo.session == session && echo.echo == token)
+        else {
+            return;
+        };
+        match outcome {
+            ActionOutcome::Accepted if echo.state != EchoState::Delivered => {
+                echo.state = EchoState::Sent;
+            }
+            ActionOutcome::Refused { notice, .. } if echo.state != EchoState::Delivered => {
+                echo.state = EchoState::Failed(notice.clone());
+            }
+            ActionOutcome::Unknown if echo.state != EchoState::Delivered => {
+                echo.state = EchoState::Unknown;
+            }
+            ActionOutcome::Typed { .. } => {
+                self.echoes
+                    .retain(|echo| !(echo.session == session && echo.echo == token));
+            }
+            _ => {}
+        }
+    }
+
+    /// A file upload (TASK-112): the `file_start` goes now, the chunks
+    /// follow one `file_progress` at a time. Local refusals (no
+    /// capability, another upload in flight, over [`MAX_FRONT_FILE`]) are
+    /// `last_error`, never a frame.
+    fn send_file(
+        &mut self,
+        now_ms: u64,
+        session: String,
+        name: String,
+        bytes: Vec<u8>,
+        caption: String,
+    ) {
+        let capable = matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_ACTIONS) && caps.iter().any(|cap| cap == CAP_FILES));
+        if !capable
+            || self.upload.is_some()
+            || bytes.len() as u64 > proto::MAX_FRONT_FILE
+            || !self.make_outbox_room()
+        {
+            self.status.last_error = Some(ErrorCode::Unsupported);
+            return;
+        }
+        let op = self.next_op;
+        self.next_op = self.next_op.wrapping_add(1);
+        let size = bytes.len() as u64;
+        let frame = FrontMsg::FileStart {
+            op,
+            session: session.clone(),
+            name: name.clone(),
+            size,
+            text: caption,
+        };
+        self.send(&frame);
+        self.outbox.push_back(PendingOp {
+            op,
+            kind: OpKind::File { session, name },
+            frame,
+            deadline: now_ms.saturating_add(self.config.action_timeout_ms),
+            state: OpState::Sending,
+        });
+        // An upload is paced by the hub, not by the ack deadline: a big
+        // file takes minutes. The deadline only covers the silence after
+        // the last chunk; each progress pushes it forward.
+        self.upload = Some(Upload { op, bytes });
+    }
+
+    /// The hub took the chunk at `next_offset`: send the next one
+    /// (TASK-112). A progress of no open upload is ignored.
+    fn on_file_progress(&mut self, op: u64, next_offset: u64, now_ms: u64) {
+        let Some(upload) = &mut self.upload else {
+            return;
+        };
+        if upload.op != op {
+            return;
+        }
+        let start = usize::try_from(next_offset).unwrap_or(usize::MAX);
+        if start >= upload.bytes.len() {
+            return;
+        }
+        let end = (start + proto::FRONT_FILE_CHUNK).min(upload.bytes.len());
+        let frame = proto::file_chunk_frame(op, next_offset, &upload.bytes[start..end]);
+        self.send(&frame);
+        if let Some(entry) = self.outbox.iter_mut().find(|entry| entry.op == op) {
+            entry.deadline = now_ms.saturating_add(self.config.action_timeout_ms);
+        }
+    }
+
+    /// The transcript mirror really took these tokens into a ROOT feed:
+    /// their echoes are delivered, whatever the ack said or will say
+    /// (TASK-112). The pairs come from the feeds AFTER a page was accepted
+    /// ([`Feeds::read`]/[`Feeds::live`]): a rejected or child page never
+    /// confirms, and the match is the exact `(root session, token)` — a
+    /// token is 16 random hex digits generated per submit, so an exact
+    /// match is proof; text is never compared.
+    fn confirm_echoes(&mut self, confirmed: &[(String, String)]) {
+        for (session, token) in confirmed {
+            for echo in &mut self.echoes {
+                if echo.session == *session
+                    && echo.echo == *token
+                    && matches!(
+                        echo.state,
+                        EchoState::Pending | EchoState::Sent | EchoState::Unknown
+                    )
+                {
+                    echo.state = EchoState::Delivered;
+                }
+            }
         }
     }
 
@@ -404,9 +746,15 @@ impl<T: Transport, S: Store> Client<T, S> {
                 ));
                 self.send(&FrontMsg::AttachFrontend {
                     since: self.fleet.cursor(),
-                    caps: [CAP_FLEET, CAP_DEVICES, CAP_ITEMS]
-                        .map(str::to_owned)
-                        .to_vec(),
+                    caps: [
+                        CAP_FLEET,
+                        CAP_DEVICES,
+                        CAP_ITEMS,
+                        CAP_LIMIT_WINDOWS,
+                        CAP_FILES,
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
                     client: self.info.clone(),
                 });
             }
@@ -550,16 +898,27 @@ impl<T: Transport, S: Store> Client<T, S> {
                 self.status.last_error = None;
                 self.attempt = 0;
                 self.feeds.attached(&self.fleet);
+                // An upload never survives its link (the hub aborted the
+                // assembly with it): free its bytes whatever the outbox
+                // still remembers; the loop below ends the op `Unknown`.
+                self.upload = None;
                 // At-least-once: unacked actions go again with the same op
                 // id; the hub's dedup book makes them exactly-once.
                 let timeout = self.config.action_timeout_ms;
                 let mut again = Vec::new();
                 for entry in &mut self.outbox {
-                    if !matches!(entry.state, OpState::Acked(_)) {
-                        entry.state = OpState::Sending;
-                        entry.deadline = now.saturating_add(timeout);
-                        again.push(entry.frame.clone());
+                    if matches!(entry.state, OpState::Acked(_)) {
+                        continue;
                     }
+                    // No silent restart of an upload: the op ends `Unknown`
+                    // and a retry is the user's (TASK-112).
+                    if matches!(entry.kind, OpKind::File { .. }) {
+                        entry.state = OpState::Acked(ActionOutcome::Unknown);
+                        continue;
+                    }
+                    entry.state = OpState::Sending;
+                    entry.deadline = now.saturating_add(timeout);
+                    again.push(entry.frame.clone());
                 }
                 for frame in again {
                     self.send(&frame);
@@ -600,6 +959,13 @@ impl<T: Transport, S: Store> Client<T, S> {
                             entry.state = OpState::Acked(ActionOutcome::Unknown);
                         }
                     }
+                    // Unconfirmed echoes lose their delivery proof; a
+                    // delivered one stays delivered.
+                    for echo in &mut self.echoes {
+                        if matches!(echo.state, EchoState::Pending | EchoState::Sent) {
+                            echo.state = EchoState::Unknown;
+                        }
+                    }
                 }
             }
             HubFrontMsg::Devices { devices } => self.fleet.devices = devices,
@@ -624,18 +990,36 @@ impl<T: Transport, S: Store> Client<T, S> {
             } => self.needs_link(LinkFailure::Bye(reason)),
             HubFrontMsg::Bye { reason } => self.wait(now, LinkFailure::Bye(reason)),
             HubFrontMsg::Items { req, page } => {
-                let frames = self.feeds.read(req, page, &self.fleet);
+                let (frames, confirmed) = self.feeds.read(req, page, &self.fleet);
                 self.send_many(frames);
+                self.confirm_echoes(&confirmed);
             }
             HubFrontMsg::ItemsFailed { req, why } => self.feeds.failed(req, why, wake),
-            HubFrontMsg::Live { session, page } => self.feeds.live(session, page),
+            HubFrontMsg::Live { session, page } => {
+                let confirmed = self.feeds.live(session, page);
+                self.confirm_echoes(&confirmed);
+            }
             HubFrontMsg::WatchEnded { session, why } => self.feeds.watch_ended(session, why, wake),
+            HubFrontMsg::FileProgress { op, next_offset } => {
+                self.on_file_progress(op, next_offset, now);
+            }
             HubFrontMsg::ActionAck { op, outcome } => {
                 // An ack for an op not in the outbox (evicted, or a
                 // duplicate) is ignored; a late ack still settles a timed
                 // out entry.
+                if self.upload.as_ref().is_some_and(|upload| upload.op == op) {
+                    self.upload = None;
+                }
                 if let Some(entry) = self.outbox.iter_mut().find(|entry| entry.op == op) {
-                    entry.state = OpState::Acked(outcome);
+                    entry.state = OpState::Acked(outcome.clone());
+                    if let OpKind::Submit {
+                        session,
+                        echo: Some(token),
+                    } = &entry.kind
+                    {
+                        let (session, token) = (session.clone(), token.clone());
+                        self.settle_echo(&session, &token, &outcome);
+                    }
                 }
             }
             _ => return false,
@@ -663,6 +1047,9 @@ impl<T: Transport, S: Store> Client<T, S> {
     fn stop(&mut self) {
         self.transport.close();
         self.feeds.disconnected();
+        // The hub aborted the link's upload assembly with the link; its
+        // bytes are dead weight from here on (TASK-112).
+        self.upload = None;
     }
 
     fn needs_link(&mut self, why: LinkFailure) {
@@ -710,6 +1097,9 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.fleet = Fleet::default();
         self.feeds = self.feeds.empty_account();
         self.outbox.clear();
+        self.upload = None;
+        self.echoes.clear();
+        self.echo_spared = None;
         self.status = Status::default();
     }
 

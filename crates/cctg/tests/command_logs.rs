@@ -168,6 +168,7 @@ async fn command_logs_carry_no_paths() {
         .send(AgentEvent::Registered {
             conn: 1,
             register: Register {
+                front_files: false,
                 session_id: SESSION.into(),
                 host: "box".into(),
                 cwd: r"C:\w\app".into(),
@@ -187,6 +188,7 @@ async fn command_logs_carry_no_paths() {
                 sandbox: None,
             },
             to_agent,
+            cancelled_files: Default::default(),
         })
         .await
         .expect("agent");

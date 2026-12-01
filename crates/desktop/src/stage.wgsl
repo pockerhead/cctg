@@ -155,7 +155,7 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         col = clamp(light * scan * vig, vec3f(0.0), vec3f(1.0));
         a = max(col.r, max(col.g, col.b));
     } else {
-        let base = mix(ambient(fc), vec3f(0.012, 0.018, 0.035), 0.6);
+        let base = mix(ambient(fc), vec3f(0.008, 0.012, 0.024), 0.6);
         col = (base + light * scan) * vig;
         a = 1.0;
     }

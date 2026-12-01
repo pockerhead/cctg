@@ -32,6 +32,9 @@ impl Layout {
 }
 
 pub(super) struct Tokens {
+    /// The big empty canvas behind the content (TASK-112): one step darker
+    /// than `bg` so body text reads easier; panels and cards keep `bg`.
+    canvas: Color,
     bg: Color,
     panel: Color,
     raised: Color,
@@ -63,6 +66,7 @@ fn rgb(s: &str) -> Color {
 
 fn tokens() -> Tokens {
     Tokens {
+        canvas: rgb("#030509"),
         bg: rgb("#05070c"),
         panel: rgb("#0d1320").alpha(0.84),
         raised: rgb("#96beff").alpha(0.10),
@@ -85,6 +89,13 @@ fn panel(t: &Tokens) -> El {
         .radius(14.0)
 }
 
+/// The right padding a scrolled column needs so its content never slides
+/// under the overlay scrollbar (TASK-112): the kit's own strip width, not
+/// a constant on a guess.
+pub(super) fn scroll_inset(s: &crate::state::State) -> f32 {
+    rune_kit::ScrollBarStyle::from_kit(&s.kit).strip()
+}
+
 fn button(key: &str, label: impl Into<String>, t: &Tokens) -> El {
     el().key(key)
         .role("button")
@@ -104,9 +115,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let backdrop = cx.window_backdrop();
     let live = s.system_material || backdrop.is_active();
     let fill = match backdrop {
-        WindowBackdrop::Blur => t.bg.alpha(0.55),
-        _ if live => t.bg.alpha(0.0),
-        _ => t.bg,
+        WindowBackdrop::Blur => t.canvas.alpha(0.55),
+        _ if live => t.canvas.alpha(0.0),
+        _ => t.canvas,
     };
     let stage = effect(stage::STAGE)
         .key("stage")

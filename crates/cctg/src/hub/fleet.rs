@@ -21,14 +21,15 @@ use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use super::chat::Chat;
 use super::permissions::{self, Prompt, Prompts};
 use super::questions::{self, Ask, Asks};
 use super::registry::{self, Registry, SessionEntry, SlotId, SlotState};
 use super::status::Activity;
 use crate::fleet::{
-    Answer, Behavior, Body, Child, ChildKind, Compacting, Cursor, Event, InteractionKey,
-    InteractionState, InteractionView, MetricsView, Question, QuestionOption, Resync, SessionKind,
-    SessionView, SlotPhase, SlotView, Snapshot, ToolRun,
+    Answer, Behavior, Body, Child, ChildKind, Compacting, Cursor, Domain, Event, InteractionKey,
+    InteractionState, InteractionView, MetricsView, Question, QuestionOption, Resync, SecondWindow,
+    SessionKind, SessionView, SlotPhase, SlotView, Snapshot, ToolRun,
 };
 use crate::wire;
 
@@ -44,6 +45,9 @@ pub struct Inputs<'a> {
     /// Session -> `auto` of a compaction that runs (done and settled are
     /// not here).
     pub compacting: HashMap<&'a str, Option<bool>>,
+    /// Session -> the summary line of its last ended compaction, exactly
+    /// as the topic got it (TASK-112).
+    pub compacted: &'a HashMap<String, String>,
     /// `Slots::started_agents`: agent id -> (owner session, until).
     pub started_agents: &'a HashMap<String, (String, Instant)>,
     pub now: Instant,
@@ -116,6 +120,7 @@ pub fn project(inputs: &Inputs, prev: &Projection, epoch: u64) -> Projection {
                 ordinal: slot.ordinal,
                 current_session: current.clone(),
                 state: slot_phase(registry.state(SlotId(index))),
+                domain: slot_domain(registry, slot),
             },
         );
         if let Some(id) = current
@@ -158,6 +163,28 @@ fn slot_phase(state: SlotState) -> SlotPhase {
     }
 }
 
+/// The slot's fleet domain (TASK-112): the forum of its first group view by
+/// the views' own order. `primary_view` is NOT used: it is private-first
+/// and would move a forum slot with a private mirror into "Личка". The key
+/// is the group's local registry number (stable across restarts: groups are
+/// never removed, a left group returns to its place), never a chat id; the
+/// title is the forum's human name. A slot with only private views is the
+/// private domain (`title: None`, shown as "Личка").
+fn slot_domain(registry: &Registry, slot: &registry::Slot) -> Option<Domain> {
+    for view in &slot.views {
+        if let Chat::Group(group) = view.chat {
+            return Some(Domain {
+                key: format!("g{}", registry.group_number(group).unwrap_or(0)),
+                title: Some(registry.group_title(group)),
+            });
+        }
+    }
+    (!slot.views.is_empty()).then(|| Domain {
+        key: "private".into(),
+        title: None,
+    })
+}
+
 fn session_view(inputs: &Inputs, id: &str, entry: &SessionEntry, slot: u32) -> SessionView {
     let activity = inputs.activity.get(id);
     SessionView {
@@ -191,19 +218,24 @@ fn session_view(inputs: &Inputs, id: &str, entry: &SessionEntry, slot: u32) -> S
             .compacting
             .get(id)
             .map(|auto| Compacting { auto: *auto }),
+        compacted: inputs.compacted.get(id).cloned(),
         metrics: entry.metrics.as_ref().map(|metrics| {
             // Cache-derived limits (TASK-110) carry `limits_stale: Some(_)`;
-            // only `substitute_limits` sets the two fields. The client wire
-            // has no month tag, so a cached Kimi month would show as a week
-            // (TASK-110 A1): the windows stay out of the view, the native
-            // model, effort and context stay.
-            let cached = metrics.limits_stale.is_some() || metrics.seven_day_window.is_some();
+            // only `substitute_limits` sets the two fields. The projection
+            // always carries the window tag (TASK-112); a link without the
+            // `limit_windows` capability gets them stripped at encode
+            // (`hub::front`), so an old client never reads a Kimi month as
+            // a week (TASK-110 A1).
             MetricsView {
                 model: metrics.model.clone(),
                 effort: metrics.effort.clone(),
                 context: metrics.context,
-                five_hour: metrics.five_hour.filter(|_| !cached),
-                seven_day: metrics.seven_day.filter(|_| !cached),
+                five_hour: metrics.five_hour,
+                seven_day: metrics.seven_day,
+                seven_day_window: metrics.seven_day_window.map(|window| match window {
+                    wire::SecondWindow::Month => SecondWindow::Month,
+                }),
+                limits_stale: metrics.limits_stale,
             }
         }),
         children: Vec::new(),
@@ -215,6 +247,13 @@ fn session_view(inputs: &Inputs, id: &str, entry: &SessionEntry, slot: u32) -> S
 /// follows Telegram sends and is not used).
 fn add_children(inputs: &Inputs, sessions: &mut BTreeMap<String, SessionView>) {
     let registry = inputs.registry;
+    // The order the wire carries (TASK-112): running first, finished
+    // newest-first by the registry's `seen` sequence ("порядок учёта", not
+    // a completion time), then kind and id for determinism. The Vec's
+    // order is the whole story: no new wire field, an old client sees the
+    // same list in a more sensible order.
+    let mut subagent_seen: HashMap<String, u64> = HashMap::new();
+    let mut nested_seen: HashMap<String, u64> = HashMap::new();
     for (id, subagent) in &registry.subagents {
         let Some(parent) = sessions.get_mut(&subagent.parent_session) else {
             continue;
@@ -223,6 +262,7 @@ fn add_children(inputs: &Inputs, sessions: &mut BTreeMap<String, SessionView>) {
             .started_agents
             .get(id)
             .is_some_and(|(owner, until)| *owner == subagent.parent_session && inputs.now < *until);
+        subagent_seen.insert(id.clone(), subagent.seen);
         parent.children.push(Child {
             id: id.clone(),
             kind: ChildKind::Subagent,
@@ -240,6 +280,7 @@ fn add_children(inputs: &Inputs, sessions: &mut BTreeMap<String, SessionView>) {
         let Some(parent) = sessions.get_mut(parent) else {
             continue;
         };
+        nested_seen.insert(id.clone(), entry.seen);
         parent.children.push(Child {
             id: id.clone(),
             kind: ChildKind::Nested,
@@ -252,9 +293,21 @@ fn add_children(inputs: &Inputs, sessions: &mut BTreeMap<String, SessionView>) {
         });
     }
     for session in sessions.values_mut() {
-        session
-            .children
-            .sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+        session.children.sort_by(|a, b| {
+            let seen = |child: &Child| {
+                let map = match child.kind {
+                    ChildKind::Subagent => &subagent_seen,
+                    ChildKind::Nested => &nested_seen,
+                };
+                map.get(&child.id).copied().unwrap_or(0)
+            };
+            (!a.running, std::cmp::Reverse(seen(a)), &a.kind, &a.id).cmp(&(
+                !b.running,
+                std::cmp::Reverse(seen(b)),
+                &b.kind,
+                &b.id,
+            ))
+        });
     }
 }
 
@@ -820,6 +873,7 @@ mod tests {
         questions: Asks,
         activity: HashMap<String, Activity>,
         compacting: HashMap<String, Option<bool>>,
+        compacted: HashMap<String, String>,
         started_agents: HashMap<String, (String, Instant)>,
     }
 
@@ -878,6 +932,7 @@ mod tests {
                     .iter()
                     .map(|(session, auto)| (session.as_str(), *auto))
                     .collect(),
+                compacted: &self.compacted,
                 started_agents: &self.started_agents,
                 now,
             };
@@ -1240,6 +1295,44 @@ mod tests {
         assert!(!child(&world.project_at(&done, now)).running);
     }
 
+    /// TASK-112: the wire order of children is running first, finished
+    /// newest-first by the registry sequence, deterministic at ties.
+    #[test]
+    fn children_are_running_first_then_finished_newest_first() {
+        let mut world = World::default();
+        let slot = world.start(A, r"C:\Work\One");
+        for (id, seen) in [("old", 1), ("new", 9), ("mid", 5)] {
+            world.registry.subagents.insert(
+                id.into(),
+                SubagentEntry {
+                    parent_session: A.into(),
+                    slot: Some(slot),
+                    block: Block {
+                        header: format!("↳ Explore {id}"),
+                        ..Block::default()
+                    },
+                    seen,
+                },
+            );
+        }
+        // The middle one runs.
+        world.started_agents.insert(
+            "mid".into(),
+            (A.into(), Instant::now() + Duration::from_secs(60)),
+        );
+        let projection = world.project(&Projection::default());
+        let children = &projection.sessions[A].children;
+        let order: Vec<_> = children
+            .iter()
+            .map(|child| (child.id.as_str(), child.running))
+            .collect();
+        assert_eq!(
+            order,
+            [("mid", true), ("new", false), ("old", false)],
+            "running first, finished newest-first"
+        );
+    }
+
     /// Every field of a session view, children of both kinds included.
     #[test]
     fn session_view_carries_every_field() {
@@ -1285,6 +1378,9 @@ mod tests {
         activity.interrupt_written();
         activity.tool_start("t1", "Bash: ls");
         world.compacting.insert(A.into(), Some(true));
+        world
+            .compacted
+            .insert(A.into(), "Контекст сжат за 59 с: 20% → 0%".into());
 
         let projection = world.project(&Projection::default());
         let snapshot = projection.snapshot_for(Viewer::Owner, Cursor { epoch: 1, seq: 0 });
@@ -1311,25 +1407,29 @@ mod tests {
                     line: "Bash: ls".into(),
                 }],
                 compacting: Some(Compacting { auto: Some(true) }),
+                compacted: Some("Контекст сжат за 59 с: 20% → 0%".into()),
                 metrics: Some(MetricsView {
                     model: Some("Opus".into()),
                     effort: Some("high".into()),
                     context: Some(50),
                     five_hour: Some(3),
                     seven_day: Some(92),
+                    seven_day_window: None,
+                    limits_stale: None,
                 }),
+                // Running first, finished after (TASK-112).
                 children: vec![
-                    Child {
-                        id: "agent1".into(),
-                        kind: ChildKind::Subagent,
-                        label: "↳ Explore agent1".into(),
-                        running: false,
-                    },
                     Child {
                         id: B.into(),
                         kind: ChildKind::Nested,
                         label: "⇣ nested bbbbbbbb".into(),
                         running: true,
+                    },
+                    Child {
+                        id: "agent1".into(),
+                        kind: ChildKind::Subagent,
+                        label: "↳ Explore agent1".into(),
+                        running: false,
                     },
                 ],
             }
@@ -1338,12 +1438,12 @@ mod tests {
         assert_eq!(snapshot.sessions.len(), 1);
     }
 
-    /// TASK-110 A1: limits from the usage cache carry `limits_stale:
-    /// Some(_)` and stay out of the client view (the wire has no month tag,
-    /// so a cached Kimi month would render as a week); native windows pass
-    /// through.
+    /// TASK-112 (was TASK-110 A1): the projection always carries the window
+    /// tag and the cache percentages; a link without the `limit_windows`
+    /// capability gets them stripped at encode (`hub::front`), so an old
+    /// client never reads a cached Kimi month as a week.
     #[test]
-    fn cache_derived_limits_stay_out_of_the_metrics_view() {
+    fn cache_derived_limits_carry_their_window_tag() {
         let mut world = World::default();
         world.start(A, r"C:\Work\One");
         let metrics =
@@ -1363,7 +1463,7 @@ mod tests {
                 .clone()
                 .expect("a metrics view")
         };
-        // A fresh Kimi cache: the month is no week, so neither window shows.
+        // A fresh Kimi cache: the month tag rides along.
         world.registry.sessions.get_mut(A).expect("session").metrics = Some(metrics(
             Some(21),
             Some(64),
@@ -1376,11 +1476,13 @@ mod tests {
                 model: Some("Kimi".into()),
                 effort: None,
                 context: Some(40),
-                five_hour: None,
-                seven_day: None,
+                five_hour: Some(21),
+                seven_day: Some(64),
+                seven_day_window: Some(SecondWindow::Month),
+                limits_stale: Some(false),
             }
         );
-        // A stale Codex cache: its 5h and 7d stay out too.
+        // A stale Codex cache: 5h and 7d pass with the stale flag.
         world.registry.sessions.get_mut(A).expect("session").metrics =
             Some(metrics(Some(12), Some(34), None, Some(true)));
         assert_eq!(
@@ -1389,8 +1491,10 @@ mod tests {
                 model: Some("Kimi".into()),
                 effort: None,
                 context: Some(40),
-                five_hour: None,
-                seven_day: None,
+                five_hour: Some(12),
+                seven_day: Some(34),
+                seven_day_window: None,
+                limits_stale: Some(true),
             }
         );
         // Native windows (no cache marker) pass through untouched.
@@ -1404,8 +1508,63 @@ mod tests {
                 context: Some(40),
                 five_hour: Some(3),
                 seven_day: Some(92),
+                seven_day_window: None,
+                limits_stale: None,
             }
         );
+    }
+
+    /// TASK-112: a slot's domain is its first group view's forum (title
+    /// plus a local key, never a chat id); a private-only slot is the
+    /// private domain; a group view wins over a private one regardless of
+    /// `primary_view`'s private-first rule.
+    #[test]
+    fn slot_domain_comes_from_the_first_group_view() {
+        use crate::hub::chat::GroupChat;
+        use crate::hub::groups::DEFAULT_GROUP_TITLE;
+        use crate::hub::registry::View;
+        let mut world = World::default();
+        let slot = world.start(A, r"C:\Work\One");
+        let number = u32::try_from(slot.0).unwrap();
+        // The default group (no record yet): the fallback title, key g0.
+        let projection = world.project(&Projection::default());
+        let domain = projection.slots[&number].domain.clone().expect("a domain");
+        assert_eq!(domain.key, "g0");
+        assert_eq!(domain.title.as_deref(), Some(DEFAULT_GROUP_TITLE));
+        // A named group: its title, a key from its registry number, and no
+        // chat id anywhere in the serialized view.
+        let forum = GroupChat::of(-100_987_654_321);
+        world
+            .registry
+            .join_group(forum, Some("Флот".into()), true, true);
+        let views = &mut world.registry.slots[slot.0].views;
+        *views = vec![View::new(Chat::Group(forum))];
+        let projection = world.project(&Projection::default());
+        let view = &projection.slots[&number];
+        let domain = view.domain.clone().expect("a domain");
+        assert_eq!(domain.key, "g1");
+        assert_eq!(domain.title.as_deref(), Some("Флот"));
+        let json = serde_json::to_string(view).unwrap();
+        assert!(!json.contains("987654321"), "no chat id: {json}");
+        // A private mirror next to the group view does not move the slot
+        // into "Личка".
+        let views = &mut world.registry.slots[slot.0].views;
+        *views = vec![
+            View::new(Chat::Private(PrivateChat::of_user(7_319_402_518))),
+            View::new(Chat::Group(forum)),
+        ];
+        let projection = world.project(&Projection::default());
+        let domain = projection.slots[&number].domain.clone().expect("a domain");
+        assert_eq!(domain.title.as_deref(), Some("Флот"));
+        // A private-only slot: the private domain, no title.
+        let views = &mut world.registry.slots[slot.0].views;
+        *views = vec![View::new(Chat::Private(PrivateChat::of_user(
+            7_319_402_518,
+        )))];
+        let projection = world.project(&Projection::default());
+        let domain = projection.slots[&number].domain.clone().expect("a domain");
+        assert_eq!(domain.key, "private");
+        assert_eq!(domain.title, None);
     }
 
     #[test]

@@ -146,7 +146,7 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
         .shrink()
         .min_h(0.0)
         .min_w(0.0)
-        .fill(t.bg.alpha(0.35))
+        .fill(t.canvas.alpha(0.35))
         .child(heading)
         .child(list::conversation(s, t));
     if let Some(activity) = detail::activity(s, t, narrow) {

@@ -72,6 +72,7 @@ async fn registered(
                 conn,
                 register,
                 to_agent,
+                ..
             }) => return (conn, register, to_agent),
             Some(_) => continue,
             None => panic!("ingress stopped"),
