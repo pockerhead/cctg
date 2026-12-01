@@ -1703,10 +1703,11 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     // The hub's publish grant (TASK-112 round 5): the
                     // transfer's binding was current when the hub processed
                     // the ready, and this grant is ordered before any later
-                    // `bound` of a rebind on the same link.
-                    match grants.iter().position(|(id, ..)| *id == transfer_id) {
-                        Some(at) => {
-                            let (_, _, inbound, receipt) = grants.remove(at);
+                    // `bound` of a rebind on the same link. A grant polled
+                    // past the wait's deadline is dropped, not published
+                    // (TASK-112 QA round 6).
+                    match take_live_grant(&mut grants, transfer_id, Instant::now()) {
+                        Some((inbound, receipt)) => {
                             // The receipt of a frontend's file goes first:
                             // the hub's action waits for it (TASK-112).
                             if let Some(outbox) = &outbox
@@ -2870,6 +2871,29 @@ fn cancel_before_down(pending: &VecDeque<LinkEvent>, transfer_id: u64) -> bool {
                 LinkEvent::Message(HubMsg::FileCancel { transfer_id: id }) if *id == transfer_id
             )
         })
+}
+
+/// The waited grant's payload when its wait still runs (TASK-112 QA round
+/// 6): a grant polled past the deadline — a `select!` that took the event
+/// branch while the timer branch was ready too — is dropped exactly like
+/// the timer branch drops it, never published. The grant leaves the list
+/// either way, as on the timer's expiry.
+fn take_live_grant(
+    grants: &mut Vec<PendingGrant>,
+    transfer_id: u64,
+    now: Instant,
+) -> Option<(HubMsg, AgentMsg)> {
+    let at = grants.iter().position(|(id, ..)| *id == transfer_id)?;
+    let (_, until, inbound, receipt) = grants.remove(at);
+    if until > now {
+        Some((inbound, receipt))
+    } else {
+        info!(
+            transfer_id,
+            "publish grant past the wait deadline; the file is not published"
+        );
+        None
+    }
 }
 
 /// The one-time registration command, with this executable's absolute path,
@@ -5714,6 +5738,50 @@ mod tests {
         let note = claude.recv().await;
         let content = note["params"]["content"].as_str().unwrap();
         assert!(content.contains("ok.bin"), "{content}");
+    }
+
+    /// TASK-112 QA round 6, B4b: a grant the loop polls past the wait's
+    /// deadline (the `select!` took the event branch while the timer branch
+    /// was ready too — that race has no deterministic integration test, the
+    /// ready branch is chosen at random) is dropped by the handler itself,
+    /// exactly like the timer branch drops it.
+    #[tokio::test]
+    async fn a_grant_polled_past_its_wait_is_dropped_not_published() {
+        let receipt = AgentMsg::FrontFileDone {
+            transfer_id: 7,
+            saved: true,
+        };
+        // Inside the wait: taken for the publish.
+        let mut grants = vec![(
+            7,
+            Instant::now() + Duration::from_secs(5),
+            HubMsg::Ping,
+            receipt.clone(),
+        )];
+        assert_eq!(
+            take_live_grant(&mut grants, 7, Instant::now()),
+            Some((HubMsg::Ping, receipt.clone()))
+        );
+        assert!(grants.is_empty());
+        // Past the wait: dropped, and gone from the list like the timer's
+        // expiry leaves it.
+        let mut grants = vec![(
+            7,
+            Instant::now() - Duration::from_millis(1),
+            HubMsg::Ping,
+            receipt.clone(),
+        )];
+        assert_eq!(take_live_grant(&mut grants, 7, Instant::now()), None);
+        assert!(grants.is_empty());
+        // Another transfer's grant is left alone.
+        let mut grants = vec![(
+            8,
+            Instant::now() + Duration::from_secs(5),
+            HubMsg::Ping,
+            receipt,
+        )];
+        assert_eq!(take_live_grant(&mut grants, 7, Instant::now()), None);
+        assert_eq!(grants.len(), 1);
     }
 
     /// TASK-112 QA round 4, B1c: the link dies after the ready went out but

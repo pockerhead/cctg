@@ -268,8 +268,10 @@ async fn open(
 /// would then publish it into the rebound session. The connection's writer
 /// consults this set out of band and drops those frames unsent, so a
 /// cancelled file's last chunk never reaches the agent after the cancel
-/// decision. An id is forgotten once its `file_cancel` is written; frames
-/// of it sent later are dropped by the agent itself.
+/// decision. A publish grant queued ahead of the `file_cancel` is dropped
+/// the same way (TASK-112 QA round 6). An id is forgotten once its
+/// `file_cancel` is written; frames of it sent later are dropped by the
+/// agent itself.
 #[derive(Debug, Clone, Default)]
 pub struct CancelledFiles(Arc<Mutex<HashSet<u64>>>);
 
@@ -287,11 +289,15 @@ impl CancelledFiles {
     /// Whether the writer drops `msg` unsent. A `file_cancel` itself always
     /// goes out and forgets its id: the transfer's frames are all behind it
     /// now, and a straggler the worker sent past its cancel flag is dropped
-    /// on the agent.
+    /// on the agent. A publish grant of a marked transfer is dropped like
+    /// its frames (TASK-112 QA round 6): a grant queued ahead of the
+    /// `file_cancel` must not reach the agent after the cancel decision —
+    /// the agent would publish into the session the link was rebound to.
     pub fn drop_frame(&self, msg: &HubMsg) -> bool {
         match msg {
             HubMsg::FileStart { transfer_id, .. } => self.lock().contains(transfer_id),
             HubMsg::FileChunk(chunk) => self.lock().contains(&chunk.transfer_id),
+            HubMsg::FrontFilePublish { transfer_id } => self.lock().contains(transfer_id),
             HubMsg::FileCancel { transfer_id } => {
                 self.lock().remove(transfer_id);
                 false
