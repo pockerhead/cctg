@@ -5,7 +5,7 @@ use crate::{
 };
 use cctg_client_core::{Command, Detail, Phase};
 use rune::edit::TextEdit;
-use rune::{El, ScrollSpec, col, row, text, text_input, tok::type_};
+use rune::{El, ScrollSpec, col, el, row, text, text_input, tok::type_};
 use rune_kit::{Combobox, Placement, ScrollBar};
 
 pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) -> El {
@@ -220,6 +220,27 @@ fn rail(s: &State, t: &Tokens, menu: El) -> El {
                 t.line
             },
         ));
+    }
+    // TASK-116: the hub switcher squares (design `desk-fleet`) sit below the
+    // navigation buttons, separated by a divider — the design rail has no
+    // Fleet/Лента, so this is an adaptation of its top-aligned stack.
+    if let Some(squares) = tree::hub_squares(s, t) {
+        return rail
+            .child(el().size(36.0, 1.0).fill(t.line))
+            .child(
+                col()
+                    .key("hub-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .items_center()
+                    .scroll(ScrollSpec::default())
+                    .scroll_margin(6.0)
+                    // Leave room for badges and focus rings at the clip edges.
+                    .child(squares.py(6.0)),
+            )
+            .child(menu);
     }
     rail.child(col().grow(1.0)).child(menu)
 }

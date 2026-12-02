@@ -2195,7 +2195,7 @@ fn the_terminal_button_passes_the_question_to_the_terminal() {
     assert_eq!(reply, cctg_client_core::proto::QuestionReply::Terminal);
 }
 
-// ---------------------------------------------------------------- TASK-113: hubs in the sidebar
+// ------------------------------------------------- TASK-113/116: hub switcher (rail squares)
 
 /// A fleet whose slots carry domains: two waiting roots on two hosts in
 /// «Флот» (g1), a waiting root in a second domain with the SAME title but a
@@ -2321,7 +2321,7 @@ fn hub_fleet(rt: &mut Ui) {
 }
 
 /// The number of accesskit nodes named `label` that expose the selected
-/// state (the chips are tabs: only the active one carries it).
+/// state (the switcher squares are tabs: only the active one carries it).
 fn selected_nodes(rt: &Ui, label: &str) -> usize {
     rt.accessibility_tree()
         .nodes
@@ -2331,19 +2331,39 @@ fn selected_nodes(rt: &Ui, label: &str) -> usize {
         .count()
 }
 
-/// TASK-113 (AC1): the sidebar lists the hubs as chips — «Все хабы» first,
-/// titled domains by (title, key), «Личка» last — and a chip (pointer,
-/// Enter or Space) scopes the list to its sessions; the host stays on the
-/// row, with no standalone host headings; a legacy hub gets no switcher and
-/// the narrow layout mounts none.
+/// The waiting-count badge of a rail hub square (TASK-116): its text, or
+/// None while the badge is hidden (count 0) or the square itself is gone.
+fn badge(rt: &Ui, key: &str) -> Option<String> {
+    let badge = format!("{key}-badge");
+    elements(rt)
+        .into_iter()
+        .find(|e| e.text.is_some() && e.path.contains(&badge))
+        .and_then(|e| e.text)
+}
+
+/// TASK-116 (AC1): the hub switcher lives in the left rail as squares —
+/// «ВСЕ» first, titled domains by (title, key), «Личка» last — with an
+/// abbreviation, an active marker and a waiting-count badge; a square
+/// (pointer, Enter or Space) scopes the list to its domain and the panel
+/// heading shows the domain's full title; the host stays on the row; a
+/// legacy hub gets no switcher and the narrow layout mounts none.
 #[test]
 fn sidebar_hubs_switch_the_session_list() {
     let (mut rt, wire) = runtime((1440.0, 900.0));
     join(&mut rt, &wire);
     hub_fleet(&mut rt);
     open(&mut rt, 1);
+    assert!(find(&rt, "hub-chips").is_none(), "no chips row on wide");
     for key in ["hub-all", "hub-g1", "hub-g2", "hub-private"] {
-        assert!(find(&rt, key).is_some(), "{key}");
+        let rect = find(&rt, key).unwrap_or_else(|| panic!("{key}")).rect;
+        assert!(
+            rect[0] + rect[2] <= 68.0,
+            "{key} inside the 68px rail: {rect:?}"
+        );
+        assert!(
+            (rect[2] - 44.0).abs() < 0.5 && (rect[3] - 44.0).abs() < 0.5,
+            "{key} is a 44x44 square: {rect:?}"
+        );
     }
     let order = |rt: &Ui| {
         let mut chips: Vec<_> = ["hub-all", "hub-g1", "hub-g2", "hub-private"]
@@ -2358,15 +2378,32 @@ fn sidebar_hubs_switch_the_session_list() {
         chips.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
     };
     assert_eq!(order(&rt), ["hub-all", "hub-g1", "hub-g2", "hub-private"]);
-    assert!(has(&rt, "Все хабы 5") && has(&rt, "Личка 1"));
+    // Abbreviations: a trailing «-Hub»/« Hub» stripped, uppercased, 3 chars.
+    assert!(has(&rt, "ВСЕ") && has(&rt, "ЛИЧ"));
     assert_eq!(
         elements(&rt)
             .iter()
-            .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Флот ")))
+            .filter(|e| e.text.as_deref() == Some("ФЛО"))
             .count(),
         2,
-        "one chip per domain key, not per title"
+        "one square per domain key, not per title"
     );
+    // Waiting badges: slots 1, 4 (g1) and 5 (g2) wait; «Личка» hides at 0.
+    assert_eq!(badge(&rt, "hub-all").as_deref(), Some("3"));
+    assert_eq!(badge(&rt, "hub-g1").as_deref(), Some("2"));
+    assert_eq!(badge(&rt, "hub-g2").as_deref(), Some("1"));
+    assert_eq!(badge(&rt, "hub-private"), None, "hidden at 0");
+    // The badge pins to the square's top-right corner (design: top/right -5).
+    let square = find(&rt, "hub-all").expect("hub-all").rect;
+    let badge = find(&rt, "hub-all-badge").expect("hub-all-badge");
+    let pinned = badge.rect;
+    assert!(
+        ((pinned[0] + pinned[2]) - (square[0] + square[2]) - 5.0).abs() < 1.0
+            && (pinned[1] - square[1] + 5.0).abs() < 1.0,
+        "badge at the top-right: square {square:?}, badge {pinned:?}"
+    );
+    assert_eq!(badge.visible, pinned, "the protruding badge is not clipped");
+    assert!(has(&rt, "Сессии"), "«ВСЕ» keeps the plain heading");
     for key in [
         "sidebar-slot-1",
         "sidebar-slot-4",
@@ -2374,7 +2411,7 @@ fn sidebar_hubs_switch_the_session_list() {
         "sidebar-slot-3",
         "sidebar-slot-2",
     ] {
-        assert!(find(&rt, key).is_some(), "{key} under «Все хабы»");
+        assert!(find(&rt, key).is_some(), "{key} under «ВСЕ»");
     }
     assert_eq!(selected_nodes(&rt, "Все хабы"), 1);
     assert_eq!(selected_nodes(&rt, "Личка"), 0);
@@ -2383,6 +2420,10 @@ fn sidebar_hubs_switch_the_session_list() {
     settle(&mut rt);
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.sidebar_domain.as_deref(), Some("g2"));
+    assert!(
+        has(&rt, "Флот"),
+        "the heading shows the domain's full title"
+    );
     assert!(find(&rt, "sidebar-slot-5").is_some());
     for key in [
         "sidebar-slot-1",
@@ -2401,11 +2442,13 @@ fn sidebar_hubs_switch_the_session_list() {
     settle(&mut rt);
     typed(&mut rt, " ");
     assert_eq!(rt.state.sidebar_domain.as_deref(), Some("private"));
+    assert!(has(&rt, "Личка"), "the private domain's heading");
     assert!(find(&rt, "sidebar-slot-3").is_some() && find(&rt, "sidebar-slot-5").is_none());
     assert_eq!(selected_nodes(&rt, "Личка"), 1);
-    // A pointer press on «Все хабы» restores everything.
+    // A pointer press on «ВСЕ» restores everything.
     click(&mut rt, "hub-all");
     assert_eq!(rt.state.sidebar_domain, None);
+    assert!(has(&rt, "Сессии"), "back to the plain heading");
     assert!(find(&rt, "sidebar-slot-3").is_some() && find(&rt, "sidebar-slot-1").is_some());
     // The host stays on the row; no standalone host heading remains.
     assert!(has(&rt, "alpha · app") && has(&rt, "beta · docs"));
@@ -2427,7 +2470,8 @@ fn sidebar_hubs_switch_the_session_list() {
         "no switcher for a legacy hub"
     );
     drop(wire);
-    // The narrow layout mounts no sidebar and no chips.
+    // The narrow layout mounts no sidebar and no switcher (the rail does not
+    // render there and the chips' mount point is wide-only).
     let (mut rt, wire) = runtime((390.0, 844.0));
     join(&mut rt, &wire);
     hub_fleet(&mut rt);
@@ -2436,10 +2480,76 @@ fn sidebar_hubs_switch_the_session_list() {
     assert!(find(&rt, "hub-all").is_none(), "no sidebar when narrow");
 }
 
-/// TASK-113 (AC2): the hub chips and their counts ignore the status filter;
-/// the status chips count only the selected hub's slots.
 #[test]
-fn sidebar_hub_chips_and_status_counts() {
+fn rail_hub_overflow_keeps_the_menu_and_last_square_reachable() {
+    use cctg_client_core::protocol_fleet::Domain;
+
+    let height = 440.0;
+    let (mut rt, wire) = runtime((1440.0, height));
+    join(&mut rt, &wire);
+    hub_fleet(&mut rt);
+    open(&mut rt, 1);
+    let rail_positions = |rt: &Ui| {
+        ["back-fleet", "selected-session", "palette-trigger"].map(|key| {
+            let rect = find(rt, key).unwrap().rect;
+            assert!(
+                rect[1] >= 0.0 && rect[1] + rect[3] <= height,
+                "{key}: {rect:?}"
+            );
+            rect
+        })
+    };
+    let before = rail_positions(&rt);
+
+    for i in 0..5 {
+        frame(
+            &mut rt,
+            HubFrontMsg::Event {
+                seq: 12 + u64::from(i),
+                event: Event::SlotUpsert(SlotView {
+                    slot: 10 + i,
+                    host: "alpha".into(),
+                    folder: format!("example-{i}"),
+                    ordinal: 1,
+                    current_session: None,
+                    state: SlotPhase::Dead,
+                    domain: Some(Domain {
+                        key: format!("example-{i}"),
+                        title: Some(format!("Example {i}")),
+                    }),
+                }),
+            },
+        );
+    }
+    assert_eq!(rail_positions(&rt), before);
+    let last = find(&rt, "hub-private").unwrap();
+    assert!(last.visible[3] < last.rect[3], "the fixture must overflow");
+
+    click(&mut rt, "palette-trigger");
+    assert!(has(&rt, "Перейти к списку"), "the menu opens by pointer");
+    key(&mut rt, Key::Escape);
+
+    let [x, y, w, h] = find(&rt, "hub-all").unwrap().rect;
+    rt.wheel_xy(x + w * 0.5, y + h * 0.5, 0.0, -600.0);
+    for _ in 0..40 {
+        rt.frame(DT);
+    }
+    let last = find(&rt, "hub-private").unwrap();
+    assert_eq!(
+        last.visible, last.rect,
+        "wheel scrolling reveals the last square"
+    );
+    click(&mut rt, "hub-private");
+    assert_eq!(rt.state.sidebar_domain.as_deref(), Some("private"));
+    assert!(find(&rt, "sidebar-slot-3").is_some());
+    assert!(find(&rt, "sidebar-slot-1").is_none());
+    assert_eq!(rail_positions(&rt), before);
+}
+
+/// TASK-116 (AC2): the rail squares and their waiting badges ignore the
+/// status filter; the status chips count only the selected hub's slots.
+#[test]
+fn sidebar_hub_badges_and_status_counts() {
     let (mut rt, wire) = runtime((1440.0, 900.0));
     join(&mut rt, &wire);
     hub_fleet(&mut rt);
@@ -2452,9 +2562,20 @@ fn sidebar_hub_chips_and_status_counts() {
     settle(&mut rt);
     key(&mut rt, Key::Enter);
     assert!(find(&rt, "sidebar-slot-1").is_some() && find(&rt, "sidebar-slot-4").is_some());
-    assert!(
-        has(&rt, "Все хабы 5") && has(&rt, "Флот 2") && has(&rt, "Флот 1") && has(&rt, "Личка 1"),
-        "the status filter does not change the hub counts"
+    assert_eq!(
+        (
+            badge(&rt, "hub-all"),
+            badge(&rt, "hub-g1"),
+            badge(&rt, "hub-g2"),
+            badge(&rt, "hub-private"),
+        ),
+        (
+            Some("3".to_owned()),
+            Some("2".to_owned()),
+            Some("1".to_owned()),
+            None,
+        ),
+        "the status filter does not change the badges"
     );
     // A waiting filter inside «Личка» (an idle root) leaves nothing.
     click(&mut rt, "hub-private");
@@ -2570,9 +2691,9 @@ fn sidebar_hub_children_follow_the_parent() {
     assert!(rt.state.children_open.is_empty());
 }
 
-/// TASK-113 (AC1): an authoritative fleet update that removes the selected
-/// hub's last slot resets the sidebar to «Все хабы»; a focused chip moves to
-/// «Все хабы», or to the search field when the switcher is gone, and a
+/// TASK-113/116 (AC1): an authoritative fleet update that removes the
+/// selected hub's last slot resets the sidebar to «ВСЕ»; a focused square
+/// moves to «ВСЕ», or to the search field when the switcher is gone, and a
 /// focused composer is never touched.
 #[test]
 fn a_removed_hub_resets_the_sidebar_to_all() {
@@ -2603,8 +2724,13 @@ fn a_removed_hub_resets_the_sidebar_to_all() {
     // names the input precisely.
     assert!(focused(&rt, "composer"), "the composer keeps focus");
     assert!(find(&rt, "hub-g2").is_none());
+    assert_eq!(
+        badge(&rt, "hub-g1").as_deref(),
+        Some("3"),
+        "the badges follow the slot's move"
+    );
     assert!(find(&rt, "sidebar-slot-5").is_some(), "all hubs shown");
-    // A focused chip whose domain leaves moves to «Все хабы».
+    // A focused square whose domain leaves moves to «ВСЕ».
     click(&mut rt, "hub-g1");
     rt.update(|_, tx| tx.focus("hub-g1", true));
     settle(&mut rt);

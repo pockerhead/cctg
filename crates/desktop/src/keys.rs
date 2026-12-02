@@ -292,9 +292,10 @@ pub(crate) fn reconcile_entries(s: &mut State, tx: &mut Tx, prior: Option<(usize
     {
         s.tree_cursor = None;
     }
-    // TASK-113: a focused hub chip whose domain left the fleet moves to
-    // «Все хабы», or to the search field when the switcher is gone. Only a
-    // focused chip is touched, so the composer never loses focus here.
+    // TASK-113/116: a focused hub switcher control (a rail square, or a chip
+    // on narrow) whose domain left the fleet moves to «Все хабы», or to the
+    // search field when the switcher is gone. Only a focused switcher
+    // control is touched, so the composer never loses focus here.
     if let Some(focused) = tx.focused().map(str::to_owned)
         && focused.starts_with("hub-")
     {

@@ -1,5 +1,5 @@
 use super::{
-    Tokens, button,
+    Layout, Tokens, button,
     fleet::{self, Filter, Status},
 };
 use crate::{
@@ -293,8 +293,9 @@ pub(crate) fn hub_keys(s: &State) -> Vec<String> {
     })
 }
 
-/// A chip press changes only the sidebar's hub (TASK-113) — no conversation
-/// selection or navigation, matching the status-filter behavior.
+/// A switcher press changes only the sidebar's hub (TASK-113) — no
+/// conversation selection or navigation, matching the status-filter
+/// behavior. Shared by the rail squares and the narrow chips.
 fn select_hub(s: &mut State, tx: &mut rune::Tx, key: &str) {
     let domain = if key == "hub-all" {
         None
@@ -324,9 +325,140 @@ fn hub_chip(t: &Tokens, key: &str, text: &str, label: &str, active: bool) -> El 
         .on_press_tx(move |s: &mut State, tx| select_hub(s, tx, &pressed))
 }
 
+/// A rail square's label (TASK-116): the domain title without a trailing
+/// «-Hub»/« Hub» (case-insensitive), uppercased, at most 3 chars («ВСЕ» is
+/// hardcoded for the all-hubs square; «Личка» becomes «ЛИЧ»).
+fn abbreviation(title: &str) -> String {
+    let mut chars: Vec<char> = title.trim().chars().collect();
+    if chars.len() > 4 {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        if tail.eq_ignore_ascii_case("-hub") || tail.eq_ignore_ascii_case(" hub") {
+            chars.truncate(chars.len() - 4);
+        }
+    }
+    chars
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .take(3)
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn rail_hub_abbreviations() {
+    for (title, expected) in [("aB-hUb", "AB"), ("Я hUB", "Я"), ("aßc-Hub", "ASS")] {
+        assert_eq!(abbreviation(title), expected, "{title}");
+    }
+}
+
+/// One rail square (TASK-116, design `desk-fleet` `.space`): the
+/// abbreviation centered in a 44×44 box (radius 12), the accent border as
+/// the active marker (like the rail's Fleet button), and the domain's
+/// waiting-for-user count as a badge pinned top-right, hidden at 0.
+fn hub_square(t: &Tokens, key: &str, abbr: &str, label: &str, badge: usize, active: bool) -> El {
+    let select = key.to_owned();
+    let pressed = select.clone();
+    let mut square = el()
+        .key(key)
+        .role("tab")
+        .label(label)
+        .focusable(true)
+        .focus_selected(active)
+        .focus_ring(2.0, 1.0, t.accent)
+        .size(44.0, 44.0)
+        .center()
+        .radius(12.0)
+        .fill(t.raised)
+        .border(1.0, if active { t.accent.alpha(0.5) } else { t.line })
+        .child(
+            text(abbr)
+                .font(rune::TextStyle::new(12.0, 700.0))
+                .color(if active { t.text } else { t.muted }),
+        )
+        .on_key(move |s: &mut State, ev, tx| {
+            if !keys::activate(ev, tx) {
+                return false;
+            }
+            select_hub(s, tx, &select);
+            true
+        })
+        .on_press_tx(move |s: &mut State, tx| select_hub(s, tx, &pressed));
+    if badge > 0 {
+        square = square.child(
+            el().key(format!("{key}-badge"))
+                .pin(None, Some(-5.0), Some(-5.0), None)
+                .min_w(18.0)
+                .h(18.0)
+                .px(4.0)
+                .center()
+                .radius(9.0)
+                .fill(t.warning)
+                .child(
+                    text(badge.to_string())
+                        .font(rune::TextStyle::new(11.0, 600.0))
+                        .color(t.canvas),
+                ),
+        );
+    }
+    square
+}
+
+/// The rail's hub switcher (TASK-116): «ВСЕ» first, then one square per
+/// domain in the chips' order, «Личка» last. A badge counts the domain's
+/// slots in the same waiting state the status chips count; «ВСЕ» counts
+/// every waiting slot. Mounted by the rail, so it renders only on the
+/// layouts that have one; the visibility predicate is the chips' own.
+pub(super) fn hub_squares(s: &State, t: &Tokens) -> Option<El> {
+    let domains = hub_switcher(s)?;
+    let cards = fleet::cards(s);
+    let waiting = |domain: Option<&str>| {
+        cards
+            .iter()
+            .filter(|card| {
+                card.status == Status::Waiting
+                    && domain.is_none_or(|key| {
+                        card.slot
+                            .domain
+                            .as_ref()
+                            .is_some_and(|slot_domain| slot_domain.key == key)
+                    })
+            })
+            .count()
+    };
+    let mut squares = col()
+        .key("hub-squares")
+        .gap(10.0)
+        .items_center()
+        .child(hub_square(
+            t,
+            "hub-all",
+            "ВСЕ",
+            "Все хабы",
+            waiting(None),
+            s.sidebar_domain.is_none(),
+        ));
+    for (key, title) in &domains {
+        let label = title.as_deref().unwrap_or("Личка");
+        squares = squares.child(hub_square(
+            t,
+            &format!("hub-{key}"),
+            &abbreviation(label),
+            label,
+            waiting(Some(key)),
+            s.sidebar_domain.as_deref() == Some(key.as_str()),
+        ));
+    }
+    Some(squares)
+}
+
 /// «Все хабы» plus one chip per domain (TASK-113). Counts are the unfiltered
-/// slot counts, like the status chips.
+/// slot counts, like the status chips. TASK-116 moved the switcher into the
+/// rail on the layouts that have one; the chips row stays for the narrow
+/// layout, where the rail does not render.
 fn hub_chips(s: &State, t: &Tokens) -> Option<El> {
+    if s.layout != Layout::Narrow {
+        return None;
+    }
     let domains = hub_switcher(s)?;
     let cards = fleet::cards(s);
     let mut chips = row().key("hub-chips").wrap().gap(4.0).child(hub_chip(
@@ -761,8 +893,18 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
         .padding(if columns > 1 { 20.0 } else { 14.0 })
         .gap(10.0);
     if !is_fleet {
+        // TASK-116: with a hub selected the heading carries its full title
+        // (the rail square shows only the abbreviation); «ВСЕ» — and an
+        // active search, which widens the scope — keep «Сессии».
+        let heading = sidebar_scope(s)
+            .and_then(|key| {
+                hub_switcher(s)
+                    .and_then(|domains| domains.into_iter().find(|(domain, _)| domain == key))
+            })
+            .map(|(_, title)| title.unwrap_or_else(|| "Личка".to_owned()))
+            .unwrap_or_else(|| "Сессии".to_owned());
         section = section.child(
-            text("Сессии")
+            text(heading)
                 .font(rune::TextStyle::new(16.0, 600.0))
                 .color(t.accent),
         );
