@@ -1202,6 +1202,10 @@ pub struct HookPost {
     #[serde(default)]
     pub transcript_path: String,
     pub event: HookEvent,
+    /// Positive evidence from SessionStart that this run owns a terminal,
+    /// even if another session's shell launched it. Absent on older hooks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     /// Pids of the claude processes alive on `host` when the hook ran
     /// (`SessionStart`/`SessionEnd` only; see
     /// [`proctree::live_claude_pids`](crate::proctree::live_claude_pids)).
@@ -1236,6 +1240,7 @@ impl HookPost {
             cwd,
             transcript_path,
             event,
+            attended: false,
             live_claude_pids: None,
             client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             enrolled: None,

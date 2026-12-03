@@ -46,6 +46,7 @@ fn run_hook(home: &Path, event: &str, stdin: &[u8]) -> (Output, Duration) {
     let mut child = common::spawn(
         common::cctg(home)
             .args(["hook", event])
+            .env("CLAUDE_CODE_SESSION_ATTENDED", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
@@ -216,6 +217,7 @@ async fn every_event_reaches_the_hub() {
             .expect("hub got the event")
             .unwrap();
         assert_eq!(post.event.kind(), kind, "{event}");
+        assert_eq!(post.attended, event == "SessionStart");
         assert_eq!(post.host, "box");
         assert!(!post.session_id.is_empty());
         if let HookEvent::SessionStart {

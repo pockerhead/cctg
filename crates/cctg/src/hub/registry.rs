@@ -1380,6 +1380,8 @@ impl Registry {
         let own = self
             .sessions
             .get(session)
+            // A nested run borrowed its parent's slot; it never owned it.
+            .filter(|entry| entry.kind == SessionKind::TopLevel)
             .and_then(|entry| entry.slot)
             .filter(|id| self.slots.get(id.0).is_some_and(|slot| slot.host == host));
         if let Some(own) = own
@@ -1643,7 +1645,8 @@ impl Registry {
             // session's existing record stays as it is.
             return SlotOrParent::Parent(None);
         }
-        if parent_pid.is_some()
+        if !post.attended
+            && parent_pid.is_some()
             && self
                 .sessions
                 .get(session)
@@ -1680,8 +1683,10 @@ impl Registry {
             entry.waiting = false;
         }
         let kind = match self.sessions.get(session) {
-            // A known session keeps what it was (a resume has no ancestor info
-            // worth more than the first start).
+            // An interactive terminal may have been launched by another
+            // session's shell. Its process ancestor is not its topic owner.
+            _ if post.attended => SessionKind::TopLevel,
+            // A missing ancestor alone might just be a broken process chain.
             Some(entry) if parent_pid.is_none() => entry.kind.clone(),
             _ => self.nesting(&post.host, parent_pid),
         };
@@ -1747,6 +1752,10 @@ impl Registry {
                 deferred_slot_heal: false,
                 restart_agents: Vec::new(),
             });
+        let promoted = entry.kind != kind && kind == SessionKind::TopLevel;
+        if promoted {
+            entry.block = None;
+        }
         entry.kind = kind.clone();
         entry.slot = slot;
         entry.ended = false;
@@ -1762,7 +1771,7 @@ impl Registry {
         if kind == SessionKind::TopLevel && entry.stream.is_none() {
             // A new transcript is streamed from its first byte; any other
             // start of a session the stream never saw begins at the end.
-            let fresh = matches!(source, Some("startup" | "clear"));
+            let fresh = !promoted && matches!(source, Some("startup" | "clear"));
             entry.stream = Some(Stream {
                 offset: fresh.then_some(0),
                 ..Stream::default()
@@ -2104,9 +2113,22 @@ impl Registry {
     }
 
     pub fn after_restart(&mut self) {
-        for entry in self.sessions.values_mut() {
+        for (session, entry) in &mut self.sessions {
             entry.agent = None;
             entry.waiting = false;
+            // A hand-repaired nested record can already own its topic but
+            // still lack a stream. Start at EOF; never rewind a saved cursor.
+            if entry.stream.is_none()
+                && !entry.ended
+                && entry.kind == SessionKind::TopLevel
+                && entry
+                    .slot
+                    .and_then(|id| self.slots.get(id.0))
+                    .is_some_and(|slot| slot.current_session.as_ref() == Some(session))
+            {
+                entry.stream = Some(Stream::default());
+                self.dirty = true;
+            }
         }
         for view in self.slots.iter_mut().flat_map(|slot| &mut slot.views) {
             view.busy = false;
@@ -3833,6 +3855,78 @@ mod tests {
         assert_eq!(registry.slots.len(), 1);
         // The parent's slot is still free for nobody else: nested runs do not hold it.
         assert_eq!(registry.slots[0].current_session.as_deref(), Some(A));
+    }
+
+    #[test]
+    fn an_attended_resume_reclaims_the_first_free_topic_of_its_own_folder() {
+        for ancestor in [None, Some(10)] {
+            let mut registry = Registry::default();
+            registry.apply_hook(&start(A, "/helper", Some(10), None));
+            registry.apply_hook(&start(B, "/project", Some(11), None));
+            registry.apply_hook(&start(C, "/project", Some(12), None));
+            let own = slot_of(&registry, B).unwrap();
+            registry.topic_created(own, Chat::GROUP, 101, "project", None);
+            registry.apply_hook(&end(B));
+            registry.apply_hook(&end(C));
+            registry.apply_hook(&start(N, "/project", Some(13), Some(10)));
+            assert!(registry.sessions[N].block.is_some());
+            assert!(registry.sessions[N].stream.is_none());
+            // Even a resume in another folder with a broken process chain
+            // is not evidence that a headless runner now owns a terminal.
+            let mut resume = start_from(N, "/project", Some(14), ancestor, "resume");
+            registry.apply_hook(&resume);
+            assert_eq!(
+                registry.sessions[N].kind,
+                SessionKind::Nested {
+                    parent: Some(A.into())
+                }
+            );
+            resume.attended = true;
+            registry.apply_hook(&resume);
+            let entry = &registry.sessions[N];
+            assert_eq!(entry.kind, SessionKind::TopLevel);
+            assert_eq!(entry.slot, Some(own));
+            assert!(entry.block.is_none());
+            assert_eq!(entry.stream, Some(Stream::default()));
+            assert_eq!(registry.slots[own.0].current_session.as_deref(), Some(N));
+            assert_eq!(registry.slots[own.0].dead_since, None);
+            assert_eq!(registry.primary_view(own).unwrap().topic_id, Some(101));
+            assert_eq!(
+                registry.slots[slot_of(&registry, A).unwrap().0]
+                    .current_session
+                    .as_deref(),
+                Some(A)
+            );
+            assert!(registry.agent_connected(N, 1));
+        }
+    }
+
+    #[test]
+    fn an_attended_start_from_another_sessions_shell_gets_its_own_topic() {
+        let mut registry = Registry::default();
+        registry.apply_hook(&start(A, "/helper", Some(10), None));
+        let mut post = start(N, "/project", Some(11), Some(10));
+        post.attended = true;
+        registry.apply_hook(&post);
+        assert_eq!(creates(&settle(&mut registry, &mut 100)), 2);
+        let own = slot_of(&registry, N).unwrap();
+        assert_eq!(registry.slots[own.0].folder_key, "/project");
+        assert!(registry.primary_view(own).is_some());
+    }
+
+    #[test]
+    fn loading_a_hand_repaired_current_session_restores_its_missing_stream() {
+        let dir = TempDir::new("registry-missing-stream");
+        let store = RegistryStore::open(dir.path()).unwrap();
+        let mut registry = store.load(GroupChat::UNIT).unwrap();
+        registry.apply_hook(&start(A, CWD, Some(10), None));
+        registry.sessions.get_mut(A).unwrap().stream = None;
+        registry.apply_hook(&start(N, CWD, Some(11), Some(10)));
+        store.save(&RegistryStore::encode(&registry)).unwrap();
+        let back = store.load(GroupChat::UNIT).unwrap();
+        assert_eq!(back.sessions[A].stream, Some(Stream::default()));
+        assert!(back.sessions[N].stream.is_none());
+        assert!(back.dirty);
     }
 
     /// Answers every block job as Telegram would, numbering messages from 500.

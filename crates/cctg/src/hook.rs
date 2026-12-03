@@ -713,7 +713,10 @@ fn build_here(event: &str, input: &[u8], host: &str) -> Result<HookPost, Skip> {
         live_pids: &proctree::live_claude_pids,
         exists: &|path| path.exists(),
     };
-    build(event, input, &probe)
+    let mut post = build(event, input, &probe)?;
+    post.attended = matches!(post.event, HookEvent::SessionStart { .. })
+        && std::env::var("CLAUDE_CODE_SESSION_ATTENDED").as_deref() == Ok("1");
+    Ok(post)
 }
 
 /// Reads stdin on its own thread: a blocking read cannot be cancelled, and a
