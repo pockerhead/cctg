@@ -8599,6 +8599,18 @@ impl Slots {
             || skipped
             || matches!(delivery, Some(Ok(Outcome::Sent(_) | Outcome::Merged)));
         let gone = delivery.as_ref().is_some_and(topic_gone);
+        // A write into an existing turn message is not a new post, so it
+        // has no Done::Landed. Only invalidate the place actually refused.
+        if gone
+            && into.is_some()
+            && let Some(place) = self
+                .streams
+                .get(session)
+                .and_then(|live| live.op_of(number))
+                .and_then(Op::place)
+        {
+            self.topic_gone_at(place);
+        }
         let left = self.current_slot(session).is_none();
         self.absorbed(session, number, accepted);
         let Some(live) = self.streams.get_mut(session) else {
@@ -17070,8 +17082,10 @@ impl Slots {
                         op,
                     });
                 }
-                // Users delete topics of their private chat (TASK-063).
-                if gone && place.chat.is_private() {
+                // A primary group topic can be deleted just like a private
+                // one. Use the send's exact place, never the session's
+                // current topic (late failures of the old thread are inert).
+                if gone {
                     self.topic_gone_at(place);
                 }
                 if closed {
@@ -24906,6 +24920,64 @@ again"
     }
 
     #[tokio::test]
+    async fn ordinary_reply_detects_a_deleted_primary_group_topic_while_agent_stays_bound() {
+        let mut rig = rig_with(
+            Fake::default(),
+            options(),
+            TempDir::new("slots-live-deleted"),
+            FAST,
+        );
+        rig.hook(start(A, 10)).await;
+        settled(&rig, |ops| ops.iter().any(is_create)).await;
+        rig.agent_of(1, A, Some(10)).await;
+        settled(&rig, |ops| {
+            ops.iter().any(|op| icon_edit(op) == Some(ICON_ALIVE))
+        })
+        .await;
+        rig.fake
+            .send_errors
+            .lock()
+            .unwrap()
+            .push("Bad Request: message thread not found");
+        rig.agents.send(reply(1, "first reply")).await.unwrap();
+        settled(&rig, |ops| count(ops, is_create) == 2).await;
+        // Wait for the actor to bind Telegram's answer, not just for the
+        // create request to have reached the fake transport.
+        let store = RegistryStore::open(rig.dir.path()).unwrap();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Ok(saved) = store.load(GroupChat::UNIT)
+                    && saved
+                        .slots
+                        .first()
+                        .is_some_and(|s| s.views[0].topic_id == Some(101))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replacement saved");
+        rig.control
+            .send(say(Some(101), 150, Some("new topic")))
+            .unwrap();
+        tokio::time::timeout(WAIT, async {
+            while let Some(msg) = rig._to_agent[0].recv().await {
+                if matches!(msg, HubMsg::Inbound { content, .. } if content == "new topic") {
+                    return;
+                }
+            }
+            panic!("agent disconnected");
+        })
+        .await
+        .expect("replacement routes to the same agent");
+        rig.agents.send(reply(1, "second reply")).await.unwrap();
+        let ops = settled(&rig, |ops| ops.iter().any(|op| matches!(op, Op::Send {thread_id: Some(101), text, ..} if text.contains("second reply")))).await;
+        assert_eq!(count(&ops, is_create), 2);
+    }
+
+    #[tokio::test]
     async fn a_gone_topic_during_a_session_change_is_replaced_once() {
         let gone = "Bad Request: TOPIC_ID_INVALID";
         let fake = Fake {
@@ -26292,6 +26364,44 @@ again"
         assert!(slots.streams.contains_key(A), "draining");
         let deadline = slots.next_deadline();
         assert!(deadline > Instant::now() && deadline <= retry);
+    }
+
+    #[tokio::test]
+    async fn a_stream_edit_refused_for_a_deleted_topic_requests_a_replacement() {
+        let dir = TempDir::new("slots-stream-edit-gone");
+        let mut slots = asked_slots(&dir);
+        let slot = SlotId(0);
+        assert_eq!(
+            slots.registry.place(slot),
+            Some(Place::topic(Chat::GROUP, 100))
+        );
+        // Unlike a new stream post, the scheduler only completes the edit;
+        // there is no corresponding Done::Landed to invalidate the topic.
+        let number = slots.streams.get_mut(A).unwrap().sent(&Op::Stream {
+            chat: Chat::GROUP,
+            thread_id: 100,
+            into: Some(200),
+            text: "turn update".into(),
+            html: None,
+            rich: None,
+            merge: true,
+            restart: false,
+            notify: false,
+        });
+        slots.on_stream_done(A, number, topic_gone_error());
+        assert_eq!(slots.registry.place(slot), None);
+        assert!(slots.registry.is_live_top_level(A));
+        assert!(matches!(
+            slots
+                .registry
+                .topic_work(&Icons::default(), true)
+                .as_slice(),
+            [TopicJob::Create {
+                slot: SlotId(0),
+                chat: Chat::GROUP,
+                ..
+            }]
+        ));
     }
 
     /// TASK-024 review 3: a drain whose topic is gone ends at once, so the

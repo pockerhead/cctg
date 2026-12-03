@@ -537,6 +537,10 @@ pub struct SessionEntry {
     /// gets one channel message to go on (TASK-047).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart_interrupted: bool,
+    /// A resume could have reclaimed an earlier slot but for the reap grace.
+    /// Retry on hub restart once the earlier session is actually ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deferred_slot_heal: bool,
     /// The background subagents that restart stopped, by agent id: the
     /// message names them (TASK-047).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1476,6 +1480,75 @@ impl Registry {
         }
     }
 
+    /// Find a reclaimable earlier slot for the folder's sole running session.
+    /// `missing_in_grace` is only used to recognize a *possible* deferred
+    /// heal on resume; a real move requires every sibling to be free.
+    fn folder_heal_target(
+        &self,
+        session: &str,
+        missing_in_grace: impl Fn(&str, &SessionEntry) -> bool,
+    ) -> Option<(SlotId, SlotId)> {
+        let entry = self.sessions.get(session)?;
+        let from = entry
+            .slot
+            .filter(|_| !entry.ended && entry.kind == SessionKind::TopLevel)?;
+        let source = &self.slots[from.0];
+        if source.ordinal == 1
+            || source.current_session.as_deref() != Some(session)
+            || !source.buffer.messages.is_empty()
+            || source.archived
+        {
+            return None;
+        }
+        let mut target: Option<SlotId> = None;
+        for (index, slot) in self.slots.iter().enumerate() {
+            if index == from.0 || slot.host != source.host || slot.folder_key != source.folder_key {
+                continue;
+            }
+            let Some((id, sibling)) = slot
+                .current_session
+                .as_deref()
+                .and_then(|id| self.sessions.get_key_value(id))
+            else {
+                continue;
+            };
+            if !sibling.ended && !missing_in_grace(id, sibling) {
+                return None;
+            }
+            // Reclaim a former session's topic, not a cleaned/unused slot.
+            // Sharing belongs to the slot: never change the session's
+            // audience (or the group's delivery mode) during a repair.
+            if slot.ordinal < source.ordinal
+                && !slot.archived
+                && slot.views.len() == source.views.len()
+                && slot.views.iter().zip(&source.views).all(|(v, old)| {
+                    old.chat == v.chat
+                        && old.fallback == v.fallback
+                        && old.every_message == v.every_message
+                })
+                && target.is_none_or(|other| slot.ordinal < self.slots[other.0].ordinal)
+            {
+                target = Some(SlotId(index));
+            }
+        }
+        Some((from, target?))
+    }
+
+    /// Reconcile at a restart boundary, not during active use of the topic.
+    fn heal_folder_slot(&mut self, session: &str) -> bool {
+        let Some((from, to)) = self.folder_heal_target(session, |_, _| false) else {
+            return false;
+        };
+        self.occupy(to, session, true);
+        self.slots[to.0].dead_since = None;
+        self.release_split(from.0);
+        let entry = self.sessions.get_mut(session).expect("current session");
+        entry.slot = Some(to);
+        entry.deferred_slot_heal = false;
+        self.dirty = true;
+        true
+    }
+
     /// Heals a registry in which a top-level session is current in several
     /// slots (hub v0.1.33 and older, TASK-093: a start from a worktree took
     /// a second slot, and the session's entry points at the later one).
@@ -1612,8 +1685,28 @@ impl Registry {
             Some(entry) if parent_pid.is_none() => entry.kind.clone(),
             _ => self.nesting(&post.host, parent_pid),
         };
+        let mut deferred_slot_heal = false;
         let slot = match &kind {
             SessionKind::TopLevel => {
+                // A new process resumed the ID without an intervening End
+                // (taskkill/crash). Reap has already run for this snapshot.
+                let previous_run = self.sessions.get(session).filter(|entry| {
+                    !entry.ended && entry.host == post.host && entry.kind == SessionKind::TopLevel
+                });
+                deferred_slot_heal = if let Some(entry) = previous_run {
+                    if source == Some("resume")
+                        && claude_pid.is_some()
+                        && entry.claude_pid != claude_pid
+                    {
+                        !self.heal_folder_slot(session)
+                            && self.slot_heal_blocked_by_grace(post, claude_pid)
+                    } else {
+                        (claude_pid.is_none() || entry.claude_pid == claude_pid)
+                            && entry.deferred_slot_heal
+                    }
+                } else {
+                    false
+                };
                 let clear_pid = claude_pid.filter(|_| clear);
                 let id = self.allocate(session, &post.host, &post.cwd, clear_pid, clear_slot);
                 self.occupy(id, session, source == Some("resume"));
@@ -1651,11 +1744,13 @@ impl Registry {
                 metrics: None,
                 update_warned: None,
                 restart_interrupted: false,
+                deferred_slot_heal: false,
                 restart_agents: Vec::new(),
             });
         entry.kind = kind.clone();
         entry.slot = slot;
         entry.ended = false;
+        entry.deferred_slot_heal = deferred_slot_heal;
         entry.waiting = false;
         entry.seen = seen;
         if !post.transcript_path.is_empty() {
@@ -1687,6 +1782,9 @@ impl Registry {
             }
         }
         if let Some(pid) = claude_pid {
+            // A missed End left the previous run's PID mapped to this ID.
+            // Its reuse must not end the run that just resumed.
+            self.pids.retain(|_, owner| owner != session);
             self.pids
                 .insert(pid_key(&post.host, pid), session.to_owned());
         }
@@ -1714,6 +1812,25 @@ impl Registry {
         followup
     }
 
+    fn slot_heal_blocked_by_grace(&self, post: &HookPost, own: Option<u32>) -> bool {
+        let Some(live) = Self::live_pid_listing(post, own) else {
+            return false;
+        };
+        self.folder_heal_target(&post.session_id, |id, sibling| {
+            // Reap left these siblings alone despite their PIDs being absent.
+            sibling.host == post.host
+                && self.recent_starts.contains_key(id)
+                && sibling.claude_pid.is_some_and(|pid| !live.contains(&pid))
+        })
+        .is_some()
+    }
+
+    fn live_pid_listing(post: &HookPost, own: Option<u32>) -> Option<&[u32]> {
+        post.live_claude_pids
+            .as_deref()
+            .filter(|live| own.is_some_and(|pid| live.contains(&pid)))
+    }
+
     /// Ends the sessions of `post.host`, top-level and nested, that have a
     /// `claude_pid` missing from `post.live_claude_pids`: their process died
     /// without a SessionEnd (window closed, killed, crashed). The end is the
@@ -1727,11 +1844,7 @@ impl Registry {
             | HookEvent::SessionEnd { claude_pid, .. } => *claude_pid,
             _ => None,
         };
-        let Some(live) = post
-            .live_claude_pids
-            .as_ref()
-            .filter(|live| own.is_some_and(|pid| live.contains(&pid)))
-        else {
+        let Some(live) = Self::live_pid_listing(post, own) else {
             return Vec::new();
         };
         let live: HashSet<u32> = live.iter().copied().collect();
@@ -2486,6 +2599,8 @@ impl Registry {
                 .iter()
                 .map(|view| self.usable(view.chat))
                 .collect();
+            let unoccupied = self.slots[index].current_session.is_none()
+                && self.slots[index].buffer.messages.is_empty();
             for (view, usable) in self.slots[index].views.iter_mut().zip(usable) {
                 if !usable || view.busy || view.failed.as_ref() == Some(&wanted) {
                     continue;
@@ -2493,6 +2608,10 @@ impl Registry {
                 let chat = view.chat;
                 let (name, icon) = wanted.clone();
                 let Some(thread_id) = view.topic_id else {
+                    // A deleted spare stays absent until it has a session again.
+                    if unoccupied {
+                        continue;
+                    }
                     view.busy = true;
                     jobs.push(TopicJob::Create {
                         slot: id,
@@ -2942,6 +3061,37 @@ impl RegistryStore {
             );
         }
         registry.dirty |= released > 0;
+        // Older hubs left the previous PID mapped to a session that resumed
+        // without End. Repair such a run just as on its resume hook. An
+        // ended #1 beside a live #2 alone is NOT proof: they may have run
+        // concurrently and #2 still owns its perfectly healthy topic.
+        let mut interrupted = BTreeSet::new();
+        registry.pids.retain(|key, session| {
+            if let Some(pid) = registry
+                .sessions
+                .get(session)
+                .and_then(|entry| entry.claude_pid)
+                && !key.ends_with(&format!("/{pid}"))
+            {
+                interrupted.insert(session.clone());
+                return false;
+            }
+            true
+        });
+        registry.dirty |= !interrupted.is_empty();
+        // A fast resume can precede the snapshot that finally reaps its
+        // sibling. Keep retrying at startup without ending anything here;
+        // there are no in-flight topic writes to the released slot yet.
+        interrupted.extend(
+            registry
+                .sessions
+                .iter()
+                .filter(|(_, entry)| entry.deferred_slot_heal && !entry.ended)
+                .map(|(session, _)| session.clone()),
+        );
+        for session in interrupted {
+            registry.heal_folder_slot(&session);
+        }
         registry.after_restart();
         registry.dirty |= migrated.is_some();
         registry.adopt_default_group(default);
@@ -4109,6 +4259,155 @@ mod tests {
         assert!(!registry.agent_connected(N, 5));
         assert_eq!(registry.sessions[N].agent, None);
         assert!(registry.agent_connected(A, 6));
+    }
+
+    #[test]
+    fn clear_without_a_handoff_then_taskkill_and_continue_recovers_the_original_topic() {
+        let mut registry = Registry::default();
+        let mut topic = 100;
+        registry.apply_hook(&start(A, CWD, Some(10), None));
+        // Missing end and no PID on the clear Start: at this point the hub
+        // cannot prove that A gave up its slot.
+        registry.apply_hook(&start_from(B, CWD, None, None, "clear"));
+        settle(&mut registry, &mut topic);
+        assert_eq!(slot_of(&registry, B), Some(SlotId(1)));
+        assert!(registry.agent_connected(B, 1));
+        registry.agent_disconnected(B, 1); // taskkill: no End for B either
+        registry.forget_recent_starts();
+        registry.apply_hook(&listing(
+            start_from(B, CWD, Some(20), None, "resume"),
+            &[20],
+        ));
+        assert!(registry.sessions[A].ended);
+        assert!(registry.agent_connected(B, 2));
+        assert_eq!(registry.state(SlotId(0)), SlotState::Alive);
+        assert_eq!(slot_of(&registry, B), Some(SlotId(0)));
+        assert_eq!(registry.slots[0].views[0].topic_id, Some(100));
+        assert_eq!(registry.slots[1].current_session, None);
+        // The user deleted the duplicate: do not recreate an empty spare.
+        registry.topic_invalid(SlotId(1), Chat::GROUP, 101);
+        assert_eq!(creates(&settle(&mut registry, &mut topic)), 0);
+    }
+
+    #[test]
+    fn fast_continue_recovers_the_original_topic_on_restart_after_reap() {
+        let mut registry = Registry::default();
+        registry.apply_hook(&start(A, CWD, Some(10), None));
+        registry.apply_hook(&start_from(B, CWD, None, None, "clear"));
+        settle(&mut registry, &mut 100);
+        assert_eq!(slot_of(&registry, B), Some(SlotId(1)));
+        assert!(registry.agent_connected(B, 1));
+        registry.agent_disconnected(B, 1); // no End
+
+        registry.recent_starts.insert(A.into(), Instant::now());
+        registry.apply_hook(&listing(
+            start_from(B, CWD, Some(20), None, "resume"),
+            &[20],
+        ));
+        assert!(!registry.sessions[A].ended, "respect the reap grace");
+        assert!(registry.agent_connected(B, 2));
+        assert_eq!(slot_of(&registry, B), Some(SlotId(1)));
+
+        let dir = TempDir::new("registry-fast-continue");
+        let store = RegistryStore::open(dir.path()).unwrap();
+        let reload = |r: &Registry| {
+            store.save(&RegistryStore::encode(r)).unwrap();
+            store.load(GroupChat::UNIT).unwrap()
+        };
+        let restarted = reload(&registry);
+        assert!(
+            !restarted.sessions[A].ended,
+            "restart is not proof of death"
+        );
+        assert_eq!(slot_of(&restarted, B), Some(SlotId(1)));
+
+        // The next trustworthy listing can come from an unrelated folder.
+        let other = Path::new(CWD).join("other");
+        for mut registry in [registry, restarted] {
+            registry.forget_recent_starts();
+            registry.apply_hook(&listing(
+                start(C, other.to_str().unwrap(), Some(30), None),
+                &[20, 30],
+            ));
+            assert!(registry.sessions[A].ended);
+            let mut registry = reload(&registry);
+            assert!(registry.agent_connected(B, 3));
+            assert_eq!(slot_of(&registry, B), Some(SlotId(0)));
+            assert_eq!(registry.slots[0].views[0].topic_id, Some(100));
+            assert_eq!(registry.slots[1].current_session, None);
+        }
+    }
+
+    #[test]
+    fn restart_does_not_heal_a_resume_with_a_live_sibling_or_untrusted_listing() {
+        for live in [&[10, 20][..], &[30], &[]] {
+            let mut registry = Registry::default();
+            registry.apply_hook(&start(A, CWD, Some(10), None));
+            registry.apply_hook(&start(B, CWD, Some(11), None));
+            settle(&mut registry, &mut 100);
+            registry.recent_starts.insert(A.into(), Instant::now());
+            registry.apply_hook(&listing(start_from(B, CWD, Some(20), None, "resume"), live));
+            assert!(!registry.sessions[A].ended);
+            registry.forget_recent_starts();
+            let other = Path::new(CWD).join("other");
+            registry.apply_hook(&listing(
+                start(C, other.to_str().unwrap(), Some(30), None),
+                &[20, 30],
+            ));
+            assert!(registry.sessions[A].ended);
+
+            let dir = TempDir::new("registry-parallel-continue");
+            let store = RegistryStore::open(dir.path()).unwrap();
+            store.save(&RegistryStore::encode(&registry)).unwrap();
+            let registry = store.load(GroupChat::UNIT).unwrap();
+            assert_eq!(slot_of(&registry, B), Some(SlotId(1)), "{live:?}");
+            assert_eq!(registry.slots[1].views[0].topic_id, Some(101));
+        }
+    }
+
+    #[test]
+    fn reusing_the_pid_before_continue_does_not_end_the_new_run() {
+        let mut registry = Registry::default();
+        registry.apply_hook(&start(A, CWD, Some(10), None));
+        registry.apply_hook(&start_from(B, CWD, Some(10), None, "clear"));
+        registry.apply_hook(&start_from(B, CWD, Some(20), None, "resume"));
+        registry.apply_hook(&start(C, CWD, Some(10), None));
+        assert!(!registry.sessions[B].ended);
+        assert_eq!(slot_of(&registry, B), Some(SlotId(0)));
+        assert_eq!(slot_of(&registry, C), Some(SlotId(1)));
+    }
+
+    #[test]
+    fn restart_repairs_an_ended_primary_only_with_one_live_session_and_same_audience() {
+        let mut registry = Registry::default();
+        let mut topic = 100;
+        registry.apply_hook(&start(A, CWD, Some(10), None));
+        registry.apply_hook(&start(B, CWD, Some(20), None));
+        settle(&mut registry, &mut topic);
+        let dir = TempDir::new("registry-ended-primary");
+        let store = RegistryStore::open(dir.path()).unwrap();
+        let reload = |r: &Registry| {
+            store.save(&RegistryStore::encode(r)).unwrap();
+            store.load(GroupChat::UNIT).unwrap()
+        };
+        assert_eq!(slot_of(&reload(&registry), B), Some(SlotId(1)));
+        registry.apply_hook(&end(A));
+        // Healthy #2 does not move simply because #1 ended before a hub restart.
+        assert_eq!(slot_of(&reload(&registry), B), Some(SlotId(1)));
+        // An older hub kept the previous PID after B resumed as PID 20.
+        registry.pids.insert(pid_key("box", 19), B.into());
+        registry.slots[1].views[0].every_message = true;
+        assert_eq!(slot_of(&reload(&registry), B), Some(SlotId(1)));
+        registry.slots[1].views[0].every_message = false;
+        let mut repaired = reload(&registry);
+        assert!(repaired.dirty);
+        assert!(repaired.agent_connected(B, 5));
+        assert_eq!(slot_of(&repaired, B), Some(SlotId(0)));
+        assert_eq!(repaired.slots[0].views[0].topic_id, Some(100));
+        assert_eq!(repaired.slots[1].current_session, None);
+        settle(&mut repaired, &mut topic);
+        let again = reload(&repaired);
+        assert_eq!(again.slots, repaired.slots);
     }
 
     #[test]
