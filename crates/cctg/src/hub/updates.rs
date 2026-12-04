@@ -1069,12 +1069,11 @@ fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
     if depth > RICH_DEPTH {
         return String::new();
     }
-    let text = || md_inline(block.get("text"), depth);
     let kind = str_of(block, "type");
     match kind {
         "heading" => {
             let size = block.get("size").and_then(Value::as_u64).unwrap_or(1);
-            match text() {
+            match md_inline(block.get("text"), depth) {
                 text if text.trim().is_empty() => String::new(),
                 text => format!("{} {text}", "#".repeat(size.clamp(1, 6) as usize)),
             }
@@ -1095,9 +1094,9 @@ fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
         "blockquote" | "expandable_blockquote" | "pullquote" => {
             let mut parts = md_blocks(block.get("blocks"), depth, media);
             if parts.is_empty() {
-                parts.push(text());
+                parts.push(md_prose(block.get("text"), depth));
             }
-            parts.push(md_inline(block.get("credit"), depth));
+            parts.push(md_prose(block.get("credit"), depth));
             parts.retain(|part| !part.trim().is_empty());
             parts
                 .join("\n\n")
@@ -1124,7 +1123,7 @@ fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
                 "voice_note" => (Some(FileKind::Voice), "голосовое"),
                 _ => (None, "карта"),
             };
-            let mut caption = md_caption(block, depth);
+            let mut caption = md_caption(block, depth, md_inline);
             cap(&mut caption, RICH_TEXT_LIMIT);
             let line = caption_line(&caption);
             let mut marker = label.to_owned();
@@ -1157,11 +1156,11 @@ fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
         // their text, summary, blocks and caption.
         _ => {
             let mut parts = vec![
-                md_inline(block.get("text").or_else(|| block.get("expression")), depth),
-                md_inline(block.get("summary"), depth),
+                md_prose(block.get("text").or_else(|| block.get("expression")), depth),
+                md_prose(block.get("summary"), depth),
             ];
             parts.extend(md_blocks(block.get("blocks"), depth, media));
-            parts.push(md_caption(block, depth));
+            parts.push(md_caption(block, depth, md_prose));
             parts.retain(|part| !part.trim().is_empty());
             if parts.is_empty()
                 && !matches!(
@@ -1230,7 +1229,7 @@ fn md_table(table: &Value, depth: usize) -> String {
         .filter_map(Value::as_array)
         .collect();
     let width = rows.iter().map(|row| row.len()).max().unwrap_or(0);
-    let caption = md_caption(table, depth);
+    let caption = md_caption(table, depth, md_prose);
     let Some(head) = rows.first().filter(|_| width > 0) else {
         return caption;
     };
@@ -1283,15 +1282,88 @@ pub(super) fn caption_line(caption: &str) -> String {
 
 /// The caption of a block: a `RichBlockCaption`'s text (an object without
 /// a `type`), or a table's own rich text.
-fn md_caption(block: &Value, depth: usize) -> String {
+fn md_caption(block: &Value, depth: usize, render: fn(Option<&Value>, usize) -> String) -> String {
     match block.get("caption") {
         Some(caption) if caption.is_object() && caption.get("type").is_none() => ["text", "credit"]
             .iter()
-            .map(|k| md_inline(caption.get(k), depth))
+            .map(|k| render(caption.get(k), depth))
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
-        caption => md_inline(caption, depth),
+        caption => render(caption, depth),
+    }
+}
+
+/// Render text at block level before adding structural prefixes, such as a
+/// list bullet or a quote marker. Check assembled lines: a marker can span
+/// several adjacent literal fragments.
+fn md_prose(value: Option<&Value>, depth: usize) -> String {
+    let text = md_inline(value, depth);
+    // Inline code can contain line breaks, and inline emphasis generates
+    // stars. Mask those bytes when finding escapes, not in the output.
+    let masked;
+    let source = if text.contains(['`', '*']) {
+        if !text
+            .split(['\r', '\n'])
+            .any(|line| block_escape_at(line).is_some())
+        {
+            return text;
+        }
+        masked = inline(value, depth, InlineMode::BlockMask);
+        &masked
+    } else {
+        &text
+    };
+    let mut offset = 0;
+    let mut from = 0;
+    let mut escaped = String::new();
+    for line in source.split_inclusive(['\r', '\n']) {
+        if let Some(at) = block_escape_at(line) {
+            let at = offset + at;
+            if escaped.is_empty() {
+                escaped.reserve(text.len() + 1);
+            }
+            escaped.push_str(&text[from..at]);
+            escaped.push('\\');
+            from = at;
+        }
+        offset += line.len();
+    }
+    if escaped.is_empty() {
+        return text;
+    }
+    escaped.push_str(&text[from..]);
+    escaped
+}
+
+/// Byte offset of the punctuation that would introduce a GFM block.
+fn block_escape_at(line: &str) -> Option<usize> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let marker = line.trim_start_matches(' ');
+    let indent = line.len() - marker.len();
+    if indent > 3 {
+        return None;
+    }
+    let bytes = marker.as_bytes();
+    let (&first, rest) = bytes.split_first()?;
+    let space = |b| matches!(b, b' ' | b'\t');
+    let spaced = |rest: &[u8]| rest.first().copied().is_some_and(space);
+    match first {
+        b'#' => {
+            let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+            (hashes <= 6 && spaced(&bytes[hashes..])).then_some(indent)
+        }
+        b'-' | b'+' | b'*' | b'>' if spaced(rest) => Some(indent),
+        b'-' | b'*' | b'_' if bytes.iter().all(|&b| b == first || space(b)) => {
+            (bytes.iter().filter(|&&b| b == first).count() >= 3).then_some(indent)
+        }
+        b'0'..=b'9' => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            // Escape the delimiter, not the digit (which GFM cannot escape).
+            (digits <= 9 && matches!(bytes[digits..], [b'.' | b')', b' ' | b'\t', ..]))
+                .then_some(indent + digits)
+        }
+        _ => None,
     }
 }
 
@@ -1303,6 +1375,8 @@ fn md_inline(text: Option<&Value>, depth: usize) -> String {
 #[derive(Clone, Copy)]
 enum InlineMode {
     Markdown,
+    // Same byte offsets as Markdown, with generated stars and code masked.
+    BlockMask,
     TableCell,
     Plain,
 }
@@ -1350,18 +1424,48 @@ fn inline(text: Option<&Value>, depth: usize, mode: InlineMode) -> String {
                     };
                     format!("[{}]({scheme}:{})", inner(), str_of(part, kind))
                 }
-                "bold" => wrap("**", &inner()),
-                "italic" => wrap("*", &inner()),
+                kind @ ("bold" | "italic") => {
+                    let marker = match (kind, mode) {
+                        ("bold", InlineMode::BlockMask) => "xx",
+                        ("italic", InlineMode::BlockMask) => "x",
+                        ("bold", _) => "**",
+                        _ => "*",
+                    };
+                    wrap(marker, &inner())
+                }
                 "strikethrough" => wrap("~~", &inner()),
-                "code" => code_span(&inline(part.get("text"), depth + 1, InlineMode::Plain)),
+                "code" => {
+                    let code = code_span(&inline(part.get("text"), depth + 1, InlineMode::Plain));
+                    if matches!(mode, InlineMode::BlockMask) {
+                        code.bytes()
+                            .map(|b| match b {
+                                b'\r' | b'\n' => char::from(b),
+                                _ => 'x',
+                            })
+                            .collect()
+                    } else {
+                        code
+                    }
+                }
                 "url" => {
-                    let inner = inner();
+                    let label_text = inner();
                     let url = str_of(part, "url");
                     let label = literal(url);
-                    if inner.is_empty() || inner == label {
+                    // The mask must make the same bare-link choice as Markdown.
+                    let bare = label_text.is_empty()
+                        || if matches!(mode, InlineMode::BlockMask) {
+                            inline(
+                                part.get("text").or_else(|| part.get("expression")),
+                                depth + 1,
+                                InlineMode::Markdown,
+                            ) == label
+                        } else {
+                            label_text == label
+                        };
+                    if bare {
                         label
                     } else {
-                        format!("[{inner}]({url})")
+                        format!("[{label_text}]({url})")
                     }
                 }
                 "mathematical_expression" => format!("${}$", str_of(part, "expression")),
@@ -1928,6 +2032,133 @@ mod tests {
         let headings = json!({ "blocks": [{ "type": "heading", "text": " ", "size": 2 },
             { "type": "paragraph", "text": "x" }] });
         assert_eq!(rich_markdown(&headings).0, "x");
+    }
+
+    fn routed_rich_body(blocks: Value) -> String {
+        let update = json!({
+            "update_id": 1,
+            "message": message(ALLOWED, json!({"rich_message": {"blocks": blocks}})),
+        });
+        let Routed::Input(input) = route_one(update) else {
+            panic!("expected a routed rich message");
+        };
+        input.text.expect("rendered rich body")
+    }
+
+    #[test]
+    fn literal_paragraph_is_not_a_divider() {
+        assert_eq!(
+            routed_rich_body(json!([{"type":"paragraph", "text":"---"}])),
+            r"\---"
+        );
+    }
+
+    const LITERAL_BLOCK_LINES: [(&str, &str); 16] = [
+        ("# one", r"\# one"),
+        ("## two", r"\## two"),
+        ("### three", r"\### three"),
+        ("#### four", r"\#### four"),
+        ("##### five", r"\##### five"),
+        ("###### six", r"\###### six"),
+        ("- minus", r"\- minus"),
+        ("+ plus", r"\+ plus"),
+        ("* star", r"\* star"),
+        ("> quote", r"\> quote"),
+        ("1. dot", r"1\. dot"),
+        ("12) paren", r"12\) paren"),
+        ("---", r"\---"),
+        ("* * *", r"\* * *"),
+        ("_ __ _", r"\_ __ _"),
+        ("   - - -  ", r"   \- - -  "),
+    ];
+
+    #[test]
+    fn only_literal_rich_block_line_starts_are_escaped() {
+        for (literal, escaped) in LITERAL_BLOCK_LINES {
+            assert_eq!(
+                routed_rich_body(json!([{"type":"paragraph", "text":literal}])),
+                escaped
+            );
+        }
+        let body = routed_rich_body(json!([
+            {"type":"paragraph", "text":["#", ["##", " split"], "\r\n1", ". split\r> next"]},
+            {"type":"future", "expression":"+ fallback", "summary":"_ _ _"},
+            {"type":"pullquote", "text":"# literal\n> literal", "credit":"---"},
+            {"type":"blockquote", "blocks":[
+                {"type":"paragraph", "text":"> literal"}, {"type":"divider"}
+            ]},
+            {"type":"list", "items":[{"blocks":[
+                {"type":"paragraph", "text":"- literal\n2) literal"},
+                {"type":"list", "items":[{"value":1, "blocks":[
+                    {"type":"paragraph", "text":"nested"}
+                ]}]}
+            ]}]},
+            {"type":"heading", "size":2, "text":"Real heading"},
+            {"type":"divider"},
+            {"type":"pre", "text":"# code\n---"},
+            {"type":"paragraph", "text":[
+                {"type":"code", "text":"before\n2. after"}, " and ",
+                {"type":"bold", "text":"strong"}, " HTML and ",
+                {"type":"url", "text":"link", "url":"https://example.com/#fragment"}
+            ]},
+            {"type":"paragraph", "text":"/command @someone\n####### not an ATX heading\nMidline # heading, 1. item and ---\n--\n_-_"}
+        ]));
+        assert_eq!(
+            body,
+            concat!(
+                "\\### split\r\n1\\. split\r\\> next\n\n",
+                "\\+ fallback\n\n\\_ _ _\n\n",
+                "> \\# literal\n> \\> literal\n>\n> \\---\n\n",
+                "> \\> literal\n>\n> ---\n\n",
+                "- \\- literal\n  2\\) literal\n  1. nested\n\n",
+                "## Real heading\n\n---\n\n```\n# code\n---\n```\n\n",
+                "`before\n2. after` and **strong** HTML and [link](https://example.com/#fragment)\n\n",
+                "/command @someone\n####### not an ATX heading\nMidline # heading, 1. item and ---\n--\n_-_",
+            )
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Pandoc on PATH; run explicitly to check GFM rendering"]
+    fn rich_literal_and_generated_blocks_render_as_intended_in_gfm() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut blocks: Vec<Value> = LITERAL_BLOCK_LINES
+            .iter()
+            .map(|(literal, _)| json!({"type":"paragraph", "text":literal}))
+            .collect();
+        blocks.extend([
+            json!({"type":"heading", "size":2, "text":"Real heading"}),
+            json!({"type":"divider"}),
+            json!({"type":"paragraph", "text":{"type":"code", "text":"before\n2. after"}}),
+        ]);
+        let body = routed_rich_body(json!(blocks));
+        let mut pandoc = Command::new("pandoc")
+            .args(["-f", "gfm", "-t", "html"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start Pandoc");
+        pandoc
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let rendered = pandoc.wait_with_output().unwrap();
+        assert!(rendered.status.success());
+        let html = String::from_utf8(rendered.stdout).unwrap();
+        for (literal, _) in LITERAL_BLOCK_LINES {
+            let visible = literal.trim().replace('>', "&gt;");
+            assert!(html.contains(&format!("<p>{visible}</p>")), "{html}");
+        }
+        assert!(
+            html.contains("<h2 id=\"real-heading\">Real heading</h2>"),
+            "{html}"
+        );
+        assert_eq!(html.matches("<hr />").count(), 1, "{html}");
+        assert!(html.contains("<code>before 2. after</code>"), "{html}");
     }
 
     #[test]
