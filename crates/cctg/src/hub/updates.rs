@@ -1329,8 +1329,8 @@ fn md_prose_with(render: impl Fn(InlineMode) -> String, skip_first_line: bool) -
     } else {
         0
     };
-    // Inline code can contain line breaks, and inline emphasis generates
-    // stars. Mask those bytes when finding escapes, not in the output.
+    // Mask generated inline code and emphasis when finding escapes, not in
+    // the output.
     let masked;
     let source = if text.contains(['`', '*']) {
         if !text[start..]
@@ -1478,12 +1478,7 @@ fn inline(text: Option<&Value>, depth: usize, mode: InlineMode) -> String {
                 "code" => {
                     let code = code_span(&inline(part.get("text"), depth + 1, InlineMode::Plain));
                     if matches!(mode, InlineMode::BlockMask) {
-                        code.bytes()
-                            .map(|b| match b {
-                                b'\r' | b'\n' => char::from(b),
-                                _ => 'x',
-                            })
-                            .collect()
+                        "x".repeat(code.len())
                     } else {
                         code
                     }
@@ -1533,6 +1528,15 @@ fn wrap(marker: &str, inner: &str) -> String {
 
 /// `code` as a code span, fenced by more backticks than it holds in a row.
 fn code_span(code: &str) -> String {
+    // CommonMark replaces each line ending with one space in a span. Do it
+    // before block parsing can mistake a continuation for a setext underline.
+    let normalized;
+    let code = if code.contains(['\r', '\n']) {
+        normalized = code.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        normalized.as_str()
+    } else {
+        code
+    };
     match longest_run(code, '`') {
         _ if code.is_empty() => String::new(),
         0 => format!("`{code}`"),
@@ -2299,9 +2303,26 @@ mod tests {
                 "> \\> literal\n>\n> ---\n\n",
                 "- \\- literal\n  2\\) literal\n  1. nested\n\n",
                 "## Real heading\n\n---\n\n```\n# code\n---\n```\n\n",
-                "`before\n2. after` and **strong** HTML and [link](https://example.com/#fragment)\n\n",
+                "`before 2. after` and **strong** HTML and [link](https://example.com/#fragment)\n\n",
                 "/command @someone\n####### not an ATX heading\nMidline # heading, 1. item and ---\n--\n_-_",
             )
+        );
+    }
+
+    #[test]
+    fn rich_inline_code_normalizes_line_endings_but_pre_preserves_them() {
+        assert_eq!(
+            routed_rich_body(json!([
+                {"type":"paragraph", "text":{"type":"code", "text":"before\n---\nafter"}}
+            ])),
+            "`before --- after`"
+        );
+        assert_eq!(
+            routed_rich_body(json!([
+                {"type":"paragraph", "text":{"type":"code", "text":["one\r", "\n", r"two\``", "\rthree\n\n four"]}},
+                {"type":"pre", "text":{"type":"code", "text":"before\n---\nafter"}}
+            ])),
+            "``` one two\\`` three   four ```\n\n```\nbefore\n---\nafter\n```"
         );
     }
 
@@ -2321,6 +2342,7 @@ mod tests {
             json!({"type":"buttons", "buttons":[{"text":"---", "url":"https://example.com"}]}),
             json!({"type":"buttons", "buttons":[{"text":"Open"}, {"text":"---"}]}),
             json!({"type":"paragraph", "text":{"type":"code", "text":"before\n2. after"}}),
+            json!({"type":"paragraph", "text":{"type":"code", "text":"before\n---\nafter"}}),
         ]);
         let body = routed_rich_body(json!(blocks));
         let mut pandoc = Command::new("pandoc")
@@ -2352,6 +2374,7 @@ mod tests {
         assert!(html.contains("<p>Open · ---</p>"), "{html}");
         assert!(!html.contains("https://example.com"), "{html}");
         assert!(html.contains("<code>before 2. after</code>"), "{html}");
+        assert!(html.contains("<code>before --- after</code>"), "{html}");
     }
 
     #[test]
