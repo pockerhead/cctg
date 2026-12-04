@@ -511,7 +511,11 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
             "the bot has no topics in private chats (Threaded Mode in @BotFather); sessions show in the group only"
         );
     }
-    let outbox = Outbox::per_chat(api.clone(), Limits::default(), Limits::private());
+    let outbox = Outbox::per_chat(
+        api.clone(),
+        Limits::for_group(config.group_rate),
+        Limits::private(),
+    );
     let owners = config
         .allowlist
         .first()

@@ -102,7 +102,7 @@
 //!
 //! One scheduler paces one chat. With private chats on (TASK-063) the hub
 //! uses [`Outbox::per_chat`]: every chat gets a scheduler of its own, the
-//! group with [`Limits::default`], each private chat with
+//! group with [`Limits::for_group`], each private chat with
 //! [`Limits::private`], and callback answers one more; so a 429 pauses only
 //! the chat that got it, and each chat has its own budgets.
 
@@ -114,7 +114,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::api::{ApiError, BotApi, Document, ForumTopic, Message};
 use super::chat::{Chat, MessageKey, Place};
@@ -482,39 +482,20 @@ impl Transport for BotApi {
                 thread_id,
                 document,
                 notify,
-            } => match self
+            } => self
                 .send_photo(Place::new(*chat, *thread_id), document, *notify)
                 .await
-            {
-                Err(error) if error.is_photo_refusal() => {
-                    warn!("telegram did not take a picture as a photo; sending it as a document");
-                    self.send_document(Place::new(*chat, *thread_id), document, *notify)
-                        .await
-                }
-                sent => sent,
-            }
-            .map(Outcome::Sent),
+                .map(Outcome::Sent),
             Op::SendAlbum {
                 chat,
                 thread_id,
                 items,
                 photos,
                 notify,
-            } => match self
+            } => self
                 .send_media_group(Place::new(*chat, *thread_id), items, *photos, *notify)
                 .await
-            {
-                // Telegram names no item of a refused group, and its text
-                // need not mention the photos (TASK-059 review): any 400
-                // sends the same files once more as documents.
-                Err(ApiError::Telegram { code: 400, .. }) if *photos => {
-                    warn!("telegram did not take a photo album; sending it as documents");
-                    self.send_media_group(Place::new(*chat, *thread_id), items, false, *notify)
-                        .await
-                }
-                sent => sent,
-            }
-            .map(Outcome::Sent),
+                .map(Outcome::Sent),
             Op::Edit {
                 chat,
                 message_id,
@@ -810,16 +791,30 @@ pub const EDIT_BUCKET: BucketConfig = BucketConfig {
     min_gap: Duration::ZERO,
 };
 
-/// Every request into the group together (TASK-068): new messages, edits,
-/// reactions, deletes, unpins and topic calls, at most 5 + 15 = 20 in any
-/// 60 s. Telegram documents 20 messages a minute per group and no number for
-/// the rest; v0.1.14 sent up to 40 requests a minute (both buckets above)
-/// and got a 429 about every minute, so the others count too. After a 429
-/// the rate adapts (see the module docs).
+/// Maximum requests per half-open minute, across all topics of a forum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupRate(u8);
+
+impl GroupRate {
+    pub const DEFAULT: Self = Self(18);
+
+    pub fn new(requests_per_minute: u8) -> Option<Self> {
+        (1..=19)
+            .contains(&requests_per_minute)
+            .then_some(Self(requests_per_minute))
+    }
+
+    const fn min_gap(self) -> Duration {
+        Duration::from_nanos(60_000_000_000u64.div_ceil(self.0 as u64))
+    }
+}
+
+/// All requests into the forum share this bucket. The gap bounds bursts;
+/// once its five tokens are spent, refill permits only 15 requests/min.
 pub const GROUP_BUCKET: BucketConfig = BucketConfig {
     capacity: 5,
     refill_every: Duration::from_secs(4),
-    min_gap: Duration::ZERO,
+    min_gap: GroupRate::DEFAULT.min_gap(),
 };
 
 /// Quiet time a tool-call line waits for the next line of its topic: calls
@@ -842,6 +837,8 @@ pub struct Limits {
     /// Every request into the group but a callback answer, on top of the
     /// two above (TASK-068); `None`: only those.
     pub group: Option<BucketConfig>,
+    /// A configured forum ceiling, not the aggregate bucket of a private chat.
+    forum_rate: Option<GroupRate>,
     /// Quiet time a `merge` stream line waits for more lines of its topic;
     /// zero turns the debounce off.
     pub debounce: Duration,
@@ -887,6 +884,21 @@ impl Limits {
             messages: PRIVATE_MESSAGES,
             edits: Some(PRIVATE_EDITS),
             group: Some(PRIVATE_BUCKET),
+            forum_rate: None,
+            debounce: DEBOUNCE,
+            debounce_max: DEBOUNCE_MAX,
+        }
+    }
+
+    pub fn for_group(rate: GroupRate) -> Self {
+        Self {
+            messages: BucketConfig::default(),
+            edits: Some(EDIT_BUCKET),
+            group: Some(BucketConfig {
+                min_gap: rate.min_gap(),
+                ..GROUP_BUCKET
+            }),
+            forum_rate: Some(rate),
             debounce: DEBOUNCE,
             debounce_max: DEBOUNCE_MAX,
         }
@@ -894,15 +906,8 @@ impl Limits {
 }
 
 impl Default for Limits {
-    /// The hub's pacing.
     fn default() -> Self {
-        Self {
-            messages: BucketConfig::default(),
-            edits: Some(EDIT_BUCKET),
-            group: Some(GROUP_BUCKET),
-            debounce: DEBOUNCE,
-            debounce_max: DEBOUNCE_MAX,
-        }
+        Self::for_group(GroupRate::DEFAULT)
     }
 }
 
@@ -914,6 +919,7 @@ impl From<BucketConfig> for Limits {
             messages,
             edits: None,
             group: None,
+            forum_rate: None,
             debounce: Duration::ZERO,
             debounce_max: Duration::ZERO,
         }
@@ -1219,6 +1225,8 @@ pub struct Scheduler<T> {
     edit_bucket: Option<Bucket>,
     /// Every request but a callback answer (TASK-068); `None`: unmetered.
     group: Option<Bucket>,
+    forum_rate: Option<GroupRate>,
+    throttle_logged: bool,
     debounce: Duration,
     debounce_max: Duration,
     paused_until: Option<Instant>,
@@ -1258,6 +1266,8 @@ impl<T: Transport> Scheduler<T> {
             bucket: Bucket::new(limits.messages, now),
             edit_bucket: limits.edits.map(|edits| Bucket::new(edits, now)),
             group: limits.group.map(|group| Bucket::new(group, now)),
+            forum_rate: limits.forum_rate,
+            throttle_logged: false,
             debounce: limits.debounce,
             debounce_max: limits.debounce_max,
             paused_until: None,
@@ -1465,12 +1475,42 @@ impl<T: Transport> Scheduler<T> {
         }
         // Every request waits for the group's token too.
         let group_ready = self.group.as_mut().map_or(now, |b| b.ready_at(now));
-        let message_ready = self.bucket.ready_at(now).max(group_ready);
-        let edit_ready = self
-            .edit_bucket
-            .as_mut()
-            .map_or(now, |b| b.ready_at(now))
-            .max(group_ready);
+        let message_ready = self.bucket.ready_at(now);
+        let edit_ready = self.edit_bucket.as_mut().map_or(now, |b| b.ready_at(now));
+        let pick = self.choose_ready(
+            now,
+            message_ready.max(group_ready),
+            edit_ready.max(group_ready),
+        );
+        if matches!(pick, Pick::Idle) {
+            self.throttle_logged = false;
+        } else if let Pick::At(when) = pick
+            && !self.throttle_logged
+            && group_ready > now
+            && let (Some(limit), Some(group)) = (self.forum_rate, &self.group)
+        {
+            // Same priority and debounce rules, without the aggregate gate.
+            // Only observe: no token or fairness state changes on this pass.
+            match self.choose_ready(now, message_ready, edit_ready) {
+                Pick::Now(_) => {
+                    info!(
+                        limit_per_min = limit.0,
+                        refill_per_min =
+                            60.0 * group.rate / group.config.refill_every.as_secs_f64(),
+                        wait_ms = (group_ready - now).as_millis() as u64,
+                        "telegram group budget delaying requests"
+                    );
+                    self.throttle_logged = true;
+                }
+                // The class or debounce opens first; check again when it does.
+                Pick::At(class) if class < when => return Pick::At(class),
+                _ => {}
+            }
+        }
+        pick
+    }
+
+    fn choose_ready(&self, now: Instant, message_ready: Instant, edit_ready: Instant) -> Pick {
         let permission = self.next_permission();
         if let Some(index) = permission
             && self.ready_at(index, message_ready, edit_ready) <= now
@@ -1772,6 +1812,37 @@ impl<T: Transport> Scheduler<T> {
             }
         }
         let result = self.transport.execute(&job.op).await;
+        // A refused picture gets a new admission; keep the same reply and
+        // owned bytes, including when a later 429 requeues the document.
+        if let Err(error) = &result
+            && error.is_photo_refusal()
+            && let Op::SendPhoto {
+                chat,
+                thread_id,
+                document,
+                notify,
+            } = job.op
+        {
+            job.op = Op::SendDocument {
+                chat,
+                thread_id,
+                document,
+                notify,
+            };
+            warn!("telegram did not take a picture as a photo; sending it as a document");
+            self.lane_mut(lane).push_front(job);
+            return;
+        }
+        if matches!(&result, Err(ApiError::Telegram { code: 400, .. }))
+            && let Op::SendAlbum { photos, .. } = &mut job.op
+            && *photos
+        {
+            // Telegram need not name the offending item in an album.
+            *photos = false;
+            warn!("telegram did not take a photo album; sending it as documents");
+            self.lane_mut(lane).push_front(job);
+            return;
+        }
         if matches!(&result, Err(error) if is_rich_refusal(error)) && drop_rich(&mut job.op) {
             // Once: the next pass lays it out as today's messages.
             warn!("telegram did not take a rich message; sending it as today's messages");
@@ -3473,6 +3544,20 @@ mod tests {
         run_limited(fake, ops, Limits::default()).await
     }
 
+    /// The pre-ceiling burst profile. These tests pin priority and debounce
+    /// timing with an immediately available group token, not forum pacing.
+    async fn run_bursty(fake: &Arc<Fake>, ops: Vec<(u64, Op)>) -> Vec<Option<Delivery>> {
+        let limits = Limits {
+            group: Some(BucketConfig {
+                min_gap: Duration::ZERO,
+                ..GROUP_BUCKET
+            }),
+            forum_rate: None,
+            ..Limits::default()
+        };
+        run_limited(fake, ops, limits).await
+    }
+
     /// [`run_timed`] with the hub's two class budgets but not the group's
     /// one (TASK-068): for the rules between the classes.
     async fn run_classes(fake: &Arc<Fake>, ops: Vec<(u64, Op)>) -> Vec<Option<Delivery>> {
@@ -3529,11 +3614,147 @@ mod tests {
         assert!(limits.debounce <= limits.debounce_max);
     }
 
-    #[test]
-    fn default_group_budget_fits_twenty_per_minute() {
-        let group = Limits::default().group.expect("the hub meters the group");
-        let refills = Duration::from_secs(60).as_secs_f64() / group.refill_every.as_secs_f64();
-        assert!(f64::from(group.capacity) + refills <= 20.0);
+    #[tokio::test(start_paused = true)]
+    async fn configured_forum_ceiling_spaces_a_burst_of_sends() {
+        let fake = Fake::new(&[]);
+        let ops = (0..30).map(|i| (0, send(1, &i.to_string()))).collect();
+        let answers = run_limited(&fake, ops, Limits::for_group(GroupRate::new(12).unwrap())).await;
+        assert!(
+            answers
+                .iter()
+                .all(|a| matches!(a, Some(Ok(Outcome::Sent(_)))))
+        );
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 30);
+        for (i, call) in calls.iter().enumerate() {
+            assert_eq!(text_of(&call.op), i.to_string());
+            assert_eq!(call.at, Duration::from_secs(i as u64 * 5));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forum_ceiling_covers_every_attempt_across_topics_even_after_idle() {
+        let fake = Fake::new(&[]);
+        let mut ops = Vec::new();
+        for at in [0, 360_000] {
+            for i in 0..10 {
+                let thread = i % 3;
+                ops.extend([
+                    (at, send(thread, &i.to_string())),
+                    (
+                        at,
+                        Op::SendDocument {
+                            chat: Chat::GROUP,
+                            thread_id: Some(thread),
+                            document: Document {
+                                file_name: format!("{i}.txt"),
+                                bytes: vec![],
+                                caption: None,
+                            },
+                            notify: false,
+                        },
+                    ),
+                    (at, edit(i, "edit")),
+                    (
+                        at,
+                        Op::React {
+                            chat: Chat::GROUP,
+                            message_id: i,
+                            emoji: "👀".into(),
+                        },
+                    ),
+                    (
+                        at,
+                        Op::Delete {
+                            chat: Chat::GROUP,
+                            message_id: i,
+                        },
+                    ),
+                    (
+                        at,
+                        Op::EditTopic {
+                            chat: Chat::GROUP,
+                            thread_id: thread,
+                            name: Some("rename".into()),
+                            icon_custom_emoji_id: None,
+                        },
+                    ),
+                ]);
+            }
+        }
+        let answers = run_limited(&fake, ops, Limits::default()).await;
+        assert!(
+            answers
+                .iter()
+                .all(|a| matches!(a, Some(Ok(Outcome::Sent(_) | Outcome::Done))))
+        );
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 120);
+        assert_eq!(calls[60].at, Duration::from_secs(360));
+        for pair in calls.windows(2) {
+            assert!(pair[1].at - pair[0].at >= GroupRate::DEFAULT.min_gap());
+        }
+        for window in calls.windows(19) {
+            assert!(window[18].at - window[0].at >= Duration::from_secs(60));
+        }
+        for burst in calls.chunks_exact(60) {
+            let files: Vec<_> = burst
+                .iter()
+                .filter_map(|call| match &call.op {
+                    Op::SendDocument { document, .. } => Some(document.file_name.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                files,
+                (0..10).map(|i| format!("{i}.txt")).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn group_retry_obeys_both_pause_and_remaining_gap() {
+        for wait in [1, 1724] {
+            let fake = Fake::new(&[wait]);
+            let answers = run_limited(
+                &fake,
+                vec![(0, send(1, "a")), (0, send(1, "b"))],
+                Limits::default(),
+            )
+            .await;
+            assert!(
+                answers
+                    .iter()
+                    .all(|a| matches!(a, Some(Ok(Outcome::Sent(_)))))
+            );
+            let calls = fake.calls();
+            let expected = Duration::from_secs(wait).max(GroupRate::DEFAULT.min_gap());
+            assert_eq!(
+                calls.iter().map(|c| text_of(&c.op)).collect::<Vec<_>>(),
+                ["a", "a", "b"]
+            );
+            assert!((expected..=expected + ms(1)).contains(&calls[1].at));
+            assert!(calls[2].at - calls[1].at >= GroupRate::DEFAULT.min_gap());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_429_at_the_minute_boundary_does_not_restore_a_burst() {
+        let fake = Fake::new(&[]);
+        let limits = Limits::for_group(GroupRate::new(12).unwrap());
+        let (worker, queue) = Scheduler::new(fake.clone(), limits);
+        let worker = tokio::spawn(worker.run());
+        for _ in 0..12 {
+            queue.submit(send(1, "ok")).await.await.unwrap().unwrap();
+        }
+        fake.flood.lock().unwrap().push_back(Duration::from_secs(1));
+        queue.submit(send(1, "retry")).await.await.unwrap().unwrap();
+        drop(queue);
+        worker.await.unwrap();
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 14);
+        assert_eq!(calls[12].at, Duration::from_secs(60));
+        assert_eq!(calls[13].at, Duration::from_secs(65));
     }
 
     /// TASK-064: an unshare's topic delete is a topic call that takes a
@@ -3601,7 +3822,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_permission_prompt_lets_the_held_lines_of_its_topic_go_first_at_once() {
         let fake = Fake::new(&[]);
-        run_timed(
+        run_bursty(
             &fake,
             vec![
                 (0, line(1, "a ✓")),
@@ -3626,7 +3847,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_prompt_of_another_topic_still_goes_before_waiting_lines() {
         let fake = Fake::new(&[]);
-        run_timed(
+        run_bursty(
             &fake,
             vec![(0, line(1, "a ✓")), (100, permission(2, "other"))],
         )
@@ -3640,7 +3861,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn lines_held_before_a_prompt_go_when_the_budget_allows_not_after_the_debounce() {
         let fake = Fake::new(&[]);
-        run_timed(
+        run_bursty(
             &fake,
             vec![
                 (0, send(9, "x")),
@@ -3663,7 +3884,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_waiting_line_holds_back_only_its_own_topic() {
         let fake = Fake::new(&[]);
-        run_timed(
+        run_bursty(
             &fake,
             vec![
                 (0, line(1, "a ✓")),
@@ -3682,7 +3903,7 @@ mod tests {
             ]
         );
         let fake = Fake::new(&[]);
-        run_timed(&fake, vec![(0, line(1, "a ✓")), (0, send(2, "other"))]).await;
+        run_bursty(&fake, vec![(0, line(1, "a ✓")), (0, send(2, "other"))]).await;
         assert_eq!(
             stream_times(&fake),
             [("other".to_owned(), ms(0)), ("a ✓".to_owned(), DEBOUNCE)]
@@ -3692,7 +3913,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_queued_after_the_lines_ends_their_wait() {
         let fake = Fake::new(&[]);
-        run_timed(
+        run_bursty(
             &fake,
             vec![
                 (0, line(1, "a ✓")),
@@ -3750,7 +3971,7 @@ mod tests {
             ));
             ops.push((0, send(i % 4, &format!("m{i}"))));
         }
-        let answers = run_timed(&fake, ops).await;
+        let answers = run_bursty(&fake, ops).await;
         assert!(answers.iter().all(|a| matches!(a, Some(Ok(_)))));
         let calls = fake.calls();
         assert_eq!(calls.len(), 160);
@@ -4041,7 +4262,7 @@ mod tests {
         ops.push((0, refresh(2, "r2")));
         ops.push((0, refresh(1, "old")));
         ops.push((100, edit(1, "⏹ confirm")));
-        let answers = run_timed(&fake, ops).await;
+        let answers = run_bursty(&fake, ops).await;
         let calls: Vec<(String, Duration)> = fake
             .calls()
             .iter()

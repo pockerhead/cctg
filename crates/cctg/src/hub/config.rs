@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use super::chat::PrivateChat;
+use super::scheduler::GroupRate;
 use crate::tls::{CERT_VAR, KEY_VAR};
 use crate::wire::{Secret, SecretError};
 
 pub const TOKEN_VAR: &str = "CCTG_BOT_TOKEN";
 pub const CHAT_VAR: &str = "CCTG_CHAT_ID";
+pub const GROUP_RATE_VAR: &str = "CCTG_GROUP_REQUESTS_PER_MINUTE";
 pub const ALLOWLIST_VAR: &str = "CCTG_ALLOWED_USER_IDS";
 /// Optional: hub state directory (the saved `getUpdates` offset); defaults to `.cctg`.
 pub const STATE_VAR: &str = "CCTG_STATE_DIR";
@@ -86,6 +88,8 @@ pub enum ConfigError {
          (the web client shows it without the 100 prefix)"
     )]
     ChatId,
+    #[error("{GROUP_RATE_VAR} must be an integer from 1 to 19")]
+    GroupRate,
     #[error("{ALLOWLIST_VAR} entry #{0} is not a numeric Telegram user id")]
     AllowlistEntry(usize),
     #[error("{ALLOWLIST_VAR} is empty; list the Telegram user ids allowed to talk to the hub")]
@@ -262,6 +266,7 @@ pub struct Config {
     pub token: BotToken,
     /// Supergroup id in the Bot API `-100...` form.
     pub chat_id: i64,
+    pub group_rate: GroupRate,
     pub allowlist: Allowlist,
     pub state_dir: PathBuf,
     /// `None` when `CCTG_HUB_SECRET` is unset; `cctg hub` refuses to start
@@ -385,6 +390,13 @@ impl Config {
             .and_then(|_| chat.parse::<i64>().ok())
             .ok_or(ConfigError::ChatId)?;
 
+        let group_rate = optional(GROUP_RATE_VAR).map_or(Ok(GroupRate::DEFAULT), |value| {
+            value
+                .parse()
+                .ok()
+                .and_then(GroupRate::new)
+                .ok_or(ConfigError::GroupRate)
+        })?;
         let allowlist = required(ALLOWLIST_VAR).map_err(|_| ConfigError::AllowlistEmpty)?;
         let allowlist = allowlist
             .split(',')
@@ -454,6 +466,7 @@ impl Config {
         Ok(Self {
             token: BotToken(token),
             chat_id,
+            group_rate,
             allowlist,
             state_dir,
             hub_secret,
@@ -672,6 +685,37 @@ mod tests {
         assert!(repeated.is_team() && repeated.contains(11));
         let one: Allowlist = [11, 11].into_iter().collect();
         assert!(!one.is_team());
+    }
+
+    #[test]
+    fn forum_request_ceiling_defaults_and_bounds() {
+        let parse = |value: Option<&str>| {
+            let mut pairs = vec![
+                (TOKEN_VAR, TOKEN),
+                (CHAT_VAR, "-1001"),
+                (ALLOWLIST_VAR, "1"),
+            ];
+            pairs.extend(value.map(|v| (GROUP_RATE_VAR, v)));
+            Config::from_vars(vars(&pairs)).map(|config| config.group_rate)
+        };
+        for (value, n) in [
+            (None, 18),
+            (Some("  "), 18),
+            (Some("1"), 1),
+            (Some("18"), 18),
+            (Some("19"), 19),
+        ] {
+            assert_eq!(parse(value).unwrap(), GroupRate::new(n).unwrap());
+        }
+        for value in ["0", "20", "-1", "1.5", "not-a-rate"] {
+            assert_eq!(parse(Some(value)).unwrap_err(), ConfigError::GroupRate);
+        }
+        assert!(
+            !parse(Some("not-a-rate"))
+                .unwrap_err()
+                .to_string()
+                .contains("not-a-rate")
+        );
     }
 
     /// TASK-081: members added at run time count in every clone at once;

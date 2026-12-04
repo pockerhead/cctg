@@ -1298,9 +1298,74 @@ mod tests {
         assert_eq!(seen[0], "GET /file/bot777:test-token/photos/f.jpg HTTP/1.1");
     }
 
+    // Record transport entries (not response times) and issue real HTTP to the
+    // loopback fake. The number of admissions must equal the wire count.
+    type MediaAttempts = Arc<Mutex<Vec<(&'static str, Instant)>>>;
+    struct MediaApi(BotApi, MediaAttempts);
+    impl crate::hub::scheduler::Transport for MediaApi {
+        async fn execute(&self, op: &crate::hub::scheduler::Op) -> crate::hub::scheduler::Delivery {
+            use crate::hub::scheduler::Op;
+            let kind = match op {
+                Op::SendPhoto { .. } => "photo",
+                Op::SendDocument { .. } => "document",
+                Op::SendAlbum { photos: true, .. } => "photos",
+                Op::SendAlbum { photos: false, .. } => "documents",
+                _ => panic!("expected a media attempt"),
+            };
+            self.1.lock().unwrap().push((kind, Instant::now()));
+            self.0.execute(op).await
+        }
+    }
+
+    const MEDIA_GAP: Duration = Duration::from_millis(40);
+
+    fn media_queue(
+        url: &str,
+    ) -> (
+        crate::hub::scheduler::Outbox,
+        tokio::task::JoinHandle<()>,
+        MediaAttempts,
+    ) {
+        use crate::hub::scheduler::{BucketConfig, Scheduler};
+        let attempts = MediaAttempts::default();
+        let api = Arc::new(MediaApi(test_api(url), attempts.clone()));
+        let (worker, queue) = Scheduler::new(
+            api,
+            BucketConfig {
+                min_gap: MEDIA_GAP,
+                capacity: 100,
+                ..BucketConfig::default()
+            },
+        );
+        (queue, tokio::spawn(worker.run()), attempts)
+    }
+
+    fn assert_media_admissions(attempts: &MediaAttempts, expected: &[&str]) {
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(
+            attempts.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            attempts
+                .windows(2)
+                .all(|pair| pair[1].1 - pair[0].1 >= MEDIA_GAP - Duration::from_millis(1))
+        );
+        assert!(attempts[2].1 - attempts[1].1 >= Duration::from_secs(1));
+    }
+
+    fn media_flood() -> Vec<u8> {
+        let body = br#"{"ok":false,"error_code":429,"parameters":{"retry_after":1},"description":"Too Many Requests"}"#;
+        http_answer(
+            "429 Too Many Requests",
+            &format!("content-length: {}\r\n", body.len()),
+            body,
+        )
+    }
+
     #[tokio::test]
     async fn only_a_refused_picture_goes_again_as_a_document() {
-        use crate::hub::scheduler::{Op, Transport};
+        use crate::hub::scheduler::Op;
         let json = |status, body: &str| {
             http_answer(
                 status,
@@ -1316,6 +1381,7 @@ mod tests {
         };
         let (url, seen) = fake_server(vec![
             refused("Bad Request: PHOTO_INVALID_DIMENSIONS"),
+            media_flood(),
             json(
                 "200 OK",
                 r#"{"ok":true,"result":{"message_id":5,"chat":{"id":-1001}}}"#,
@@ -1328,7 +1394,7 @@ mod tests {
             ),
         ])
         .await;
-        let api = test_api(&url);
+        let (queue, worker, attempts) = media_queue(&url);
         let op = Op::SendPhoto {
             chat: Chat::Group(GroupChat::of(-1001)),
             thread_id: Some(100),
@@ -1339,19 +1405,27 @@ mod tests {
             },
             notify: false,
         };
-        assert!(api.execute(&op).await.is_ok());
-        let gone = api.execute(&op).await.unwrap_err();
+        let first = queue.submit(op.clone()).await;
+        let next = queue.submit(op).await;
+        assert!(first.await.unwrap().is_ok());
+        let gone = next.await.unwrap().unwrap_err();
         assert!(
             matches!(&gone, ApiError::Telegram { code: 400, description } if description.contains("thread not found")),
             "{gone:?}"
         );
+        drop(queue);
+        worker.await.unwrap();
         let methods: Vec<String> = seen
             .lock()
             .unwrap()
             .iter()
             .map(|line| line.split(['/', ' ']).nth(3).unwrap_or_default().to_owned())
             .collect();
-        assert_eq!(methods, ["sendPhoto", "sendDocument", "sendPhoto"]);
+        assert_eq!(
+            methods,
+            ["sendPhoto", "sendDocument", "sendDocument", "sendPhoto"]
+        );
+        assert_media_admissions(&attempts, &["photo", "document", "document", "photo"]);
     }
 
     /// TASK-059: Telegram refuses a photo album as a whole; on any 400,
@@ -1360,7 +1434,7 @@ mod tests {
     /// again.
     #[tokio::test]
     async fn a_refused_photo_album_goes_again_as_documents() {
-        use crate::hub::scheduler::{Op, Outcome, Transport};
+        use crate::hub::scheduler::{Op, Outcome};
         let json = |status, body: &str| {
             http_answer(
                 status,
@@ -1377,6 +1451,7 @@ mod tests {
         };
         let (url, seen) = fake_server(vec![
             refused("Bad Request: IMAGE_PROCESS_FAILED"),
+            media_flood(),
             json("200 OK", album),
             // A group refusal that names no picture.
             refused("Bad Request: failed to send the media group"),
@@ -1390,7 +1465,7 @@ mod tests {
             json("200 OK", album),
         ])
         .await;
-        let api = test_api(&url);
+        let (queue, worker, attempts) = media_queue(&url);
         let items = vec![
             Document {
                 file_name: "a.png".into(),
@@ -1410,15 +1485,20 @@ mod tests {
             photos: true,
             notify: false,
         };
-        match api.execute(&photos).await {
+        let first = queue.submit(photos.clone()).await;
+        let next = queue.submit(photos.clone()).await;
+        match first.await.unwrap() {
             Ok(Outcome::Sent(message)) => assert_eq!(message.message_id, 7),
             other => panic!("{other:?}"),
         }
-        match api.execute(&photos).await {
+        match next.await.unwrap() {
             Ok(Outcome::Sent(message)) => assert_eq!(message.message_id, 7),
             other => panic!("any 400 falls back: {other:?}"),
         }
-        assert!(api.execute(&photos).await.is_err(), "not a 400");
+        assert!(
+            queue.submit(photos).await.await.unwrap().is_err(),
+            "not a 400"
+        );
         let documents = Op::SendAlbum {
             chat: Chat::Group(GroupChat::of(-1001)),
             thread_id: Some(100),
@@ -1426,14 +1506,28 @@ mod tests {
             photos: false,
             notify: false,
         };
-        assert!(api.execute(&documents).await.is_err());
+        assert!(queue.submit(documents).await.await.unwrap().is_err());
+        drop(queue);
+        worker.await.unwrap();
         let methods: Vec<String> = seen
             .lock()
             .unwrap()
             .iter()
             .map(|line| line.split(['/', ' ']).nth(3).unwrap_or_default().to_owned())
             .collect();
-        assert_eq!(methods, ["sendMediaGroup"; 6]);
+        assert_eq!(methods, ["sendMediaGroup"; 7]);
+        assert_media_admissions(
+            &attempts,
+            &[
+                "photos",
+                "documents",
+                "documents",
+                "photos",
+                "documents",
+                "photos",
+                "documents",
+            ],
+        );
     }
 
     #[tokio::test]
