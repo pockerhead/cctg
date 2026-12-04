@@ -1080,7 +1080,7 @@ fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
             }
         }
         "pre" => {
-            let code = inline(block.get("text"), depth, false);
+            let code = inline(block.get("text"), depth, InlineMode::Plain);
             let fence = "`".repeat(longest_run(&code, '`').max(2) + 1);
             format!("{fence}{}\n{code}\n{fence}", str_of(block, "language"))
         }
@@ -1235,10 +1235,13 @@ fn md_table(table: &Value, depth: usize) -> String {
         return caption;
     };
     let cell = |cell: Option<&Value>| {
-        cell.map(|cell| md_inline(cell.get("text"), depth))
-            .unwrap_or_default()
-            .replace(['\r', '\n'], " ")
-            .replace('|', "\\|")
+        inline(
+            cell.and_then(|cell| cell.get("text")),
+            depth,
+            InlineMode::TableCell,
+        )
+        .replace(['\r', '\n'], " ")
+        .replace('|', "\\|")
     };
     let line = |row: &[Value]| {
         let cells: Vec<String> = (0..width).map(|at| cell(row.get(at))).collect();
@@ -1294,32 +1297,46 @@ fn md_caption(block: &Value, depth: usize) -> String {
 
 /// Rich text as inline markdown.
 fn md_inline(text: Option<&Value>, depth: usize) -> String {
-    inline(text, depth, true)
+    inline(text, depth, InlineMode::Markdown)
 }
 
-fn inline(text: Option<&Value>, depth: usize, styled: bool) -> String {
+#[derive(Clone, Copy)]
+enum InlineMode {
+    Markdown,
+    TableCell,
+    Plain,
+}
+
+fn inline(text: Option<&Value>, depth: usize, mode: InlineMode) -> String {
     if depth > RICH_DEPTH {
         return String::new();
     }
+    let literal = |text: &str| match mode {
+        // The table parser strips the escape before each pipe first. The
+        // inline parser then needs two backslashes per literal one, except
+        // inside code spans, whose contents are rendered in Plain mode.
+        InlineMode::TableCell => text.replace('\\', "\\\\"),
+        _ => text.to_owned(),
+    };
     match text {
-        Some(Value::String(text)) => text.clone(),
+        Some(Value::String(text)) => literal(text),
         Some(Value::Array(parts)) => parts
             .iter()
-            .map(|part| inline(Some(part), depth + 1, styled))
+            .map(|part| inline(Some(part), depth + 1, mode))
             .collect(),
         Some(part @ Value::Object(_)) => {
             let inner = || {
                 inline(
                     part.get("text").or_else(|| part.get("expression")),
                     depth + 1,
-                    styled,
+                    mode,
                 )
             };
             match str_of(part, "type") {
                 "anchor" => String::new(),
-                "button" => inline(part["button"].get("text"), depth + 1, styled),
-                "custom_emoji" => str_of(part, "alternative_text").to_owned(),
-                _ if !styled => inner(),
+                "button" => inline(part["button"].get("text"), depth + 1, mode),
+                "custom_emoji" => literal(str_of(part, "alternative_text")),
+                _ if matches!(mode, InlineMode::Plain) => inner(),
                 "underline" => format!("<u>{}</u>", inner()),
                 "subscript" => format!("<sub>{}</sub>", inner()),
                 "superscript" => format!("<sup>{}</sup>", inner()),
@@ -1336,11 +1353,17 @@ fn inline(text: Option<&Value>, depth: usize, styled: bool) -> String {
                 "bold" => wrap("**", &inner()),
                 "italic" => wrap("*", &inner()),
                 "strikethrough" => wrap("~~", &inner()),
-                "code" => code_span(&inline(part.get("text"), depth + 1, false)),
-                "url" => match (inner(), str_of(part, "url")) {
-                    (inner, url) if inner.is_empty() || inner == url => url.to_owned(),
-                    (inner, url) => format!("[{inner}]({url})"),
-                },
+                "code" => code_span(&inline(part.get("text"), depth + 1, InlineMode::Plain)),
+                "url" => {
+                    let inner = inner();
+                    let url = str_of(part, "url");
+                    let label = literal(url);
+                    if inner.is_empty() || inner == label {
+                        label
+                    } else {
+                        format!("[{inner}]({url})")
+                    }
+                }
                 "mathematical_expression" => format!("${}$", str_of(part, "expression")),
                 _ if part.get("text").is_none() && part.get("expression").is_none() => {
                     "[неизвестный текст]".to_owned()
@@ -1905,6 +1928,30 @@ mod tests {
         let headings = json!({ "blocks": [{ "type": "heading", "text": " ", "size": 2 },
             { "type": "paragraph", "text": "x" }] });
         assert_eq!(rich_markdown(&headings).0, "x");
+    }
+
+    #[test]
+    fn rich_table_keeps_backslashes_and_pipes_in_text_and_code() {
+        let rich = json!({ "blocks": [{ "type": "table", "cells": [
+            [{ "text": r"A\|B", "is_header": true }, { "text": "C|D", "is_header": true }],
+            [{ "text": { "type": "bold", "text": [r"A\\", "|B"] } },
+             { "text": { "type": "code", "text": r"A\|B" } }],
+            [{ "text": { "type": "code", "text": "A|B" } },
+             { "text": { "type": "code", "text": r"A\`|B" } }]
+        ] }] });
+        let body = input(json!({ "rich_message": rich })).text.unwrap();
+        // The table parser consumes the escape for each pipe before parsing
+        // inline Markdown. Only normal text needs doubled backslashes.
+        assert_eq!(
+            body,
+            [
+                r"| A\\\|B | C\|D |",
+                "| --- | --- |",
+                r"| **A\\\\\|B** | `A\\|B` |",
+                r"| `A\|B` | `` A\`\|B `` |",
+            ]
+            .join("\n")
+        );
     }
 
     /// TASK-079 review: 15 nested lists with ten-digit item numbers around
