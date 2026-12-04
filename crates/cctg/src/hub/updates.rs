@@ -1073,7 +1073,8 @@ fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
     match kind {
         "heading" => {
             let size = block.get("size").and_then(Value::as_u64).unwrap_or(1);
-            match md_inline(block.get("text"), depth) {
+            let text = md_prose_with(|mode| inline(block.get("text"), depth, mode), true);
+            match text {
                 text if text.trim().is_empty() => String::new(),
                 text => format!("{} {text}", "#".repeat(size.clamp(1, 6) as usize)),
             }
@@ -1106,13 +1107,18 @@ fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
                 .join("\n")
         }
         "anchor" => String::new(),
-        "buttons" => block["buttons"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|button| md_inline(button.get("text"), depth))
-            .collect::<Vec<_>>()
-            .join(" · "),
+        "buttons" => md_prose_with(
+            |mode| {
+                block["buttons"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|button| inline(button.get("text"), depth, mode))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            },
+            false,
+        ),
         "photo" | "video" | "animation" | "audio" | "document" | "voice_note" | "map" => {
             let (file_kind, label) = match kind {
                 "photo" => (Some(FileKind::Photo), "фото"),
@@ -1125,6 +1131,8 @@ fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
             };
             let mut caption = md_caption(block, depth, md_inline);
             cap(&mut caption, RICH_TEXT_LIMIT);
+            // No literal line starts in the body: the caption and credit
+            // are folded into one line after the generated placeholder prefix.
             let line = caption_line(&caption);
             let mut marker = label.to_owned();
             if let Some(kind) = file_kind {
@@ -1181,14 +1189,20 @@ fn md_list(list: &Value, depth: usize, media: &mut RichMedia) -> String {
     let items = list.get("items").and_then(Value::as_array);
     let item = |item: &Value| {
         let label = str_of(item, "label");
-        let marker = match (item.get("value").and_then(Value::as_i64), label) {
+        let (marker, literal_label) = match (item.get("value").and_then(Value::as_i64), label) {
             (Some(value), _)
                 if label.is_empty() || label.trim_end_matches('.').parse::<i64>().is_ok() =>
             {
-                format!("{value}.")
+                (format!("{value}."), false)
             }
-            (_, "" | "•" | "-" | "*") => "-".to_owned(),
-            _ => label.to_owned(),
+            (_, "" | "•" | "-" | "*") => ("-".to_owned(), false),
+            (_, "+") => ("+".to_owned(), false),
+            _ => {
+                let ordered = label.strip_suffix(['.', ')']).is_some_and(|digits| {
+                    (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+                });
+                (label.to_owned(), !ordered)
+            }
         };
         let flag = |key| item.get(key).and_then(Value::as_bool).unwrap_or(false);
         let check = match (flag("has_checkbox"), flag("is_checked")) {
@@ -1200,6 +1214,11 @@ fn md_list(list: &Value, depth: usize, media: &mut RichMedia) -> String {
         let indent = " ".repeat(marker.chars().count().min(20) + 1);
         let mut lines = body.lines();
         let mut out = format!("{marker} {check}{}", lines.next().unwrap_or_default());
+        if literal_label {
+            // Look at the emitted line, but only escape punctuation from the
+            // custom label, not from already-rendered item content.
+            out = escape_prose(&out, &out, 0..marker.len()).unwrap_or(out);
+        }
         for line in lines {
             out.push('\n');
             if !line.is_empty() {
@@ -1298,28 +1317,50 @@ fn md_caption(block: &Value, depth: usize, render: fn(Option<&Value>, usize) -> 
 /// list bullet or a quote marker. Check assembled lines: a marker can span
 /// several adjacent literal fragments.
 fn md_prose(value: Option<&Value>, depth: usize) -> String {
-    let text = md_inline(value, depth);
+    md_prose_with(|mode| inline(value, depth, mode), false)
+}
+
+fn md_prose_with(render: impl Fn(InlineMode) -> String, skip_first_line: bool) -> String {
+    let text = render(InlineMode::Markdown);
+    // A heading's first line follows its generated ATX prefix. Continuation
+    // lines, unlike that title, stand on their own.
+    let start = if skip_first_line {
+        text.find(['\r', '\n']).map_or(text.len(), |at| at + 1)
+    } else {
+        0
+    };
     // Inline code can contain line breaks, and inline emphasis generates
     // stars. Mask those bytes when finding escapes, not in the output.
     let masked;
     let source = if text.contains(['`', '*']) {
-        if !text
+        if !text[start..]
             .split(['\r', '\n'])
             .any(|line| block_escape_at(line).is_some())
         {
             return text;
         }
-        masked = inline(value, depth, InlineMode::BlockMask);
+        masked = render(InlineMode::BlockMask);
         &masked
     } else {
         &text
     };
-    let mut offset = 0;
+    escape_prose(&text, source, start..text.len()).unwrap_or(text)
+}
+
+/// Escape block punctuation only in `literal`, using an offset-preserving
+/// mask when the source includes generated inline syntax.
+fn escape_prose(text: &str, source: &str, literal: std::ops::Range<usize>) -> Option<String> {
+    let mut offset = literal.start;
     let mut from = 0;
     let mut escaped = String::new();
-    for line in source.split_inclusive(['\r', '\n']) {
-        if let Some(at) = block_escape_at(line) {
-            let at = offset + at;
+    for line in source[offset..].split_inclusive(['\r', '\n']) {
+        if offset >= literal.end {
+            break;
+        }
+        if let Some(at) = block_escape_at(line)
+            .map(|at| offset + at)
+            .filter(|&at| at < literal.end)
+        {
             if escaped.is_empty() {
                 escaped.reserve(text.len() + 1);
             }
@@ -1330,10 +1371,10 @@ fn md_prose(value: Option<&Value>, depth: usize) -> String {
         offset += line.len();
     }
     if escaped.is_empty() {
-        return text;
+        return None;
     }
     escaped.push_str(&text[from..]);
-    escaped
+    Some(escaped)
 }
 
 /// Byte offset of the punctuation that would introduce a GFM block.
@@ -2053,6 +2094,152 @@ mod tests {
         );
     }
 
+    #[test]
+    fn literal_line_starts_across_rich_block_arms() {
+        let child = json!({"type":"paragraph", "text":"---"});
+        let caption = json!({"text":"---", "credit":"---"});
+        let mut cases = vec![
+            (
+                json!({"type":"buttons", "buttons":[{"text":"---", "url":"https://example.com"}]}),
+                r"\---",
+            ),
+            (
+                json!({"type":"buttons", "buttons":[{"text":"Open"}, {"text":"---\n---"}]}),
+                "Open · ---\n\\---",
+            ),
+            (
+                json!({"type":"heading", "size":2, "text":"---\n---"}),
+                "## ---\n\\---",
+            ),
+            (
+                json!({"type":"list", "items":[{"label":"---", "blocks":[]}]}),
+                "\\--- ",
+            ),
+            (
+                json!({"type":"list", "items":[{"label":"1)", "blocks":[child]}]}),
+                r"1) \---",
+            ),
+            (json!({"type":"paragraph", "text":"---"}), r"\---"),
+            (json!({"type":"footer", "text":"---"}), r"\---"),
+            (json!({"type":"thinking", "text":"---"}), r"\---"),
+            (
+                json!({"type":"details", "summary":"---", "blocks":[child]}),
+                "\\---\n\n\\---",
+            ),
+            (json!({"type":"collage", "caption":caption}), "\\---\n\\---"),
+            (
+                json!({"type":"slideshow", "caption":caption}),
+                "\\---\n\\---",
+            ),
+            (
+                json!({"type":"table", "cells":[[{"text":"---", "is_header":true}]], "caption":"---"}),
+                "| --- |\n| --- |\n\n\\---",
+            ),
+            (
+                json!({"type":"blockquote", "blocks":[child], "credit":"---"}),
+                "> \\---\n>\n> \\---",
+            ),
+            (
+                json!({"type":"expandable_blockquote", "blocks":[child], "credit":"---"}),
+                "> \\---\n>\n> \\---",
+            ),
+            (
+                json!({"type":"expandable_blockquote", "text":"---"}),
+                r"> \---",
+            ),
+            (
+                json!({"type":"pullquote", "text":"---", "credit":"---"}),
+                "> \\---\n>\n> \\---",
+            ),
+            (
+                json!({"type":"future", "expression":"---", "summary":"---", "caption":caption}),
+                "\\---\n\n\\---\n\n\\---\n\\---",
+            ),
+            // Fences protect their content; divider and anchor have no visible literal field.
+            (json!({"type":"pre", "text":"---"}), "```\n---\n```"),
+            (
+                json!({"type":"mathematical_expression", "expression":"---"}),
+                "```math\n---\n```",
+            ),
+            (json!({"type":"divider", "text":"---"}), "---"),
+            (json!({"type":"anchor", "name":"---"}), ""),
+        ];
+        // Both caption lines are folded inside the generated placeholder.
+        cases.extend([
+            (
+                json!({"type":"photo", "caption":caption}),
+                "[фото — файл недоступен: --- ---]",
+            ),
+            (
+                json!({"type":"video", "caption":caption}),
+                "[видео — файл недоступен: --- ---]",
+            ),
+            (
+                json!({"type":"animation", "caption":caption}),
+                "[анимация — файл недоступен: --- ---]",
+            ),
+            (
+                json!({"type":"audio", "caption":caption}),
+                "[аудио — файл недоступен: --- ---]",
+            ),
+            (
+                json!({"type":"document", "caption":caption}),
+                "[документ — файл недоступен: --- ---]",
+            ),
+            (
+                json!({"type":"voice_note", "caption":caption}),
+                "[голосовое — файл недоступен: --- ---]",
+            ),
+            (json!({"type":"map", "caption":caption}), "[карта: --- ---]"),
+        ]);
+
+        // The input is open-ended, so Rust cannot enforce exhaustiveness. Check
+        // the fixture kinds against the explicit string patterns in md_block's
+        // rustfmt-formatted match: a new arm must have a literal regression case.
+        let source = include_str!("updates.rs").replace("\r\n", "\n");
+        let (_, md_block) = source.split_once("\nfn md_block(").unwrap();
+        let (_, arms) = md_block.split_once("\n    match kind {\n").unwrap();
+        let (arms, _) = arms.split_once("\n    }\n}").unwrap();
+        let covered: std::collections::BTreeSet<_> = cases
+            .iter()
+            .map(|(block, _)| str_of(block, "type"))
+            .collect();
+        for line in arms
+            .lines()
+            .filter_map(|line| line.strip_prefix("        "))
+        {
+            if line.starts_with('"') || line.trim_start().starts_with("| \"") {
+                let pattern = line.split("=>").next().unwrap();
+                for kind in pattern.split('"').skip(1).step_by(2) {
+                    assert!(
+                        covered.contains(kind),
+                        "missing literal regression case for {kind}"
+                    );
+                }
+            } else if line.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                assert!(
+                    line.starts_with("_ =>"),
+                    "unrecognized md_block arm: {line}"
+                );
+            }
+        }
+
+        let mut failures = Vec::new();
+        for (block, expected) in cases {
+            let kind = str_of(&block, "type").to_owned();
+            let body = rich_markdown(&json!({"blocks":[block]})).0;
+            if body != expected {
+                failures.push(format!("{kind}: expected {expected:?}, got {body:?}"));
+            }
+            if !matches!(kind.as_str(), "pre" | "mathematical_expression" | "divider")
+                && body.lines().any(|line| line.trim() == "---")
+            {
+                failures.push(format!("{kind}: bare thematic-break line in {body:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     const LITERAL_BLOCK_LINES: [(&str, &str); 16] = [
         ("# one", r"\# one"),
         ("## two", r"\## two"),
@@ -2131,6 +2318,8 @@ mod tests {
         blocks.extend([
             json!({"type":"heading", "size":2, "text":"Real heading"}),
             json!({"type":"divider"}),
+            json!({"type":"buttons", "buttons":[{"text":"---", "url":"https://example.com"}]}),
+            json!({"type":"buttons", "buttons":[{"text":"Open"}, {"text":"---"}]}),
             json!({"type":"paragraph", "text":{"type":"code", "text":"before\n2. after"}}),
         ]);
         let body = routed_rich_body(json!(blocks));
@@ -2158,6 +2347,10 @@ mod tests {
             "{html}"
         );
         assert_eq!(html.matches("<hr />").count(), 1, "{html}");
+        // The paragraph and the standalone button each keep their own text.
+        assert_eq!(html.matches("<p>---</p>").count(), 2, "{html}");
+        assert!(html.contains("<p>Open · ---</p>"), "{html}");
+        assert!(!html.contains("https://example.com"), "{html}");
         assert!(html.contains("<code>before 2. after</code>"), "{html}");
     }
 
