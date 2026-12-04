@@ -2925,6 +2925,68 @@ mod tests {
         assert_eq!(text.shown(), ("💤 Ждёт вас".to_owned(), keyboard));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_unsent_status_crosses_a_flood_pause_once_with_its_latest_buttons() {
+        let fake = Fake::new(&[30]);
+        let (scheduler, outbox) = Scheduler::new(fake.clone(), Limits::default());
+        let answer = outbox.submit(send(1, "answer")).await;
+        let running = tokio::spawn(scheduler.run());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(texts(&fake), ["answer"]);
+        let (op, live) = status(2, "initial");
+        let status = outbox.submit_status(op, live.clone()).await;
+        let file = outbox
+            .submit(Op::SendDocument {
+                chat: Chat::GROUP,
+                thread_id: Some(1),
+                notify: false,
+                document: Document {
+                    file_name: "file.txt".into(),
+                    bytes: vec![1],
+                    caption: None,
+                },
+            })
+            .await;
+        let line = outbox.submit(stream_op(1, "line", false)).await;
+        let prompt = outbox.submit(permission(3, "prompt")).await;
+        for label in ["middle", "latest"] {
+            live.set(
+                label.into(),
+                serde_json::json!({"inline_keyboard":[[{"text":label}]]}),
+            );
+            tokio::time::sleep(Duration::from_secs(14)).await;
+        }
+        assert_eq!(
+            texts(&fake),
+            ["answer"],
+            "nothing else attempted during retry_after"
+        );
+        drop(outbox);
+        running.await.unwrap();
+        for ack in [answer, status, file, line, prompt] {
+            assert!(matches!(ack.await, Ok(Ok(Outcome::Sent(_)))));
+        }
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[1..].iter().all(|c| c.at >= Duration::from_secs(30)));
+        assert_eq!(
+            calls.iter().filter(|c| text_of(&c.op) == "answer").count(),
+            2
+        );
+        assert!(calls.iter().any(|c| matches!(&c.op, Op::Send {thread_id: Some(2), text, reply_markup: Some(keys), ..} if text == "latest" && keys["inline_keyboard"][0][0]["text"] == "latest")));
+        assert!(calls.iter().any(|c| text_of(&c.op) == "file.txt"));
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(&c.op, Op::Stream {text, ..} if text == "line"))
+        );
+        assert!(
+            calls.iter().any(
+                |c| matches!(&c.op, Op::Send {permission: true, text, ..} if text == "prompt")
+            )
+        );
+    }
+
     /// TASK-062: a status message that got a 429 does not go again ahead of
     /// a prompt of its topic that came while it was out.
     #[tokio::test(start_paused = true)]

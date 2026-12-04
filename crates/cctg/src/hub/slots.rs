@@ -437,7 +437,7 @@ use super::registry::{
     cut, share_line,
 };
 use super::roster;
-use super::scheduler::{Delivery, LiveText, Op, Outbox, Outcome, Rich};
+use super::scheduler::{DEBOUNCE, Delivery, LiveText, Op, Outbox, Outcome, Rich};
 use super::status::{self, Activity, Buttons, Press, ShareButton};
 use super::stream::{self, Format, Held, Live, MirrorOp, Open, Step};
 use super::subagents::{
@@ -1395,6 +1395,9 @@ struct Shown {
     /// No move before this (`Options::status_every` after the last new
     /// status message went in, TASK-068).
     move_at: Option<Instant>,
+    /// A burial opens one short window for this status id. Further posts
+    /// do not extend it; after it expires only unsettled work holds the move.
+    buried_move: Option<(MessageKey, Instant)>,
     /// A first ⏹ press of this session waits for its second until then.
     confirm: Option<(String, Instant)>,
     /// A first unshare press waits for its second until then (TASK-064).
@@ -2430,6 +2433,8 @@ pub struct Slots {
     compacted: HashMap<String, String>,
     /// Status messages by slot.
     shown: HashMap<SlotId, Shown>,
+    /// Earliest ordinary move that was waiting only for its window at pump time.
+    move_wake: Option<Instant>,
     /// The bottom of each topic the hub posts into (TASK-062).
     bottoms: HashMap<Place, Bottom>,
     /// Keys agents were asked to press, by key id.
@@ -2728,6 +2733,7 @@ impl Slots {
             compactions: HashMap::new(),
             compacted: HashMap::new(),
             shown: HashMap::new(),
+            move_wake: None,
             bottoms: HashMap::new(),
             key_asks: HashMap::new(),
             front_fetches: HashMap::new(),
@@ -3181,7 +3187,7 @@ impl Slots {
             })
             .flatten()
             .filter(|at| *at > now);
-        let deadline = status.fold(deadline, Instant::min);
+        let deadline = status.chain(self.move_wake).fold(deadline, Instant::min);
         let deadline = self
             .compaction_deadlines(now)
             .into_iter()
@@ -12523,6 +12529,7 @@ impl Slots {
     /// of its topic that comes while a new one waits drops it: it is planned
     /// again below the prompt (TASK-062).
     fn pump_status(&mut self) {
+        self.move_wake = None;
         let Some(every) = self.options.status_every else {
             return;
         };
@@ -12533,13 +12540,15 @@ impl Slots {
         for index in 0..self.registry.slots.len() {
             let slot = SlotId(index);
             let entry = &self.registry.slots[index];
-            let (Some(view), Some(session)) = (
-                self.registry.primary_view(slot),
+            let (Some((view, place)), Some(session)) = (
+                self.registry
+                    .primary_view(slot)
+                    .and_then(|view| view.place().map(|place| (view, place))),
                 entry.current_session.clone(),
             ) else {
-                continue;
-            };
-            let Some(place) = view.place() else {
+                if let Some(shown) = self.shown.get_mut(&slot) {
+                    shown.buried_move = None;
+                }
                 continue;
             };
             let status = view.status;
@@ -12581,10 +12590,6 @@ impl Slots {
                     content.set(text.clone(), mirrored.clone());
                 }
             }
-            // Only a ⏹ edit goes next to a call in flight.
-            if in_flight > 1 || (in_flight == 1 && !urgent) {
-                continue;
-            }
             let bottom = self.bottoms.get(&place);
             let posting = bottom.is_some_and(|bottom| bottom.posting > 0);
             let absorbing = bottom.is_some_and(|bottom| bottom.absorbing.is_some());
@@ -12600,10 +12605,22 @@ impl Slots {
                     bottom.is_some_and(|bottom| bottom.buries(status.message_id))
                 }
             });
-            let (text, keyboard) = self.status_view(slot, &session, now);
             let shown = self.shown.entry(slot).or_default();
+            if let Some(key) = message.filter(|_| buried && status.is_some_and(|s| !s.pinned)) {
+                if shown.buried_move.is_none_or(|(old, _)| old != key) {
+                    let window = now + every.min(DEBOUNCE);
+                    shown.buried_move = Some((key, window.max(shown.move_at.unwrap_or(window))));
+                }
+            } else if shown.sending.is_none() {
+                shown.buried_move = None;
+            }
+            // Only a ⏹ edit goes next to a call in flight.
+            if in_flight > 1 || (in_flight == 1 && !urgent) {
+                continue;
+            }
+            let (text, keyboard) = self.status_view(slot, &session, now);
+            let shown = self.shown.get_mut(&slot).expect("entered above");
             let paced = shown.next_at.is_some_and(|at| now < at);
-            let moved = shown.move_at.is_some_and(|at| now < at);
             // A new message lands below what is on its way into the topic,
             // and below the separator.
             let settled = in_flight == 0
@@ -12611,6 +12628,12 @@ impl Slots {
                 && !posting
                 && !absorbing
                 && shown.retry_at.is_none_or(|at| now >= at);
+            let window = shown.buried_move.filter(|(key, _)| Some(*key) == message);
+            let moved =
+                shown.move_at.is_some_and(|at| now < at) || window.is_some_and(|(_, at)| now < at);
+            if settled && let Some((_, at)) = window.filter(|(_, at)| now < *at) {
+                self.move_wake = Some(self.move_wake.map_or(at, |wake| wake.min(at)));
+            }
             let job = match (status, message) {
                 (Some(old), Some(message)) if old.pinned && !live => {
                     if in_flight > 0 {
@@ -12846,6 +12869,7 @@ impl Slots {
                 shown.shows(text, keyboard, now);
                 shown.next_at = Some(now + every);
                 shown.move_at = Some(now + every);
+                shown.buried_move = None;
                 shown.retry_at = None;
                 shown.send_warned = false;
                 if let Some(view) = self
@@ -13375,7 +13399,10 @@ impl Slots {
             if !matches!(work, Work::Stream { .. } | Work::Status { .. }) {
                 self.close_turn_message(place);
             }
-            self.below_mirror_status(place);
+            self.below_mirror_status(
+                place,
+                matches!(work, Work::Topic(TopicJob::Separator { .. })),
+            );
         }
         let mut twins = self.twin_calls(&work, &op);
         if let Some(old) = again {
@@ -13407,7 +13434,7 @@ impl Slots {
     /// Something of the hub or a user came into mirror topic `place`, below
     /// the twin of the status message (TASK-063): the status moves in every
     /// view, and nothing more goes into the turn message.
-    fn below_mirror_status(&mut self, place: Place) {
+    fn below_mirror_status(&mut self, place: Place, separator: bool) {
         let Some(slot) = self.registry.slot_by_topic(place) else {
             return;
         };
@@ -13418,7 +13445,20 @@ impl Slots {
         else {
             return;
         };
-        self.bottoms.entry(primary).or_default().foreign = true;
+        // The first separator of an empty mirror buries no status. Let the
+        // missing-copy repair post below it after its ACK. A status already
+        // shown or on its way still moves with the primary as before.
+        let empty_mirror = separator
+            && self.bottoms.get(&place).is_some_and(|b| b.posting == 1)
+            && self.shown.get(&slot).is_none_or(|s| s.sending.is_none())
+            && self
+                .registry
+                .primary_view(slot)
+                .and_then(|v| v.status_message())
+                .is_some_and(|key| !self.mirror.knows(key, place.chat));
+        if !empty_mirror {
+            self.bottoms.entry(primary).or_default().foreign = true;
+        }
         self.close_turn_message(place);
     }
 
@@ -16888,7 +16928,6 @@ impl Slots {
             {
                 self.primary_moved(slot, old);
             }
-            self.sync_mirror_status(slot);
         }
         // TASK-078: the turn stream of a topic that is no mirror any more
         // is fed no more. While its slot still shows there (the primary
@@ -16948,6 +16987,7 @@ impl Slots {
         }
         if let Some(shown) = self.shown.get_mut(&slot) {
             shown.content = None;
+            shown.buried_move = None;
             // What is still on its way into the old view goes like a twin
             // there: without the share button of the private view (TASK-064).
             if !old.chat.is_private() {
@@ -16965,22 +17005,42 @@ impl Slots {
     /// The mirror views of `slot` keep the twin of its status message
     /// (`registry.json` keeps it across a restart). A mirror topic that has
     /// no twin of it at all (made after it, or its twin was dropped) gets
-    /// one: the status message moves in every view.
+    /// one without moving the status in the views that already have it.
     fn sync_mirror_status(&mut self, slot: SlotId) {
         let Some(primary) = self.registry.primary_view(slot) else {
             return;
         };
         let (primary_chat, status) = (primary.chat, primary.status_message());
-        let place = primary.place();
-        // Only a mirror whose chat has room for a twin (TASK-069).
-        let untwinned = status.is_some_and(|status| {
-            self.registry.mirrors(slot).iter().any(|mirror| {
-                !self.mirror.knows(status, mirror.chat)
-                    && self.twin_posts_in(mirror.chat) < MAX_TWIN_POSTS
-            })
-        });
-        if untwinned && let Some(place) = place {
-            self.bottoms.entry(place).or_default().foreign = true;
+        if self.options.status_every.is_some()
+            && let (Some(key), Some(place)) = (status, primary.place())
+            && primary.status.is_some_and(|s| !s.pinned)
+            && primary.pending_separator.is_none()
+            && self
+                .shown
+                .get(&slot)
+                .is_none_or(|s| s.sending.is_none() && !s.migrating)
+            && self
+                .bottoms
+                .get(&place)
+                .is_none_or(|b| b.posting == 0 && b.absorbing.is_none() && !b.buries(key.id))
+            && let Some(session) = self.registry.slots[slot.0].current_session.clone()
+        {
+            let missing: Vec<_> = self.registry.slots[slot.0]
+                .views
+                .iter()
+                .filter(|v| {
+                    v.chat != primary_chat
+                        && self.registry.usable(v.chat)
+                        && v.pending_separator.is_none()
+                        && !self.mirror.knows(key, v.chat)
+                        && self.twin_posts_in(v.chat) < MAX_TWIN_POSTS
+                })
+                .filter_map(|v| v.place())
+                .filter(|to| self.bottoms.get(to).is_none_or(|b| b.posting == 0))
+                .collect();
+            for to in missing {
+                self.mirror_status(slot, &session, key, to, false, true);
+            }
         }
         // A closed private chat's view keeps its own (stale) status message.
         let twins: Vec<(Chat, Option<StatusMessage>)> = self.registry.slots[slot.0]
@@ -17615,6 +17675,10 @@ impl Slots {
         self.warn_outdated();
         self.pump_updates();
         self.pump_status();
+        // After stream and status work: never repair an id being replaced.
+        for index in 0..self.registry.slots.len() {
+            self.sync_mirror_status(SlotId(index));
+        }
         if self.mirror.take_changed() {
             self.registry.twins = self.mirror.lasting();
             self.registry.dirty = true;
@@ -34170,11 +34234,177 @@ again"
             "the other slot moves next: {next:?}"
         );
     }
+    #[tokio::test(start_paused = true)]
+    async fn two_burials_share_one_window_but_a_later_burial_opens_another() {
+        let dir = TempDir::new("slots-burial-window");
+        let (mut slots, _) = keyed_slots(
+            &dir,
+            Options {
+                status_every: Some(STATUS_EVERY),
+                ..status_options()
+            },
+        );
+        let slot = SlotId(0);
+        let place = slots.registry.place(slot).unwrap();
+        slots.registry.slots[0].views[0].status = Some(StatusMessage {
+            message_id: 500,
+            pinned: false,
+        });
+        slots.registry.slots[0].views[0].pending_separator = None;
+        let mut work = capture_dispatch(&mut slots);
+        let now = Instant::now();
+        slots.pump_status();
+        let [
+            (
+                Work::Status { job, .. },
+                Op::Edit {
+                    message_id: 500, ..
+                },
+            ),
+        ] = <[_; 1]>::try_from(all_work(&mut work)).unwrap()
+        else {
+            panic!("a changed bottom status needs one edit")
+        };
+        slots.on_status_done(slot, job, Some(Ok(Outcome::Done)));
+        slots.pump_status();
+        assert!(all_work(&mut work).is_empty());
+        slots.bottoms.entry(place).or_default().last = 501;
+        slots.pump_status();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        slots.bottoms.entry(place).or_default().last = 502;
+        slots.pump_status();
+        assert!(all_work(&mut work).is_empty());
+        assert_eq!(slots.move_wake, Some(now + DEBOUNCE));
+        assert!(slots.next_deadline() <= now + DEBOUNCE);
+        tokio::time::advance(DEBOUNCE - Duration::from_secs(1)).await;
+        slots.pump_status();
+        let [(Work::Status { job, .. }, Op::Send { .. })] =
+            <[_; 1]>::try_from(all_work(&mut work)).unwrap()
+        else {
+            panic!("expected one replacement")
+        };
+        slots.pump_status();
+        assert!(
+            all_work(&mut work).is_empty(),
+            "no retire until acknowledged"
+        );
+        slots.on_done(Done::Posted {
+            place,
+            message_id: Some(503),
+        });
+        slots.on_status_done(
+            slot,
+            job,
+            Some(Ok(Outcome::Sent(Message {
+                message_id: 503,
+                ..Message::default()
+            }))),
+        );
+        assert!(matches!(
+            all_work(&mut work).as_slice(),
+            [(
+                _,
+                Op::Delete {
+                    message_id: 500,
+                    ..
+                }
+            )]
+        ));
+        tokio::time::advance(STATUS_EVERY).await;
+        slots.pump_status();
+        assert!(all_work(&mut work).is_empty(), "idle tick");
+        slots.bottoms.entry(place).or_default().last = 504;
+        slots.pump_status();
+        assert!(all_work(&mut work).is_empty());
+        tokio::time::advance(DEBOUNCE).await;
+        slots.pump_status();
+        assert!(
+            matches!(all_work(&mut work).as_slice(), [(Work::Status {job: StatusJob::Replace {old, ..}, ..}, _)] if old.id == 503)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unsettled_burial_allows_a_stop_edit_and_waits_out_a_failed_move() {
+        let dir = TempDir::new("slots-unsettled-burial");
+        let (mut slots, _agent) = keyed_slots(&dir, status_options());
+        let mut work = capture_dispatch(&mut slots);
+        let slot = SlotId(0);
+        let place = slots.registry.place(slot).unwrap();
+        let key = MessageKey::new(place.chat, 500);
+        slots.registry.slots[0].views[0].pending_separator = None;
+        slots.registry.slots[0].views[0].status = Some(StatusMessage {
+            message_id: key.id,
+            pinned: false,
+        });
+        slots.on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+        slots.shown.entry(slot).or_default().content =
+            Some(slots.status_view(slot, A, Instant::now()));
+        slots.bottoms.insert(
+            place,
+            Bottom {
+                posting: 1,
+                last: 501,
+                ..Bottom::default()
+            },
+        );
+        slots.pump_status();
+        tokio::time::advance(DEBOUNCE).await;
+        slots.pump_status();
+        assert!(all_work(&mut work).is_empty());
+        assert!(slots.move_wake.is_none());
+        assert_eq!(
+            slots.press_status(Some(key), Press::Stop),
+            status::ANSWER_CONFIRM
+        );
+        slots.pump_status();
+        let [
+            (
+                Work::Status { job, .. },
+                Op::Edit {
+                    background: false, ..
+                },
+            ),
+        ] = <[_; 1]>::try_from(all_work(&mut work)).unwrap()
+        else {
+            panic!("expected a foreground edit during a long wait")
+        };
+        slots.on_status_done(slot, job, Some(Ok(Outcome::Done)));
+        slots.on_done(Done::Posted {
+            place,
+            message_id: Some(502),
+        });
+        slots.pump_status();
+        let [(Work::Status { job, .. }, Op::Send { .. })] =
+            <[_; 1]>::try_from(all_work(&mut work)).unwrap()
+        else {
+            panic!("expected a single replacement when settled")
+        };
+        slots.on_done(Done::Posted {
+            place,
+            message_id: None,
+        });
+        slots.on_status_done(slot, job, None);
+        slots.pump_status();
+        assert!(
+            all_work(&mut work).is_empty(),
+            "no deletion or immediate retry"
+        );
+        assert_eq!(
+            slots.registry.primary_view(slot).unwrap().status_message(),
+            Some(key)
+        );
+        tokio::time::advance(slots.options.retry_every).await;
+        slots.pump_status();
+        assert!(
+            matches!(all_work(&mut work).as_slice(), [(Work::Status {job: StatusJob::Replace {old, ..}, ..}, _)] if *old == key)
+        );
+    }
+
     /// A status message's move never holds a permission prompt (or question)
     /// of its topic back (TASK-062 soak): the scheduler drops the move still
     /// queued when the prompt comes, and the move is planned again once the
     /// prompt went, below it. It goes with the status of when it goes.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_status_move_a_prompt_superseded_goes_again_below_the_prompt() {
         let dir = TempDir::new("slots-rolling-superseded");
         let (_fake, mut slots) = live_slots(&dir, status_options());
@@ -34191,6 +34421,9 @@ again"
         // A message came below the status message.
         slots.bottoms.entry(place).or_default().last = 501;
         let mut work = capture_dispatch(&mut slots);
+        slots.pump();
+        assert!(status_work(&mut work).is_empty());
+        tokio::time::advance(slots.options.status_every.unwrap()).await;
         slots.pump();
         let mut handed = status_work(&mut work);
         assert_eq!(handed.len(), 1, "{handed:?}");
@@ -34289,7 +34522,7 @@ again"
     /// the topic; `claude --resume` of the same session posts no separator.
     /// It takes no turn content: the first content goes below it, and it
     /// moves there.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_old_status_message_unpinned_in_place_takes_no_turn_content_after_a_resume() {
         let dir = TempDir::new("slots-rolling-unpinned-resume");
         let (_fake, mut slots) = live_slots(&dir, status_options());
@@ -34337,6 +34570,9 @@ again"
             place,
             message_id: Some(501),
         });
+        slots.pump();
+        assert!(status_work(&mut work).is_empty());
+        tokio::time::advance(slots.options.status_every.unwrap()).await;
         slots.pump();
         let handed = status_work(&mut work);
         assert!(
@@ -34662,7 +34898,7 @@ again"
     /// Two prompts in a row in one topic (TASK-062 code review): each drops
     /// the status move queued before it, and the status message ends up
     /// below the second.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn two_prompts_in_a_row_leave_the_status_message_below_the_second() {
         let dir = TempDir::new("slots-rolling-two-prompts");
         let (_fake, mut slots) = live_slots(&dir, status_options());
@@ -34691,6 +34927,9 @@ again"
             }
             moves
         };
+        slots.pump();
+        assert!(status_work(&mut work).is_empty());
+        tokio::time::advance(slots.options.status_every.unwrap()).await;
         for (prompt, posted) in [("first", 502), ("second", 503)] {
             slots.pump();
             let mut moves = answer_edits(&mut slots, status_work(&mut work));
@@ -39623,6 +39862,121 @@ again"
             "{handed:#?}"
         );
         assert!(!slots.mirror.knows(MessageKey::new(owner, 900), Chat::GROUP));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_mirror_status_only_posts_to_the_ready_missing_view() {
+        for accepted in [true, false] {
+            let dir = TempDir::new("slots-one-missing-status");
+            let (mut slots, mut work) = shared_streaming(&dir, private_brief(), true);
+            let slot = SlotId(0);
+            let key = MessageKey::new(private_owner(), 900);
+            slots
+                .registry
+                .join_group(GroupChat::of(B_ID), None, true, true);
+            slots.registry.share(slot, group_b(), "separator".into());
+            slots
+                .registry
+                .topic_created(slot, group_b(), 200, "b", None);
+            // The primary already shows its multi-group keyboard.
+            let now = Instant::now();
+            slots.shown.entry(slot).or_default().content = Some(slots.status_view(slot, A, now));
+            slots.sync_mirror_status(slot);
+            assert!(all_work(&mut work).is_empty(), "separator still pending");
+            let separator = slots
+                .registry
+                .topic_work(&slots.options.icons, false)
+                .into_iter()
+                .find(|j| matches!(j, TopicJob::Separator {chat, ..} if *chat == group_b()))
+                .unwrap();
+            let op = topic_op(&separator);
+            slots.hand_off(Work::Topic(separator), op);
+            slots.sync_mirror_status(slot);
+            let [(Work::Topic(separator), _)] = <[_; 1]>::try_from(all_work(&mut work)).unwrap()
+            else {
+                panic!("expected only the separator")
+            };
+            slots.on_done(Done::Posted {
+                place: b_200(),
+                message_id: Some(975),
+            });
+            slots.on_done(Done::Topic {
+                job: separator,
+                delivery: Some(Ok(Outcome::Sent(Message {
+                    message_id: 975,
+                    ..Message::default()
+                }))),
+            });
+            slots.twin_posts.insert(group_b(), MAX_TWIN_POSTS);
+            slots.sync_mirror_status(slot);
+            assert!(all_work(&mut work).is_empty(), "mirror at capacity");
+            slots.twin_posts.remove(&group_b());
+            slots.sync_mirror_status(slot);
+            slots.sync_mirror_status(slot);
+            slots.pump_status();
+            let [
+                (
+                    Work::Twin {
+                        id: Some(id),
+                        place,
+                        ..
+                    },
+                    Op::Send {
+                        chat,
+                        thread_id: Some(200),
+                        ..
+                    },
+                ),
+            ] = <[_; 1]>::try_from(all_work(&mut work)).unwrap()
+            else {
+                panic!("expected only one new mirror copy")
+            };
+            assert_eq!(chat, group_b());
+            slots.on_twin_done(
+                Some(id),
+                place,
+                None,
+                accepted.then(|| {
+                    Ok(Outcome::Sent(Message {
+                        message_id: 980,
+                        ..Message::default()
+                    }))
+                }),
+            );
+            slots.sync_mirror_status(slot);
+            slots.pump_status();
+            assert!(all_work(&mut work).is_empty(), "no redraw or retry loop");
+            assert_eq!(
+                slots.registry.primary_view(slot).unwrap().status_message(),
+                Some(key)
+            );
+            assert_eq!(
+                slots.mirror.twin(key, Chat::GROUP),
+                Some(MessageKey::new(Chat::GROUP, 950))
+            );
+            assert_eq!(
+                slots.mirror.twin(key, group_b()),
+                accepted.then(|| MessageKey::new(group_b(), 980))
+            );
+            // A real burial still moves the primary and both mirrors,
+            // including the one whose previous status send was refused.
+            slots.bottoms.entry(private_700()).or_default().last = 901;
+            slots.pump_status();
+            slots.sync_mirror_status(slot);
+            assert!(all_work(&mut work).is_empty());
+            tokio::time::advance(DEBOUNCE).await;
+            slots.pump_status();
+            slots.sync_mirror_status(slot);
+            let calls = all_work(&mut work);
+            assert_eq!(calls.len(), 3, "{calls:?}");
+            for chat in [private_owner(), Chat::GROUP, group_b()] {
+                assert!(
+                    calls
+                        .iter()
+                        .any(|(_, op)| matches!(op, Op::Send {chat: at, ..} if *at == chat))
+                );
+            }
+        }
     }
 
     /// A turn only the group shows: the group's stream takes the status
