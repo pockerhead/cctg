@@ -1329,10 +1329,9 @@ fn md_prose_with(render: impl Fn(InlineMode) -> String, skip_first_line: bool) -
     } else {
         0
     };
-    // Mask generated inline code and emphasis when finding escapes, not in
-    // the output.
+    // Mask generated inline syntax when finding escapes, not in the output.
     let masked;
-    let source = if text.contains(['`', '*']) {
+    let source = if text.contains(['`', '*', '<']) {
         if !text[start..]
             .split(['\r', '\n'])
             .any(|line| block_escape_at(line).is_some())
@@ -1365,8 +1364,13 @@ fn escape_prose(text: &str, source: &str, literal: std::ops::Range<usize>) -> Op
                 escaped.reserve(text.len() + 1);
             }
             escaped.push_str(&text[from..at]);
-            escaped.push('\\');
-            from = at;
+            if text.as_bytes()[at] == b'<' {
+                escaped.push_str("&lt;");
+                from = at + 1;
+            } else {
+                escaped.push('\\');
+                from = at;
+            }
         }
         offset += line.len();
     }
@@ -1398,6 +1402,13 @@ fn block_escape_at(line: &str) -> Option<usize> {
         b'-' | b'*' | b'_' if bytes.iter().all(|&b| b == first || space(b)) => {
             (bytes.iter().filter(|&&b| b == first).count() >= 3).then_some(indent)
         }
+        b'=' if rest.iter().skip_while(|&&b| b == b'=').all(|&b| space(b)) => Some(indent),
+        b'<' if rest
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'!' | b'/' | b'?')) =>
+        {
+            Some(indent)
+        }
         b'0'..=b'9' => {
             let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
             // Escape the delimiter, not the digit (which GFM cannot escape).
@@ -1416,7 +1427,7 @@ fn md_inline(text: Option<&Value>, depth: usize) -> String {
 #[derive(Clone, Copy)]
 enum InlineMode {
     Markdown,
-    // Same byte offsets as Markdown, with generated stars and code masked.
+    // Same byte offsets as Markdown, with generated stars, code and tags masked.
     BlockMask,
     TableCell,
     Plain,
@@ -1452,9 +1463,19 @@ fn inline(text: Option<&Value>, depth: usize, mode: InlineMode) -> String {
                 "button" => inline(part["button"].get("text"), depth + 1, mode),
                 "custom_emoji" => literal(str_of(part, "alternative_text")),
                 _ if matches!(mode, InlineMode::Plain) => inner(),
-                "underline" => format!("<u>{}</u>", inner()),
-                "subscript" => format!("<sub>{}</sub>", inner()),
-                "superscript" => format!("<sup>{}</sup>", inner()),
+                kind @ ("underline" | "subscript" | "superscript") => {
+                    let tag = match kind {
+                        "underline" => "u",
+                        "subscript" => "sub",
+                        _ => "sup",
+                    };
+                    let open = if matches!(mode, InlineMode::BlockMask) {
+                        'x'
+                    } else {
+                        '<'
+                    };
+                    format!("{open}{tag}>{}{open}/{tag}>", inner())
+                }
                 "spoiler" => wrap("||", &inner()),
                 "marked" => wrap("==", &inner()),
                 kind @ ("email_address" | "phone_number") => {
@@ -2244,7 +2265,7 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    const LITERAL_BLOCK_LINES: [(&str, &str); 16] = [
+    const LITERAL_BLOCK_LINES: &[(&str, &str)] = &[
         ("# one", r"\# one"),
         ("## two", r"\## two"),
         ("### three", r"\### three"),
@@ -2261,11 +2282,19 @@ mod tests {
         ("* * *", r"\* * *"),
         ("_ __ _", r"\_ __ _"),
         ("   - - -  ", r"   \- - -  "),
+        ("Diagnostics\n===", "Diagnostics\n\\==="),
+        ("<div>x", "&lt;div>x"),
+        ("<!-- x", "&lt;!-- x"),
+        ("</div>", "&lt;/div>"),
+        ("<?note?>", "&lt;?note?>"),
+        ("a\n   =\t", "a\n   \\=\t"),
+        ("a\n= =", "a\n= ="),
+        ("< 2", "< 2"),
     ];
 
     #[test]
     fn only_literal_rich_block_line_starts_are_escaped() {
-        for (literal, escaped) in LITERAL_BLOCK_LINES {
+        for &(literal, escaped) in LITERAL_BLOCK_LINES {
             assert_eq!(
                 routed_rich_body(json!([{"type":"paragraph", "text":literal}])),
                 escaped
@@ -2339,6 +2368,7 @@ mod tests {
         blocks.extend([
             json!({"type":"heading", "size":2, "text":"Real heading"}),
             json!({"type":"divider"}),
+            json!({"type":"paragraph", "text":{"type":"underline", "text":"Styled"}}),
             json!({"type":"buttons", "buttons":[{"text":"---", "url":"https://example.com"}]}),
             json!({"type":"buttons", "buttons":[{"text":"Open"}, {"text":"---"}]}),
             json!({"type":"paragraph", "text":{"type":"code", "text":"before\n2. after"}}),
@@ -2360,10 +2390,16 @@ mod tests {
         let rendered = pandoc.wait_with_output().unwrap();
         assert!(rendered.status.success());
         let html = String::from_utf8(rendered.stdout).unwrap();
-        for (literal, _) in LITERAL_BLOCK_LINES {
-            let visible = literal.trim().replace('>', "&gt;");
+        for &(literal, _) in LITERAL_BLOCK_LINES {
+            let visible = literal
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
             assert!(html.contains(&format!("<p>{visible}</p>")), "{html}");
         }
+        assert!(html.contains("<p><u>Styled</u></p>"), "{html}");
         assert!(
             html.contains("<h2 id=\"real-heading\">Real heading</h2>"),
             "{html}"
