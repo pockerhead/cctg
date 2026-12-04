@@ -1,0 +1,11 @@
+{
+  "rich_message": {
+    "blocks": [
+      {"type":"paragraph","text":"Сначала фото."},
+      {"type":"photo","photo":[{"file_id":"thumbnail","file_unique_id":"preview","width":2,"height":2},{"file_id":"pic","file_unique_id":"picture","width":10,"height":10}],"caption":{"text":"Схема"}},
+      {"type":"paragraph","text":"Затем документ."},
+      {"type":"document","document":{"file_id":"doc","file_unique_id":"document","file_name":"outline.pdf"},"caption":{"text":"Описание","credit":"Источник"}},
+      {"type":"paragraph","text":"Конец."}
+    ]
+  }
+}

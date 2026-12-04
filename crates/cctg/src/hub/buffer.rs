@@ -90,6 +90,9 @@ pub struct Attachment {
 /// One topic message as the agent will get it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parked {
+    /// A file following its rich body (old records and ordinary messages: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<Continuation>,
     /// The chat it was written in; its ids are ids of this chat.
     pub chat: Chat,
     pub message_id: i64,
@@ -125,6 +128,14 @@ pub struct Parked {
     /// words; `text` stays its caption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<Voice>,
+}
+
+/// Whether legacy text-only delivery still owes the reader this caption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Continuation {
+    CaptionInBody,
+    CaptionMissing,
 }
 
 /// The recognition of a kept voice message (TASK-085).
@@ -369,13 +380,30 @@ impl Buffer {
     /// Keeps `message` as the newest. `true`: the oldest was dropped for it,
     /// or the next oldest when `keep_front` (the oldest is a file on its
     /// way to the agent: dropping it would let later messages overtake it).
+    #[cfg(test)]
     pub fn push(&mut self, message: Parked, keep_front: bool) -> bool {
-        let dropped = self.messages.len() >= MAX_BUFFERED;
-        if dropped {
-            self.messages.remove(usize::from(keep_front));
+        self.push_post(message, Vec::new(), keep_front)
+    }
+
+    pub fn push_post(&mut self, body: Parked, files: Vec<Parked>, keep_front: bool) -> bool {
+        // The head still counts as a post after its body has left for the
+        // agent. Two adjacent posts need not have distinct Telegram IDs.
+        let starts = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (i == 0 || m.continuation.is_none()).then_some(i));
+        let full = self.messages.len() >= MAX_BUFFERED && starts.clone().count() >= MAX_BUFFERED;
+        if full {
+            let mut drop = starts.skip(usize::from(keep_front));
+            if let Some(first) = drop.next() {
+                let end = drop.next().unwrap_or(self.messages.len());
+                self.messages.drain(first..end);
+            }
         }
-        self.messages.push_back(message);
-        dropped
+        self.messages.push_back(body);
+        self.messages.extend(files);
+        full
     }
 
     /// Ends the period once every message went out; returns its Resume
@@ -441,6 +469,7 @@ mod tests {
 
     fn parked(message_id: i64) -> Parked {
         Parked {
+            continuation: None,
             chat: Chat::GROUP,
             message_id,
             thread_id: 100,
@@ -455,6 +484,45 @@ mod tests {
             mention: false,
             voice: None,
         }
+    }
+
+    #[test]
+    fn rich_overflow_discards_a_post_not_a_file_or_an_active_group() {
+        let parts = || {
+            vec![
+                Parked {
+                    continuation: Some(Continuation::CaptionInBody),
+                    ..parked(1)
+                };
+                20
+            ]
+        };
+        let mut b = Buffer::default();
+        for _ in 0..49 {
+            assert!(!b.push(parked(1), false));
+        }
+        assert!(!b.push_post(parked(1), parts(), false));
+        assert_eq!(b.messages.len(), 70);
+        assert!(b.push(parked(1), false));
+        assert_eq!(b.messages.len(), 70);
+        for _ in 0..48 {
+            assert!(b.push(parked(1), false));
+        }
+        assert!(b.messages[1].continuation.is_some());
+        let mut active = b.clone();
+        active.messages.pop_front(); // body handed off, first file in flight
+        assert!(active.push(parked(2), true));
+        assert!(
+            active
+                .messages
+                .iter()
+                .take(20)
+                .all(|p| p.continuation.is_some())
+        );
+        assert_eq!(active.messages.len(), 69);
+        assert!(b.push(parked(2), false));
+        assert_eq!(b.messages.len(), 50);
+        assert!(b.messages.iter().all(|p| p.continuation.is_none()));
     }
 
     #[test]

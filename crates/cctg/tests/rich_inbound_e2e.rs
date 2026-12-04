@@ -337,6 +337,7 @@ impl Agent {
         };
         wire::write_msg(&mut write, &hello).await.unwrap();
         let register = AgentMsg::Register(Register {
+            front_files: false,
             session_id: SESSION.into(),
             host: HOST.into(),
             cwd: CWD.into(),

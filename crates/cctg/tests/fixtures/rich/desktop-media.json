@@ -1,0 +1,68 @@
+{
+  "rich_message": {
+    "blocks": [
+      {
+        "type": "paragraph",
+        "text": "Абзац 1."
+      },
+      {
+        "type": "paragraph",
+        "text": "Абзац 2."
+      },
+      {
+        "type": "paragraph",
+        "text": "Абзац 3."
+      },
+      {
+        "type": "paragraph",
+        "text": "Абзац 4."
+      },
+      {
+        "type": "paragraph",
+        "text": "Абзац 5."
+      },
+      {
+        "type": "document",
+        "document": {
+          "file_name": "outline.pdf",
+          "file_id": "doc",
+          "file_unique_id": "document",
+          "file_size": 91
+        }
+      },
+      {
+        "type": "photo",
+        "photo": [
+          {
+            "file_id": "preview-1",
+            "file_unique_id": "size-1",
+            "file_size": 13,
+            "width": 10,
+            "height": 10
+          },
+          {
+            "file_id": "preview-2",
+            "file_unique_id": "size-2",
+            "file_size": 26,
+            "width": 20,
+            "height": 20
+          },
+          {
+            "file_id": "preview-3",
+            "file_unique_id": "size-3",
+            "file_size": 39,
+            "width": 30,
+            "height": 30
+          },
+          {
+            "file_id": "pic",
+            "file_unique_id": "size-4",
+            "file_size": 52,
+            "width": 40,
+            "height": 40
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -9,19 +9,21 @@
 //!
 //! A rich message (TASK-079, Telegram Desktop 7.x) has no `text`; its blocks
 //! are read as markdown ([`rich_markdown`]), at most [`RICH_TEXT_LIMIT`].
-//! Known limit: a photo, video or file block inside it reaches the session
-//! only as `[photo: caption]`, its file is not downloaded.
+//! Media blocks remain visible in reading order. Up to 20 files, each with
+//! its caption, follow through the normal size- and availability-limited download path.
 
 use std::future::Future;
 use std::io;
 use std::pin::pin;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, warn};
 
 use super::api::{
-    ApiError, BotApi, ChatMember, FileInfo, Message, MessageChat, MessageOrigin, Update, User,
+    ApiError, BotApi, ChatMember, FileInfo, Message, MessageChat, MessageOrigin, PhotoSize, Update,
+    User,
 };
 use super::buffer::Attachment;
 use super::chat::{Chat, GroupChat, MessageKey, Place, PrivateChat};
@@ -182,9 +184,8 @@ pub struct Inbound {
     pub quote: Option<String>,
     /// A forwarded message: someone else's words, not the user's.
     pub forwarded: bool,
-    /// A file the message carried and its caption (TASK-032); `text` is
-    /// then `None`. Never logged but for its kind and size.
-    pub media: Option<Media>,
+    /// Classic media or the attachments of the rendered rich body.
+    pub media: Option<InboundMedia>,
     /// The sender's [`author_name`], only when the allowlist is a team
     /// (TASK-036). Never logged.
     pub from_name: Option<String>,
@@ -196,6 +197,37 @@ pub struct Inbound {
     /// The sender's [`display_name`]: it signs the share line of `/share`
     /// (TASK-064). Never logged.
     pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundMedia {
+    Classic(Media),
+    /// Present even when every media block lacked a usable file ID.
+    Rich {
+        files: Vec<Media>,
+        /// A capped body may have lost a mention even from a block without
+        /// a deliverable file. In-memory admission data, never parked.
+        unfiled_captions: Vec<String>,
+    },
+}
+
+impl InboundMedia {
+    pub fn classic(&self) -> Option<&Media> {
+        match self {
+            Self::Classic(media) => Some(media),
+            Self::Rich { .. } => None,
+        }
+    }
+}
+
+impl Inbound {
+    pub fn control_text(&self) -> Option<&str> {
+        control_text(self.text.as_deref(), self.media.as_ref())
+    }
+}
+
+fn control_text<'a>(text: Option<&'a str>, media: Option<&InboundMedia>) -> Option<&'a str> {
+    text.filter(|_| !matches!(media, Some(InboundMedia::Rich { .. })))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,20 +542,20 @@ fn invite_of(message: &Message, allowlist: &Allowlist) -> Option<InviteInput> {
 /// allowlist check because the bot itself is their sender.
 pub fn classify(update: Update, groups: &KnownGroups, allowlist: &Allowlist) -> Routed {
     if let Some(mut message) = update.message {
-        // A rich message has no `text`: its markdown stands in (TASK-079).
-        if message.text.is_none() {
-            message.text = message
-                .media
-                .rich_message
-                .take()
-                .map(|rich| rich_markdown(&rich))
-                .filter(|text| !text.trim().is_empty());
-        }
-        if let Some(connect) = connect_of(&message, allowlist) {
-            return Routed::Connect(connect);
-        }
-        if let Some(invite) = invite_of(&message, allowlist) {
-            return Routed::Invite(invite);
+        let rich_media = message.media.rich_message.take().and_then(|rich| {
+            let (body, media) = rich_markdown(&rich);
+            if media.is_some() || message.text.is_none() {
+                message.text = Some(body).filter(|text| !text.trim().is_empty());
+            }
+            media
+        });
+        if control_text(message.text.as_deref(), rich_media.as_ref()).is_some() {
+            if let Some(connect) = connect_of(&message, allowlist) {
+                return Routed::Connect(connect);
+            }
+            if let Some(invite) = invite_of(&message, allowlist) {
+                return Routed::Invite(invite);
+            }
         }
         let Some(chat) = chat_of(&message.chat, groups, allowlist) else {
             return Routed::Ignored(Ignored::OtherChat);
@@ -547,7 +579,7 @@ pub fn classify(update: Update, groups: &KnownGroups, allowlist: &Allowlist) -> 
         let from_name = author.clone().filter(|_| allowlist.is_team());
         let from_username = from_name.is_some() && from.username.is_some();
         let display_name = display_name(&from);
-        let media = media(&mut message);
+        let media = rich_media.or_else(|| media(&mut message).map(InboundMedia::Classic));
         let thread_id = message
             .message_thread_id
             .filter(|_| message.is_topic_message);
@@ -957,40 +989,83 @@ fn inline_words(value: &Value, depth: usize) -> String {
     }
 }
 
-/// A rich message (TASK-079) as markdown. Telegram gives only its blocks
-/// (`RichMessage` has no markdown), so they are written back as GFM:
-/// headings, lists and task lists, tables, quotes, code, bold, italic,
-/// strikethrough and links; any other block or part as its text, a media
-/// block as `[photo]` with its caption (the file is not fetched). Plain text
-/// is not escaped: the session reads the words as typed, and `@bot` and
-/// `/commands` stay findable; so does an `@bot` in a link's URL, which
-/// `[text](url)` shows, and it counts as a mention. More than
-/// [`RICH_TEXT_LIMIT`] bytes are cut on a character boundary and end in `…`.
-fn rich_markdown(rich: &Value) -> String {
-    let mut markdown = md_blocks(rich.get("blocks"), 0).join("\n\n");
-    if markdown.len() > RICH_TEXT_LIMIT {
-        let mut end = RICH_TEXT_LIMIT - '…'.len_utf8();
-        while !markdown.is_char_boundary(end) {
-            end -= 1;
-        }
-        markdown.truncate(end);
-        markdown.push('…');
+/// Render the visible body and collect only the message's own media in the
+/// same traversal. The text bound never limits discovery of later files.
+fn rich_markdown(rich: &Value) -> (String, Option<InboundMedia>) {
+    let mut media = RichMedia::default();
+    let mut body = md_blocks(rich.get("blocks"), 0, &mut media).join("\n\n");
+    let overflow_notice = match media.count.saturating_sub(RICH_MEDIA_LIMIT) {
+        0 => String::new(),
+        extra => format!("\n\nещё {extra} вложений не доставлено"),
+    };
+    if body.len() <= RICH_TEXT_LIMIT - overflow_notice.len() {
+        media.unfiled_captions.clear(); // every marker will be visible
     }
-    markdown
+    cap(&mut body, RICH_TEXT_LIMIT - overflow_notice.len());
+    body.push_str(&overflow_notice);
+    (
+        body,
+        (media.count != 0).then_some(InboundMedia::Rich {
+            files: media.files,
+            unfiled_captions: media.unfiled_captions,
+        }),
+    )
+}
+
+fn cap(text: &mut String, limit: usize) {
+    if text.len() > limit {
+        text.truncate(text.floor_char_boundary(limit - '…'.len_utf8()));
+        text.push('…');
+    }
+}
+
+const RICH_MEDIA_LIMIT: usize = 20;
+
+#[derive(Default)]
+struct RichMedia {
+    count: usize,
+    unfiled_captions: Vec<String>,
+    files: Vec<Media>,
+}
+
+fn rich_attachment(block: &Value, kind: FileKind) -> Option<Attachment> {
+    if kind == FileKind::Photo {
+        let photo = block
+            .get("photo")?
+            .as_array()?
+            .iter()
+            .filter_map(|v| PhotoSize::deserialize(v).ok())
+            .filter(|p| !p.file_id.trim().is_empty())
+            .max_by_key(|p| (p.width.saturating_mul(p.height), p.file_size))?;
+        Some(Attachment {
+            kind,
+            file_id: photo.file_id,
+            size: photo.file_size,
+            name: None,
+        })
+    } else {
+        let info = FileInfo::deserialize(block.get(str_of(block, "type"))?).ok()?;
+        (!info.file_id.trim().is_empty()).then_some(Attachment {
+            kind,
+            file_id: info.file_id,
+            size: info.file_size,
+            name: info.file_name,
+        })
+    }
 }
 
 /// The markdown of each block of `blocks` that shows something.
-fn md_blocks(blocks: Option<&Value>, depth: usize) -> Vec<String> {
+fn md_blocks(blocks: Option<&Value>, depth: usize, media: &mut RichMedia) -> Vec<String> {
     blocks
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|block| md_block(block, depth + 1))
+        .map(|block| md_block(block, depth + 1, media))
         .filter(|block| !block.trim().is_empty())
         .collect()
 }
 
-fn md_block(block: &Value, depth: usize) -> String {
+fn md_block(block: &Value, depth: usize, media: &mut RichMedia) -> String {
     if depth > RICH_DEPTH {
         return String::new();
     }
@@ -1005,20 +1080,23 @@ fn md_block(block: &Value, depth: usize) -> String {
             }
         }
         "pre" => {
-            let code = block
-                .get("text")
-                .map(|code| inline_words(code, depth))
-                .unwrap_or_default();
+            let code = inline(block.get("text"), depth, false);
             let fence = "`".repeat(longest_run(&code, '`').max(2) + 1);
             format!("{fence}{}\n{code}\n{fence}", str_of(block, "language"))
         }
         "divider" => "---".to_owned(),
-        "mathematical_expression" => format!("$$\n{}\n$$", str_of(block, "expression")),
-        "list" => md_list(block, depth),
+        "mathematical_expression" => {
+            let expr = str_of(block, "expression");
+            let fence = "`".repeat(longest_run(expr, '`').max(2) + 1);
+            format!("{fence}math\n{expr}\n{fence}")
+        }
+        "list" => md_list(block, depth, media),
         "table" => md_table(block, depth),
         "blockquote" | "expandable_blockquote" | "pullquote" => {
-            let mut parts = vec![text()];
-            parts.extend(md_blocks(block.get("blocks"), depth));
+            let mut parts = md_blocks(block.get("blocks"), depth, media);
+            if parts.is_empty() {
+                parts.push(text());
+            }
             parts.push(md_inline(block.get("credit"), depth));
             parts.retain(|part| !part.trim().is_empty());
             parts
@@ -1028,20 +1106,71 @@ fn md_block(block: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        "anchor" | "buttons" => String::new(),
+        "anchor" => String::new(),
+        "buttons" => block["buttons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|button| md_inline(button.get("text"), depth))
+            .collect::<Vec<_>>()
+            .join(" · "),
         "photo" | "video" | "animation" | "audio" | "document" | "voice_note" | "map" => {
-            match md_caption(block, depth) {
-                caption if caption.trim().is_empty() => format!("[{kind}]"),
-                caption => format!("[{kind}: {caption}]"),
+            let (file_kind, label) = match kind {
+                "photo" => (Some(FileKind::Photo), "фото"),
+                "video" => (Some(FileKind::Video), "видео"),
+                "animation" => (Some(FileKind::Animation), "анимация"),
+                "audio" => (Some(FileKind::Audio), "аудио"),
+                "document" => (Some(FileKind::Document), "документ"),
+                "voice_note" => (Some(FileKind::Voice), "голосовое"),
+                _ => (None, "карта"),
+            };
+            let mut caption = md_caption(block, depth);
+            cap(&mut caption, RICH_TEXT_LIMIT);
+            let line = caption_line(&caption);
+            let mut marker = label.to_owned();
+            if let Some(kind) = file_kind {
+                media.count += 1;
+                let within_limit = media.count <= RICH_MEDIA_LIMIT;
+                if let Some(file) = within_limit.then(|| rich_attachment(block, kind)).flatten() {
+                    media.files.push(Media {
+                        file,
+                        caption: (!caption.is_empty()).then_some(caption),
+                        album: None,
+                        duration: None,
+                    });
+                } else {
+                    if within_limit {
+                        marker.push_str(" — файл недоступен");
+                    }
+                    if caption.contains('@') {
+                        media.unfiled_captions.push(caption);
+                    }
+                }
             }
+            if !line.is_empty() {
+                marker.push_str(": ");
+                marker.push_str(&line);
+            }
+            format!("[{marker}]")
         }
         // A paragraph, a footer, details, a collage and kinds yet unknown:
         // their text, summary, blocks and caption.
         _ => {
-            let mut parts = vec![text(), md_inline(block.get("summary"), depth)];
-            parts.extend(md_blocks(block.get("blocks"), depth));
+            let mut parts = vec![
+                md_inline(block.get("text").or_else(|| block.get("expression")), depth),
+                md_inline(block.get("summary"), depth),
+            ];
+            parts.extend(md_blocks(block.get("blocks"), depth, media));
             parts.push(md_caption(block, depth));
             parts.retain(|part| !part.trim().is_empty());
+            if parts.is_empty()
+                && !matches!(
+                    kind,
+                    "paragraph" | "footer" | "details" | "collage" | "slideshow" | "thinking"
+                )
+            {
+                return "[неизвестный блок]".to_owned();
+            }
             parts.join("\n\n")
         }
     }
@@ -1049,12 +1178,18 @@ fn md_block(block: &Value, depth: usize) -> String {
 
 /// A list: `-` or `<value>.` per item, `[ ]`/`[x]` for a checkbox, the
 /// item's further lines indented under its first.
-fn md_list(list: &Value, depth: usize) -> String {
+fn md_list(list: &Value, depth: usize, media: &mut RichMedia) -> String {
     let items = list.get("items").and_then(Value::as_array);
     let item = |item: &Value| {
-        let marker = match item.get("value").and_then(Value::as_i64) {
-            Some(value) => format!("{value}."),
-            None => "-".to_owned(),
+        let label = str_of(item, "label");
+        let marker = match (item.get("value").and_then(Value::as_i64), label) {
+            (Some(value), _)
+                if label.is_empty() || label.trim_end_matches('.').parse::<i64>().is_ok() =>
+            {
+                format!("{value}.")
+            }
+            (_, "" | "•" | "-" | "*") => "-".to_owned(),
+            _ => label.to_owned(),
         };
         let flag = |key| item.get(key).and_then(Value::as_bool).unwrap_or(false);
         let check = match (flag("has_checkbox"), flag("is_checked")) {
@@ -1062,8 +1197,8 @@ fn md_list(list: &Value, depth: usize) -> String {
             (true, false) => "[ ] ",
             (false, _) => "",
         };
-        let body = md_blocks(item.get("blocks"), depth).join("\n");
-        let indent = " ".repeat(marker.len() + 1);
+        let body = md_blocks(item.get("blocks"), depth, media).join("\n");
+        let indent = " ".repeat(marker.chars().count().min(20) + 1);
         let mut lines = body.lines();
         let mut out = format!("{marker} {check}{}", lines.next().unwrap_or_default());
         for line in lines {
@@ -1083,7 +1218,7 @@ fn md_list(list: &Value, depth: usize) -> String {
         .join("\n")
 }
 
-/// A GFM table: the first row is the head, its cells' alignment the rule;
+/// A GFM table: the first row is the head if marked, else the head is empty;
 /// `|` in a cell escaped, line breaks as spaces (`colspan` and `rowspan`
 /// are not kept: a spanned cell is one). Its caption after it.
 fn md_table(table: &Value, depth: usize) -> String {
@@ -1105,7 +1240,7 @@ fn md_table(table: &Value, depth: usize) -> String {
             .replace(['\r', '\n'], " ")
             .replace('|', "\\|")
     };
-    let line = |row: &Vec<Value>| {
+    let line = |row: &[Value]| {
         let cells: Vec<String> = (0..width).map(|at| cell(row.get(at))).collect();
         format!("| {} |", cells.join(" | "))
     };
@@ -1116,8 +1251,21 @@ fn md_table(table: &Value, depth: usize) -> String {
             _ => "---",
         })
         .collect();
-    let mut lines = vec![line(head), format!("| {} |", rule.join(" | "))];
-    lines.extend(rows[1..].iter().map(|row| line(row)));
+    let header = head
+        .iter()
+        .any(|cell| cell["is_header"].as_bool() == Some(true));
+    let mut lines = vec![
+        if header { line(head) } else { line(&[]) },
+        format!("| {} |", rule.join(" | ")),
+    ];
+    lines.extend(rows[usize::from(header)..].iter().map(|row| line(row)));
+    if rows.iter().flat_map(|row| row.iter()).any(|cell| {
+        ["rowspan", "colspan"]
+            .iter()
+            .any(|k| cell[k].as_u64().unwrap_or(1) > 1)
+    }) {
+        lines.push("\n(Объединённые ячейки показаны без объединения.)".to_owned());
+    }
     if !caption.trim().is_empty() {
         lines.push(String::new());
         lines.push(caption);
@@ -1125,19 +1273,31 @@ fn md_table(table: &Value, depth: usize) -> String {
     lines.join("\n")
 }
 
+/// The one-line form of a caption used inside its markdown placeholder.
+pub(super) fn caption_line(caption: &str) -> String {
+    caption.replace("\r\n", " ").replace(['\n', '\r'], " ")
+}
+
 /// The caption of a block: a `RichBlockCaption`'s text (an object without
 /// a `type`), or a table's own rich text.
 fn md_caption(block: &Value, depth: usize) -> String {
     match block.get("caption") {
-        Some(caption) if caption.is_object() && caption.get("type").is_none() => {
-            md_inline(caption.get("text"), depth)
-        }
+        Some(caption) if caption.is_object() && caption.get("type").is_none() => ["text", "credit"]
+            .iter()
+            .map(|k| md_inline(caption.get(k), depth))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
         caption => md_inline(caption, depth),
     }
 }
 
 /// Rich text as inline markdown.
 fn md_inline(text: Option<&Value>, depth: usize) -> String {
+    inline(text, depth, true)
+}
+
+fn inline(text: Option<&Value>, depth: usize, styled: bool) -> String {
     if depth > RICH_DEPTH {
         return String::new();
     }
@@ -1145,26 +1305,46 @@ fn md_inline(text: Option<&Value>, depth: usize) -> String {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => parts
             .iter()
-            .map(|part| md_inline(Some(part), depth + 1))
+            .map(|part| inline(Some(part), depth + 1, styled))
             .collect(),
         Some(part @ Value::Object(_)) => {
-            let inner = || md_inline(part.get("text"), depth + 1);
+            let inner = || {
+                inline(
+                    part.get("text").or_else(|| part.get("expression")),
+                    depth + 1,
+                    styled,
+                )
+            };
             match str_of(part, "type") {
+                "anchor" => String::new(),
+                "button" => inline(part["button"].get("text"), depth + 1, styled),
+                "custom_emoji" => str_of(part, "alternative_text").to_owned(),
+                _ if !styled => inner(),
+                "underline" => format!("<u>{}</u>", inner()),
+                "subscript" => format!("<sub>{}</sub>", inner()),
+                "superscript" => format!("<sup>{}</sup>", inner()),
+                "spoiler" => wrap("||", &inner()),
+                "marked" => wrap("==", &inner()),
+                kind @ ("email_address" | "phone_number") => {
+                    let scheme = if kind == "email_address" {
+                        "mailto"
+                    } else {
+                        "tel"
+                    };
+                    format!("[{}]({scheme}:{})", inner(), str_of(part, kind))
+                }
                 "bold" => wrap("**", &inner()),
                 "italic" => wrap("*", &inner()),
                 "strikethrough" => wrap("~~", &inner()),
-                "code" => code_span(
-                    &part
-                        .get("text")
-                        .map(|code| inline_words(code, depth + 1))
-                        .unwrap_or_default(),
-                ),
+                "code" => code_span(&inline(part.get("text"), depth + 1, false)),
                 "url" => match (inner(), str_of(part, "url")) {
                     (inner, url) if inner.is_empty() || inner == url => url.to_owned(),
                     (inner, url) => format!("[{inner}]({url})"),
                 },
-                "custom_emoji" => str_of(part, "alternative_text").to_owned(),
                 "mathematical_expression" => format!("${}$", str_of(part, "expression")),
+                _ if part.get("text").is_none() && part.get("expression").is_none() => {
+                    "[неизвестный текст]".to_owned()
+                }
                 _ => inner(),
             }
         }
@@ -1696,14 +1876,14 @@ mod tests {
             { "type": "heading", "text": "h", "size": 9 },
         ] });
         assert_eq!(
-            rich_markdown(&rich),
+            rich_markdown(&rich).0,
             " **жир** |`` a`b ``@cctg_bot https://x.io🙂$x^2$\n\n\
-             | a\\|b | c d |\n| --- | --- |\n| 1 |  |\n\n*подпись*\n\n\
+             |  |  |\n| --- | --- |\n| a\\|b | c d |\n| 1 |  |\n\n*подпись*\n\n\
              > свёрнуто\n>\n> автор\n\n\
              Итог\n\nвнутри\n\n\
-             [photo: кот]\n\n[document]\n\n\
+             [фото — файл недоступен: кот]\n\n[документ — файл недоступен]\n\n\
              ````\n```\nx\n````\n\n\
-             $$\nE=mc^2\n$$\n\n###### h"
+             ```math\nE=mc^2\n```\n\n###### h"
         );
 
         let empty = route_one(json!({ "update_id": 1, "message": message(ALLOWED,
@@ -1720,11 +1900,11 @@ mod tests {
             json!({ "type": "paragraph", "text": "дно" }),
             |inner, _| json!({ "type": "blockquote", "blocks": [inner] }),
         );
-        assert_eq!(rich_markdown(&json!({ "blocks": [deep] })), "");
+        assert_eq!(rich_markdown(&json!({ "blocks": [deep] })).0, "");
         // An empty heading is nothing.
         let headings = json!({ "blocks": [{ "type": "heading", "text": " ", "size": 2 },
             { "type": "paragraph", "text": "x" }] });
-        assert_eq!(rich_markdown(&headings), "x");
+        assert_eq!(rich_markdown(&headings).0, "x");
     }
 
     /// TASK-079 review: 15 nested lists with ten-digit item numbers around
@@ -1762,7 +1942,7 @@ mod tests {
 
         // A cut never splits a character.
         let wide = json!({ "blocks": [{ "type": "paragraph", "text": "я".repeat(40_000) }] });
-        let cut = rich_markdown(&wide);
+        let cut = rich_markdown(&wide).0;
         assert!(
             cut.len() <= RICH_TEXT_LIMIT && cut.ends_with("я…"),
             "{}",
@@ -1808,6 +1988,177 @@ mod tests {
     }
 
     #[test]
+    fn rich_media_walks_only_own_blocks_in_reading_order() {
+        let caption = json!({"text":["many\n", {"type":"bold","text":"words"}], "credit":"source"});
+        let items: Vec<_> = ["photo","video","animation","document","audio","voice_note"].iter().map(|&kind| {
+            let object = if kind == "photo" { json!([
+                {"file_id":"small","width":5,"height":5}, {"file_id":"","width":100,"height":100},
+                {"file_id":false,"width":80,"height":80},{"file_id":"big","width":50,"height":50,"file_size":91}
+            ]) } else { json!({"file_id":"same", "file_name":"data.bin", "file_size":17, "duration":42,
+                "thumbnail":{"file_id":"ignored"}}) };
+            json!({"type":kind,kind:object,"caption":if kind=="photo" {caption.clone()} else {json!({"text":kind})}})
+        }).collect();
+        let rich = json!({"blocks":[{"type":"list","items":[{"label":"i.","blocks":[
+            {"type":"blockquote","blocks":[items[0],items[1]]}, {"type":"details","summary":"summary","blocks":[items[2],
+            {"type":"photo","photo":"bad"}, {"type":"slideshow","blocks":[items[3]]} ]},
+            {"type":"future","blocks":[{"type":"collage","blocks":[items[4],items[5]],"caption":{"text":"gallery", "credit":"credit"}}]}]}]}]});
+        let extra = json!({"rich_message":rich,"text":"/brief","document":{"file_id":"not classic"},
+                "reply_to_message":replied(90,json!({"rich_message":{"blocks":[{"type":"document","document":{"file_id":"quoted"}}]}}))});
+        let msg = input(extra.clone());
+        assert_eq!(msg.control_text(), None);
+        let body = msg.text.unwrap();
+        assert!(body.starts_with("i. > [фото: many **words** source]"));
+        assert!(
+            body.contains("файл недоступен") && body.contains("gallery") && body.contains("credit")
+        );
+        let Some(InboundMedia::Rich { files, .. }) = msg.media else {
+            panic!("expected rich files")
+        };
+        assert_eq!(files.len(), 6);
+        for (i, (media, kind)) in files
+            .iter()
+            .zip([
+                FileKind::Photo,
+                FileKind::Video,
+                FileKind::Animation,
+                FileKind::Document,
+                FileKind::Audio,
+                FileKind::Voice,
+            ])
+            .enumerate()
+        {
+            assert_eq!(media.file.kind, kind);
+            let expected = if i == 0 {
+                ("big", None, Some(91), "many\n**words**\nsource")
+            } else {
+                (
+                    "same",
+                    Some("data.bin"),
+                    Some(17),
+                    items[i]["type"].as_str().unwrap(),
+                )
+            };
+            assert_eq!(
+                (
+                    media.file.file_id.as_str(),
+                    media.file.name.as_deref(),
+                    media.file.size,
+                    media.caption.as_deref().unwrap()
+                ),
+                expected
+            );
+            assert!(media.album.is_none() && media.duration.is_none());
+        }
+        assert_eq!(
+            route_one(json!({"update_id":1,"message":message(STRANGER,extra)})),
+            Routed::Ignored(Ignored::NotAllowed)
+        );
+        assert!(
+            input(
+                json!({"text":"reply", "reply_to_message":replied(90,json!({"rich_message":rich}))})
+            )
+            .media
+            .is_none()
+        );
+        let invalid = input(
+            json!({"text":"/menu","rich_message":{"blocks":[{"type":"document","document":{"file_id":" "}}]}, "document":{"file_id":"classic"}}),
+        );
+        assert!(matches!(invalid.media,Some(InboundMedia::Rich { files:v, .. }) if v.is_empty()));
+        let classic = input(json!({"rich_message":{"blocks":[]},"document":{"file_id":"classic"}}));
+        assert!(matches!(classic.media, Some(InboundMedia::Classic(_))));
+    }
+
+    #[test]
+    fn rich_media_limits_count_blocks_not_ids_and_keep_the_tail() {
+        let doc = json!({"type":"document", "document":{"file_id":"doc"},"caption":{"text":"cap"}});
+        for (n, overflow) in [(20, 0), (21, 1), (50, 30)] {
+            let mut blocks = vec![doc.clone(); n];
+            blocks.push(json!({"type":"footer","text":"last"}));
+            let (body, Some(InboundMedia::Rich { files, .. })) =
+                rich_markdown(&json!({"blocks":blocks}))
+            else {
+                panic!("rich")
+            };
+            assert_eq!(files.len(), 20);
+            assert_eq!(body.matches("[документ: cap]").count(), n);
+            if overflow == 0 {
+                assert!(body.ends_with("last"));
+            } else {
+                assert!(body.ends_with(&format!("last\n\nещё {overflow} вложений не доставлено")));
+            }
+        }
+        let mut blocks = vec![json!({"type":"paragraph","text":"я".repeat(40_000)})];
+        blocks.extend(vec![doc; 21]);
+        blocks[3]["document"]["file_id"] = json!("");
+        blocks[20]["document"]["file_id"] = json!("twentieth");
+        blocks[20]["caption"] = json!({"text":"\u{1}".repeat(70_000)});
+        let (body, Some(InboundMedia::Rich { files, .. })) =
+            rich_markdown(&json!({"blocks":blocks}))
+        else {
+            panic!("rich")
+        };
+        assert_eq!(files.len(), 19);
+        assert!(
+            body.len() <= RICH_TEXT_LIMIT && body.ends_with("я…\n\nещё 1 вложений не доставлено")
+        );
+        let last = files.last().unwrap();
+        assert_eq!(last.file.file_id, "twentieth");
+        let caption = last.caption.clone().unwrap();
+        assert_eq!(caption.len(), RICH_TEXT_LIMIT);
+        assert!(caption.ends_with('…'));
+        let start = crate::wire::HubMsg::FileStart {
+            transfer_id: 1,
+            kind: FileKind::Document,
+            size: 1,
+            name: "test.bin".into(),
+            content: caption,
+            meta: Default::default(),
+            front: false,
+        };
+        assert!(crate::wire::encode(&start).len() <= crate::wire::MAX_LINE);
+    }
+
+    #[test]
+    fn rich_10_5_displays_labels_not_action_or_identity_fields() {
+        let label = json!(["open",{"type":"custom_emoji","alternative_text":"🙂"},{"type":"date_time","text":"now"}]);
+        let button = json!({"text":label,"callback_data":"hidden"});
+        let inline = json!({"type":"button","button":button});
+        let tokens = json!([{"type":"anchor","name":"hidden"},{"type":"bank_card_number","text":"card","bank_card_number":"hidden"},
+          {"type":"ton_address","text":"TON","address":"hidden"},{"type":"reference_link","text":"ref"},
+          {"type":"future","expression":"formula"}]);
+        let blocks = json!([
+            {"type":"buttons","buttons":[button,{"text":"next","url":"hidden"}]},
+            {"type":"thinking","text":inline}, {"type":"pre","text":[inline,{"type":"bold","text":"plain"}]},
+            {"type":"paragraph","text":{"type":"code","text":label}}, {"type":"footer","text":tokens},
+            {"type":"expandable_blockquote","blocks":[{"type":"paragraph","text":"current"}],"credit":"signed"},
+            {"type":"expandable_blockquote","text":"old"}, {"type":"future","expression":"equation"},{"type":"future"},
+            {"type":"map","caption":{"text":"map","credit":"atlas"}},
+            {"type":"paragraph","text":[{"type":"underline","text":"u"},{"type":"spoiler","text":"s"},
+            {"type":"marked","text":"m"},{"type":"subscript","text":"b"},{"type":"superscript","text":"p"},
+            {"type":"email_address","text":"mail","email_address":"demo@example.org"},{"type":"phone_number","text":"tel","phone_number":"+0"}]},
+            {"type":"table","cells":[[{"text":"first","colspan":2}],[{"text":"second","rowspan":2}]],"caption":"caption"}
+        ]);
+        let (body, media) = rich_markdown(&json!({"blocks":blocks}));
+        assert!(media.is_none() && !body.contains("hidden"));
+        for text in [
+            "open🙂now · next\n\nopen🙂now",
+            "```\nopen🙂nowplain\n```",
+            "`open🙂now`",
+            "cardTONrefformula",
+            "> current\n>\n> signed",
+            "> old",
+            "equation\n\n[неизвестный блок]",
+            "[карта: map atlas]",
+            "<u>u</u>||s||==m==<sub>b</sub><sup>p</sup>[mail](mailto:demo@example.org)[tel](tel:+0)",
+            "|  |\n| --- |\n| first |\n| second |",
+        ] {
+            assert!(body.contains(text), "{text}: {body}");
+        }
+        assert_eq!(body.matches("Объединённые").count(), 1);
+        assert!(body.ends_with("caption"));
+    }
+
+    #[test]
     fn a_photo_of_any_announced_dimensions_is_taken() {
         let photo = input(json!({
             "photo": [
@@ -1815,7 +2166,16 @@ mod tests {
                 { "file_id": "odd", "file_unique_id": "u2", "width": u64::MAX, "height": 3 },
             ],
         }));
-        assert_eq!(photo.media.unwrap().file.file_id, "odd");
+        assert_eq!(
+            photo
+                .media
+                .as_ref()
+                .and_then(InboundMedia::classic)
+                .unwrap()
+                .file
+                .file_id,
+            "odd"
+        );
     }
 
     #[test]
@@ -1830,14 +2190,27 @@ mod tests {
         }));
         // A caption is never a command: the text stays empty.
         assert_eq!(photo.text, None);
-        let media = photo.media.unwrap();
+        let media = photo
+            .media
+            .as_ref()
+            .and_then(InboundMedia::classic)
+            .unwrap();
         assert_eq!(media.caption.as_deref(), Some("/brief"));
         assert_eq!(media.album, None);
         let album = input(json!({
             "media_group_id": "13579",
             "photo": [{ "file_id": "p", "file_unique_id": "u", "width": 1, "height": 1 }],
         }));
-        assert_eq!(album.media.unwrap().album.as_deref(), Some("13579"));
+        assert_eq!(
+            album
+                .media
+                .as_ref()
+                .and_then(InboundMedia::classic)
+                .unwrap()
+                .album
+                .as_deref(),
+            Some("13579")
+        );
         assert_eq!(
             media.file,
             Attachment {
@@ -1850,7 +2223,9 @@ mod tests {
         let kind = |extra: Value| {
             input(extra)
                 .media
-                .map(|media| (media.file.kind, media.file.file_id))
+                .as_ref()
+                .and_then(InboundMedia::classic)
+                .map(|media| (media.file.kind, media.file.file_id.clone()))
         };
         let info = |id: &str| json!({ "file_id": id, "file_unique_id": "u", "file_name": "n.bin", "file_size": 5 });
         assert_eq!(
@@ -1874,7 +2249,13 @@ mod tests {
             kind(json!({ "animation": info("g"), "document": info("g") })),
             Some((FileKind::Animation, "g".into()))
         );
-        let named = input(json!({ "document": info("d") })).media.unwrap().file;
+        let named = input(json!({ "document": info("d") }))
+            .media
+            .as_ref()
+            .and_then(InboundMedia::classic)
+            .unwrap()
+            .file
+            .clone();
         assert_eq!(
             (named.name.as_deref(), named.size),
             (Some("n.bin"), Some(5))
@@ -1895,12 +2276,28 @@ mod tests {
         let voice = input(json!({
             "voice": { "file_id": "o", "file_unique_id": "u", "duration": 42 },
         }));
-        assert_eq!(voice.media.unwrap().duration, Some(42));
+        assert_eq!(
+            voice
+                .media
+                .as_ref()
+                .and_then(InboundMedia::classic)
+                .unwrap()
+                .duration,
+            Some(42)
+        );
         assert_eq!(media.duration, None);
         let audio = input(json!({
             "audio": { "file_id": "a", "file_unique_id": "u", "duration": 42 },
         }));
-        assert_eq!(audio.media.unwrap().duration, None);
+        assert_eq!(
+            audio
+                .media
+                .as_ref()
+                .and_then(InboundMedia::classic)
+                .unwrap()
+                .duration,
+            None
+        );
     }
 
     #[test]

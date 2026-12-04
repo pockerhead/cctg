@@ -532,6 +532,81 @@ async fn files_go_both_ways_and_never_reach_the_logs() {
     })
     .await;
 
+    // Doc-derived 10.5 shape (not a recording): one channel body, then
+    // two independent readable files before the next ordinary message.
+    let mut rich: Value =
+        serde_json::from_str(include_str!("fixtures/rich/rich-media.json")).unwrap();
+    let caption = format!("Схема {marker}");
+    rich["rich_message"]["blocks"][1]["caption"]["text"] = json!(caption);
+    let documented = format!(
+        "Сначала фото.\n\n[фото: {caption}]\n\nЗатем документ.\n\n[документ: Описание Источник]\n\nКонец."
+    );
+    // Sanitized Desktop inbound: five paragraphs followed by a document
+    // and four sizes of one photo. Neither media block carried a caption.
+    let desktop = serde_json::from_str(include_str!("fixtures/rich/desktop-media.json")).unwrap();
+    let recorded =
+        "Абзац 1.\n\nАбзац 2.\n\nАбзац 3.\n\nАбзац 4.\n\nАбзац 5.\n\n[документ]\n\n[фото]";
+    for (id, fields, expected, parts) in [
+        (
+            70,
+            rich,
+            documented.as_str(),
+            [
+                ("pic", "photo", caption.as_str(), &photo_bytes),
+                ("doc", "document", "Описание\nИсточник", &doc_bytes),
+            ],
+        ),
+        (
+            72,
+            desktop,
+            recorded,
+            [
+                ("doc", "document", "", &doc_bytes),
+                ("pic", "photo", "", &photo_bytes),
+            ],
+        ),
+    ] {
+        let before = seen_methods(&seen, "getFile").len();
+        control.send(topic_message(id, 100, fields)).unwrap();
+        control
+            .send(topic_message(id + 1, 100, json!({"text":"after rich"})))
+            .unwrap();
+        let body = claude.recv().await;
+        assert_eq!(body["method"], "notifications/claude/channel");
+        let meta = &body["params"]["meta"];
+        assert_eq!(meta["message_id"], id.to_string());
+        assert!(meta.get("file_path").is_none());
+        assert_eq!(body["params"]["content"], expected);
+        let mut paths = Vec::new();
+        for (_, kind, words, bytes) in parts {
+            let note = claude.recv().await;
+            assert_eq!(note["method"], "notifications/claude/channel");
+            let meta = &note["params"]["meta"];
+            assert_eq!(meta["message_id"], id.to_string());
+            assert_eq!(meta["file_kind"], kind);
+            let content = note["params"]["content"].as_str().unwrap();
+            assert_eq!(
+                content.split_once("\n\n").map_or("", |(_, words)| words),
+                words
+            );
+            let path = PathBuf::from(meta["file_path"].as_str().unwrap());
+            assert_eq!(&std::fs::read(&path).unwrap(), bytes);
+            paths.push(path);
+        }
+        assert_ne!(paths[0], paths[1]);
+        let boundary = claude.recv().await;
+        assert_eq!(
+            boundary["params"]["meta"]["message_id"],
+            (id + 1).to_string()
+        );
+        assert_eq!(boundary["params"]["content"], "after rich");
+        let ids: Vec<_> = seen_methods(&seen, "getFile")[before..]
+            .iter()
+            .map(|body| serde_json::from_str::<Value>(body).unwrap()["file_id"].clone())
+            .collect();
+        assert_eq!(ids, parts.map(|(file, ..)| json!(file)));
+    }
+
     // Session -> topic: a picture as a photo, a text file as a document,
     // and a picture Telegram refuses as a photo still as a document.
     let out = work.join(format!("outbound-name-{marker}.png"));

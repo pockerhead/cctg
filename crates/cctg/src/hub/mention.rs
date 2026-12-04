@@ -234,6 +234,7 @@ pub fn part(
     };
     // Only its content is read: the chat is a placeholder.
     Parked {
+        continuation: None,
         chat: Chat::Group(GroupChat::of(0)),
         message_id: 0,
         thread_id: 0,

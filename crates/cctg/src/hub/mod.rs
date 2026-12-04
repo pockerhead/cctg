@@ -103,12 +103,16 @@ fn route_inbound<'a>(
 ) -> impl FnMut(Routed) + 'a {
     let roster_chat = move |chat: Chat| chat.is_private() || chat == Chat::Group(default_group);
     move |routed| match routed {
-        Routed::Input(input) if commands::is_command(&input) => {
+        Routed::Input(input) if input.control_text().is_some() && commands::is_command(&input) => {
             if commands.send(input).is_err() {
                 warn!("command worker stopped; command dropped");
             }
         }
-        Routed::Input(input) if roster_chat(input.chat) && roster::is_command(&input) => {
+        Routed::Input(input)
+            if input.control_text().is_some()
+                && roster_chat(input.chat)
+                && roster::is_command(&input) =>
+        {
             if roster.send(roster::Input::Command(input)).is_err() {
                 warn!("device list worker stopped; command dropped");
             }

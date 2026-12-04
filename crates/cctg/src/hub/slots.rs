@@ -444,7 +444,8 @@ use super::subagents::{
     self, AgentCall, AgentIndex, BodyInput, Candidates, Reports, Scan, Stopped,
 };
 use super::updates::{
-    self, CallbackInput, ConnectInput, ForwardInput, Inbound, InviteInput, MemberUpdate, Origin,
+    self, CallbackInput, ConnectInput, ForwardInput, Inbound, InboundMedia, InviteInput,
+    MemberUpdate, Origin,
 };
 use super::voice::{self, Hear, Heard};
 use crate::channel::is_request_id;
@@ -5345,7 +5346,7 @@ impl Slots {
         if self.registry.private
             && !input.forwarded
             && input.media.is_none()
-            && let Some(command) = share_command(input.text.as_deref())
+            && let Some(command) = share_command(input.control_text())
         {
             self.on_share_command(input, command);
             return;
@@ -5356,7 +5357,7 @@ impl Slots {
                 && self.options.menu
             {
                 self.on_private_general(private, &input);
-            } else if input.chat.is_private() && is_start(input.text.as_deref()) {
+            } else if input.chat.is_private() && is_start(input.control_text()) {
                 self.send_messages(vec![message_op(
                     input.place(),
                     PRIVATE_START_TEXT.to_owned(),
@@ -5447,7 +5448,7 @@ impl Slots {
         // An answer to an open question never goes to the session.
         // A question that went on as its twin in a mirror topic (lost in a
         // private chat, TASK-063) is answered there too.
-        if let Some(text) = input.text.as_deref()
+        if let Some(text) = input.control_text()
             && !input.forwarded
             && (self.answer_question(asked.0, asked.1, text)
                 || (asked.0 != place && self.answer_question(place, input.reply_to, text)))
@@ -5482,7 +5483,11 @@ impl Slots {
     /// slot's session.
     fn take_in(&mut self, slot: SlotId, place: Place, thread_id: i64, input: Inbound) {
         let key = input.key();
-        let duration = input.media.as_ref().and_then(|media| media.duration);
+        let duration = input
+            .media
+            .as_ref()
+            .and_then(InboundMedia::classic)
+            .and_then(|media| media.duration);
         // A message that addresses the agent (TASK-080) in a group the slot
         // is shared to from its owner's private chat (TASK-077's mentions,
         // in either mode; never the slot's own group topic, a fallback view
@@ -5500,9 +5505,37 @@ impl Slots {
             })
             .map(|bot| bot.username.clone());
         self.note_mention_burst(slot, place.chat, &input, mention_of.is_some());
+        let can_command = input.control_text().is_some() && !input.forwarded;
+        let mut attachments = Vec::new();
         let (text, file) = match (input.text, input.media) {
+            (Some(text), Some(InboundMedia::Rich { files, .. })) => {
+                for media in files {
+                    if media
+                        .file
+                        .size
+                        .is_some_and(|size| size > files::MAX_DOWNLOAD)
+                    {
+                        self.notify_author(slot, place, buffer::TOO_BIG_NOTICE);
+                    } else {
+                        let caption = media.caption.unwrap_or_default();
+                        let line = updates::caption_line(&caption);
+                        let part = if text.contains(&line) {
+                            buffer::Continuation::CaptionInBody
+                        } else {
+                            buffer::Continuation::CaptionMissing
+                        };
+                        let caption = match &mention_of {
+                            Some(bot) => mention::unmention(&caption, bot),
+                            None => caption,
+                        };
+                        attachments.push((media.file, caption, part));
+                    }
+                }
+                (text, None)
+            }
+
             (Some(text), _) => (text, None),
-            (None, Some(media)) => {
+            (None, Some(InboundMedia::Classic(media))) => {
                 let size = media.file.size.unwrap_or_default();
                 if size > files::MAX_DOWNLOAD {
                     info!(
@@ -5516,14 +5549,14 @@ impl Slots {
                 }
                 (media.caption.unwrap_or_default(), Some(media.file))
             }
-            (None, None) => {
+            (None, None | Some(InboundMedia::Rich { .. })) => {
                 self.notify_author(slot, place, buffer::UNSUPPORTED_NOTICE);
                 return;
             }
         };
         // A forward is someone else's words and a caption goes with a file:
         // neither is a command.
-        if !input.forwarded
+        if can_command
             && file.is_none()
             && let Some(command) = console::classify(&text)
         {
@@ -5566,7 +5599,7 @@ impl Slots {
             );
             self.echo(slot, place, echo);
         }
-        if file.is_some() {
+        if file.is_some() || !attachments.is_empty() {
             self.end_gather(slot);
         } else {
             self.gather(slot, key);
@@ -5576,24 +5609,36 @@ impl Slots {
             Some(username) => mention::unmention(&text, username),
             None => text,
         };
-        self.park(
-            slot,
-            Parked {
-                chat: input.chat,
-                message_id: input.message_id,
-                thread_id,
+        let body = Parked {
+            continuation: None,
+            chat: input.chat,
+            message_id: input.message_id,
+            thread_id,
+            text,
+            reply_to: input.reply_to,
+            quote: input.quote,
+            forwarded: input.forwarded,
+            file,
+            from_name: input.from_name,
+            from_username: input.from_username,
+            history,
+            mention: mention_of.is_some(),
+            voice,
+        };
+        let files = attachments
+            .into_iter()
+            .map(|(file, text, part)| Parked {
                 text,
-                reply_to: input.reply_to,
-                quote: input.quote,
-                forwarded: input.forwarded,
-                file,
-                from_name: input.from_name,
-                from_username: input.from_username,
-                history,
-                mention: mention_of.is_some(),
-                voice,
-            },
-        );
+                file: Some(file),
+                continuation: Some(part),
+                quote: None,
+                history: None,
+                mention: false,
+                voice: None,
+                ..body.clone()
+            })
+            .collect();
+        self.park(slot, body, files);
         self.flush(slot);
     }
 
@@ -5930,8 +5975,7 @@ impl Slots {
             .and_then(|entry| entry.views.iter().find(|view| view.chat == place.chat));
         let console = !input.forwarded
             && input
-                .text
-                .as_deref()
+                .control_text()
                 .is_some_and(|text| console::classify(text).is_some());
         matches!(place.chat, Chat::Group(_))
             && self
@@ -6096,11 +6140,17 @@ impl Slots {
             .map(|id| (id, input.clone()));
         let forward = input.forwarded.then(|| input.clone());
         let key = input.key();
-        let duration = input.media.as_ref().and_then(|media| media.duration);
+        let duration = input
+            .media
+            .as_ref()
+            .and_then(InboundMedia::classic)
+            .and_then(|media| media.duration);
         let (text, file) = match (input.text, input.media) {
             (Some(text), _) => (text, None),
-            (None, Some(media)) => (media.caption.unwrap_or_default(), Some(media.file)),
-            (None, None) => return,
+            (None, Some(InboundMedia::Classic(media))) => {
+                (media.caption.unwrap_or_default(), Some(media.file))
+            }
+            (None, None | Some(InboundMedia::Rich { .. })) => return,
         };
         let part = mention::part(
             &text,
@@ -6348,7 +6398,7 @@ impl Slots {
     /// message and tells the topic once per offline period; a running
     /// session without an agent is told once per period too (a dead one
     /// gets its Resume message from [`Self::offer_resume`]).
-    fn park(&mut self, slot: SlotId, parked: Parked) {
+    fn park(&mut self, slot: SlotId, parked: Parked, files: Vec<Parked>) {
         let ordinal = self.ordinal(slot);
         let offline = self.live_agent(slot).is_none();
         let dead = self.registry.state(slot) == SlotState::Dead;
@@ -6357,7 +6407,9 @@ impl Slots {
             return;
         };
         // The file on its way to the agent is not the one an overflow drops.
-        let dropped = entry.buffer.push(parked, self.fetching.contains_key(&slot));
+        let dropped = entry
+            .buffer
+            .push_post(parked, files, self.fetching.contains_key(&slot));
         let tell_overflow = dropped && !entry.buffer.overflow_told;
         let tell_queued = offline && !dead && !entry.buffer.queued_told;
         self.registry.dirty = true;
@@ -6505,7 +6557,11 @@ impl Slots {
                 continue;
             }
             handed += taken.len();
-            let ids: Vec<MessageKey> = taken.iter().map(Parked::key).collect();
+            let ids: Vec<MessageKey> = taken
+                .iter()
+                .filter(|m| m.continuation.is_none())
+                .map(Parked::key)
+                .collect();
             let seen = self.receipts_of(conn, &ids);
             if let Some(stream) = self
                 .registry
@@ -6577,7 +6633,8 @@ impl Slots {
         let kind = file.kind.as_str();
         // A caption, a history (TASK-077) or recognized words (TASK-085)
         // go without the file.
-        let words = parked.has_words();
+        let words =
+            parked.has_words() && parked.continuation != Some(buffer::Continuation::CaptionInBody);
         if !bound.files {
             if words
                 && bound
@@ -6604,7 +6661,9 @@ impl Slots {
             // A mention's history (TASK-077) or recognized words (TASK-085)
             // go without the file.
             let history = parked.history.is_some();
-            let words = history || parked.voice_heard();
+            let words = history
+                || parked.voice_heard()
+                || parked.continuation == Some(buffer::Continuation::CaptionMissing);
             if words
                 && bound
                     .to_agent
@@ -6724,8 +6783,8 @@ impl Slots {
             .registry
             .slot(slot)
             .and_then(|entry| entry.buffer.messages.front())
-            .map(|parked| (parked.key(), parked.place()));
-        let Some((_, place)) = front.filter(|(key, _)| *key == message) else {
+            .map(|parked| (parked.key(), parked.place(), parked.continuation));
+        let Some((_, place, continuation)) = front.filter(|(key, _, _)| *key == message) else {
             return;
         };
         // Its caption goes on without the file: only the file is asked for
@@ -6738,7 +6797,9 @@ impl Slots {
                 // (TASK-085) do not go with a file that did not come: the
                 // message stays, as words only.
                 Some(parked)
-                    if (parked.history.is_some() || parked.voice_heard())
+                    if (parked.history.is_some()
+                        || parked.voice_heard()
+                        || parked.continuation == Some(buffer::Continuation::CaptionMissing))
                         && !matches!(outcome, Fetched::Handed { .. }) =>
                 {
                     parked.file = None;
@@ -6757,7 +6818,8 @@ impl Slots {
                     ordinal,
                     size, "file of a kept message handed to the session agent"
                 );
-                if let Some((session, conn)) = self.live_agent(slot)
+                if continuation.is_none()
+                    && let Some((session, conn)) = self.live_agent(slot)
                     && !self.receipts_of(conn, &[message]).is_empty()
                     && let Some(stream) = self
                         .registry
@@ -6767,7 +6829,9 @@ impl Slots {
                 {
                     stream::receipt(stream, message);
                 }
-                self.react(message, stream::ACCEPTED);
+                if continuation.is_none() {
+                    self.react(message, stream::ACCEPTED);
+                }
             }
             _ if voice_words => {
                 self.notify_author(slot, place, buffer::VOICE_FILE_FAILED_NOTICE);
@@ -7242,12 +7306,22 @@ impl Slots {
         let Some(entry) = self.registry.slot(slot) else {
             return parts;
         };
-        for parked in entry
+        for (i, parked) in entry
             .buffer
             .messages
             .iter()
             .take_while(|parked| parked.file.is_none())
+            .enumerate()
         {
+            if !parts.is_empty()
+                && entry
+                    .buffer
+                    .messages
+                    .get(i + 1)
+                    .is_some_and(|next| next.continuation.is_some())
+            {
+                break; // a rich body introduces its own group
+            }
             if parts.first().is_some_and(|first| {
                 (first.place(), first.reply_to) != (parked.place(), parked.reply_to)
             }) || (!parts.is_empty() && parked.pending())
@@ -9446,7 +9520,7 @@ impl Slots {
     ) -> Option<Inbound> {
         let behind = self.held.iter().any(|held| held.place() == place);
         let (asked_place, asked_reply) = asked;
-        let unknown_reply = input.text.is_some()
+        let unknown_reply = input.control_text().is_some()
             && !input.forwarded
             && asked_reply.is_some_and(|reply_to| {
                 self.questions
@@ -15107,7 +15181,7 @@ impl Slots {
     /// (TASK-073): `/start` and `/menu` send the menu again and go; anything
     /// else is told where to write.
     fn on_private_general(&mut self, chat: PrivateChat, input: &Inbound) {
-        let text = input.text.as_deref();
+        let text = input.control_text();
         if !is_start(text) && !is_menu(text) {
             self.tell_foreign(input.place(), PRIVATE_GENERAL_MENU_NOTICE);
             return;
@@ -18175,6 +18249,7 @@ fn album_of(input: &Inbound) -> Option<&str> {
     input
         .media
         .as_ref()
+        .and_then(InboundMedia::classic)
         .and_then(|media| media.album.as_deref())
 }
 
@@ -18187,17 +18262,26 @@ fn mentioned(bot: &MentionBot, input: &Inbound, heard_posts: &VecDeque<MessageKe
     if input.forwarded {
         return false;
     }
-    let words = input.text.as_deref().or_else(|| {
-        input
-            .media
-            .as_ref()
-            .and_then(|media| media.caption.as_deref())
-    });
+    let addressed = |words: &str| mention::mentions(words, &bot.username);
+    let in_words = input.text.as_deref().is_some_and(addressed)
+        || match &input.media {
+            Some(InboundMedia::Classic(media)) if input.text.is_none() => {
+                media.caption.as_deref().is_some_and(addressed)
+            }
+            Some(InboundMedia::Rich {
+                files,
+                unfiled_captions,
+            }) => files
+                .iter()
+                .filter_map(|media| media.caption.as_deref())
+                .chain(unfiled_captions.iter().map(String::as_str))
+                .any(addressed),
+            _ => false,
+        };
     let to_words_post = input
         .reply_to
         .is_some_and(|id| heard_posts.contains(&MessageKey::new(input.chat, id)));
-    words.is_some_and(|words| mention::mentions(words, &bot.username))
-        || (input.reply_from == Some(bot.id) && !to_words_post)
+    in_words || (input.reply_from == Some(bot.id) && !to_words_post)
 }
 
 /// A voice message of `duration` seconds and `size` bytes, as Telegram
@@ -32108,7 +32192,7 @@ again"
             reply_to: None,
             quote: None,
             forwarded: false,
-            media: Some(crate::hub::updates::Media {
+            media: Some(InboundMedia::Classic(crate::hub::updates::Media {
                 file: Attachment {
                     kind: crate::wire::FileKind::Photo,
                     file_id: file_id.into(),
@@ -32118,7 +32202,7 @@ again"
                 caption: caption.map(str::to_owned),
                 album: None,
                 duration: None,
-            }),
+            })),
             from_name: None,
             from_username: false,
             author: None,
@@ -32255,6 +32339,256 @@ again"
             }
         }
         (texts, reacted)
+    }
+
+    /// Use the same parse, allowlist and command/roster dispatch as the poll.
+    fn rich_post(
+        chat: Chat,
+        thread: Option<i64>,
+        message: i64,
+        fields: serde_json::Value,
+    ) -> Control {
+        use serde_json::json;
+        let group = GroupChat::of(0);
+        let (id, kind) = match chat {
+            Chat::Group(g) => (g.expose(), "supergroup"),
+            Chat::Private(p) => (p.expose(), "private"),
+        };
+        let mut msg = json!({"message_id":message,"from":{"id":7},"chat":{"type":kind,"id":id},"is_topic_message":thread.is_some(),"message_thread_id":thread});
+        msg.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let (_, mut routed) = updates::route_batch_with(
+            vec![json!({"update_id":message,"message":msg})],
+            None,
+            &super::super::groups::KnownGroups::of([group]),
+            &[7].into_iter().collect(),
+            true,
+        );
+        let (commands, mut cmd_rx) = mpsc::unbounded_channel();
+        let (roster, mut roster_rx) = mpsc::unbounded_channel();
+        let (control, mut rx) = mpsc::unbounded_channel();
+        super::super::route_inbound(&commands, &roster, &control, BOT_ID, group)(
+            routed.pop().unwrap(),
+        );
+        assert!(cmd_rx.try_recv().is_err() && roster_rx.try_recv().is_err());
+        rx.try_recv()
+            .expect("post goes to slots, not a command worker")
+    }
+
+    #[tokio::test]
+    async fn rich_private_commands_are_posts_and_general_keeps_its_hint() {
+        use serde_json::json;
+        let dir = TempDir::new("rich-private");
+        let (mut slots, mut work) = shared_slot(
+            &dir,
+            Options {
+                menu: true,
+                ..mention_options()
+            },
+        );
+        let mut agent = mention_agent(&mut slots, 1, 64, false);
+        slots.pump();
+        let _ = all_work(&mut work);
+        for (i, word) in ["/menu", "/brief"].into_iter().enumerate() {
+            let thread = (i == 1).then_some(700);
+            let msg = 40 + i as i64;
+            slots.on_control(rich_post(private_owner(),thread,msg,json!({"text":word,"rich_message":{"blocks":[{"type":"paragraph","text":word},{"type":"photo","photo":[{"file_id":"p"}]}]}})));
+            slots.pump();
+            let ops = all_work(&mut work);
+            assert!(
+                !ops.iter()
+                    .any(|(_, op)| matches!(op,Op::Delete{message_id,..} if *message_id==msg))
+            );
+            if thread.is_none() {
+                assert!(ops.iter().any(
+                    |(_, op)| matches!(op,Op::Send{text,..} if text==PRIVATE_GENERAL_MENU_NOTICE)
+                ));
+            } else {
+                assert_eq!(mention_contents(&got(&mut agent)), ["/brief\n\n[фото]"]);
+                assert_eq!(ops.iter().filter(|(_,op)| matches!(op,Op::Send{text,chat:Chat::Group(_),..} if text.contains("[фото]"))).count(),1);
+                assert_eq!(reactions_on(&ops), [msg]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rich_reply_is_not_an_answer_to_an_open_question() {
+        use serde_json::json;
+        let mut rig = rig(Fake::default(), message_options());
+        two_live_slots(&mut rig, false).await;
+        let answered = question_ask(&rig, A).await;
+        let ops = settled(&rig, |ops| prompts(ops).len() == 1).await;
+        let (_, _, id) = prompts(&ops).remove(0);
+        rig.control.send(rich_post(Chat::GROUP,Some(100),51,json!({"rich_message":{"blocks":[{"type":"paragraph","text":"reply"},{"type":"document","document":{"file_id":"d"}}]},"reply_to_message":{"message_id":id,"text":"ask"}}))).unwrap();
+        let ops = settled(&rig, |ops| {
+            ops.iter()
+                .any(|op| matches!(op, Op::React { message_id: 51, .. }))
+        })
+        .await;
+        assert!(!edited_to(&ops, id, questions::ANSWERED_TITLE));
+        let texts = inbound_contents(&received(&mut rig, 0).await);
+        assert_eq!(texts, ["> ask\n\nreply\n\n[документ]"]);
+        rig.control
+            .send(press_of(
+                "done",
+                id,
+                &questions::callback_data(&question_id(&ops, 0), 0, questions::Press::Terminal),
+            ))
+            .unwrap();
+        assert_eq!(question_answer(answered).await, None);
+    }
+
+    #[tokio::test]
+    async fn rich_media_drains_after_resume_one_transfer_at_a_time() {
+        use serde_json::json;
+        let dir = TempDir::new("rich-files-resume");
+        let (mut slots, mut work, mut done) = file_slots(
+            &dir,
+            TelegramFiles([("v".into(), b"voice".to_vec())].into()),
+        );
+        slots.on_hook(&end(A, 10));
+        slots.on_control(rich_post(
+            Chat::GROUP,
+            Some(100),
+            30,
+            json!({"rich_message":{"blocks":[
+            {"type":"document","document":{"file_id":"too big","file_size":files::MAX_DOWNLOAD+1}},
+            {"type":"document","document":{"file_id":"missing"}},
+            {"type":"voice_note","voice_note":{"file_id":"v"},"caption":{"text":"first"}},
+            {"type":"voice_note","voice_note":{"file_id":"v"},"caption":{"text":"second"}}]}}),
+        ));
+        assert!(slots.fetching.is_empty());
+        let buf = &slots.registry.slots[0].buffer;
+        let persisted = serde_json::to_vec(buf).unwrap();
+        let back: buffer::Buffer = serde_json::from_slice(&persisted).unwrap();
+        assert_eq!(buf, &back);
+        assert_eq!(back.messages.len(), 4);
+        assert!(
+            back.messages
+                .iter()
+                .all(|part| part.message_id == 30 && part.voice.is_none())
+        );
+        assert!(
+            back.messages[0].continuation.is_none()
+                && back
+                    .messages
+                    .iter()
+                    .skip(1)
+                    .all(|p| p.continuation.is_some())
+        );
+        slots.registry.slots[0].buffer = back;
+        slots.on_hook(&resumed(A, 11));
+        let mut agent = connect_files(&mut slots, 1, A, Some(11), true);
+        slots.pump();
+        assert_eq!(got(&mut agent).inbounds.len(), 1);
+        // A transcript receipt can be consumed before its attachments arrive.
+        let stream = slots
+            .registry
+            .sessions
+            .get_mut(A)
+            .unwrap()
+            .stream
+            .as_mut()
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut stream.receipts),
+            [MessageKey::new(Chat::GROUP, 30)]
+        );
+        let first = slots.fetching[&SlotId(0)].transfer_id;
+        fetched(&mut slots, &mut done).await; // missing file fails
+        let second = slots.fetching[&SlotId(0)].transfer_id;
+        assert_ne!(first, second);
+        slots.on_fetched(SlotId(0), first, Fetched::Handed { size: 99 });
+        assert_eq!(slots.fetching[&SlotId(0)].transfer_id, second);
+        assert_eq!(buffered(&slots, 0), [30, 30]);
+        fetched(&mut slots, &mut done).await;
+        assert_ne!(second, slots.fetching[&SlotId(0)].transfer_id);
+        // Drain the first transfer as a live agent would: the sender paces
+        // subsequent frames by the existing link queue's high-water mark.
+        assert_eq!(got(&mut agent).files, ["first"]);
+        fetched(&mut slots, &mut done).await;
+        assert_eq!(got(&mut agent).files, ["second"]);
+        let (notices, reactions) = topic_ops(&mut work);
+        assert_eq!(reactions, [30]);
+        assert!(
+            slots.registry.sessions[A]
+                .stream
+                .as_ref()
+                .unwrap()
+                .receipts
+                .is_empty()
+        );
+        assert!(notices.iter().any(|s| s == buffer::FETCH_FAILED_NOTICE));
+        assert!(notices.iter().any(|s| s == buffer::TOO_BIG_NOTICE));
+        assert!(notices.iter().all(|s| !s.contains("распозна")));
+    }
+
+    #[tokio::test]
+    async fn rich_mention_checks_captions_beyond_the_body_and_keeps_one_history_part() {
+        use serde_json::json;
+        let dir = TempDir::new("rich-mention");
+        let (mut slots, mut work) = shared_slot(&dir, mention_options());
+        let mut agent = mention_agent(&mut slots, 1, 64, false);
+        slots.pump();
+        let _ = all_work(&mut work);
+        let post = |id, text: &str, caption: &str| {
+            rich_post(
+                Chat::GROUP,
+                Some(100),
+                id,
+                json!({"rich_message":{"blocks":[{"type":"paragraph","text":text},{"type":"document","document":{"file_id":"d"},"caption":{"text":caption}}]}}),
+            )
+        };
+        slots.on_control(post(11, "kept", "caption"));
+        assert_eq!(backlog_of(&slots), ["kept\n\n[документ: caption]"]);
+        assert!(slots.fetching.is_empty() && got(&mut agent).inbounds.is_empty());
+        slots.on_control(post(12, &"界".repeat(24_000), "@cctg_bot: separately"));
+        let got1 = got(&mut agent);
+        assert_eq!(got1.inbounds.len(), 2);
+        assert!(got1.inbounds[0].0.contains("kept\n\n[документ: caption]"));
+        assert!(got1.inbounds[0].0.contains(buffer::MENTION_MARK));
+        assert_eq!(got1.inbounds[1].0, "separately");
+        assert!(
+            got1.inbounds
+                .iter()
+                .all(|(_, m)| m.get("file_path").is_none())
+        );
+        assert!(backlog_of(&slots).is_empty());
+        slots.on_control(post(13, "@cctg_bot: inline", "shown"));
+        let got2 = got(&mut agent);
+        assert_eq!(got2.inbounds.len(), 1);
+        assert!(got2.inbounds[0].0.ends_with("inline\n\n[документ: shown]"));
+        slots.pump();
+        assert_eq!(reactions_on(&all_work(&mut work)), [12, 13]);
+        // The only mention belongs to an unavailable block after the cut.
+        slots.on_control(rich_post(Chat::GROUP,Some(100),14,serde_json::json!({"rich_message":{"blocks":[
+            {"type":"paragraph","text":"界".repeat(24000)}, {"type":"document","caption":{"text":"@cctg_bot"}}]}})));
+        assert_eq!(got(&mut agent).inbounds[0].1["mention"], "true");
+    }
+
+    #[tokio::test]
+    async fn rich_file_finishes_the_preceding_burst_before_its_own_body() {
+        use serde_json::json;
+        let dir = TempDir::new("rich-gather");
+        let (mut slots, _, _done) = file_slots(&dir, TelegramFiles(Default::default()));
+        slots.options.gather_quiet = GATHER_QUIET;
+        slots.options.gather_max = GATHER_MAX;
+        let mut agent = connect_files(&mut slots, 1, A, Some(10), false);
+        slots.on_control(say(Some(100), 1, Some("one")));
+        slots.on_control(say(Some(100), 2, Some("two")));
+        assert!(got(&mut agent).inbounds.is_empty());
+        slots.on_control(rich_post(
+            Chat::GROUP,
+            Some(100),
+            3,
+            json!({"rich_message":{"blocks":[{"type":"photo","photo":[{"file_id":"p"}]}]}}),
+        ));
+        let got = got(&mut agent);
+        assert_eq!(got.inbounds.len(), 2);
+        assert_eq!(got.inbounds[0].1["message_ids"], "1,2");
+        assert_eq!(got.inbounds[1].1["message_id"], "3");
+        assert_eq!(got.inbounds[1].0, "[фото]");
     }
 
     #[tokio::test]
@@ -33637,6 +33971,7 @@ again"
         slots.on_hook(&start(A, 10));
         let private = Chat::Private(PrivateChat::of_user(OWNER));
         let parked = |chat, message_id| Parked {
+            continuation: None,
             chat,
             message_id,
             thread_id: 100,
@@ -41595,7 +41930,7 @@ again"
         let _ = all_work(&mut work);
         let photo_by = |message_id: i64, caption: &str| {
             Control::Message(Inbound {
-                media: Some(crate::hub::updates::Media {
+                media: Some(InboundMedia::Classic(crate::hub::updates::Media {
                     file: Attachment {
                         kind: crate::wire::FileKind::Photo,
                         file_id: "p".into(),
@@ -41605,7 +41940,7 @@ again"
                     caption: Some(caption.into()),
                     album: None,
                     duration: None,
-                }),
+                })),
                 text: None,
                 ..match group_by(message_id, "", "Анна", None) {
                     Control::Message(input) => input,
@@ -41635,7 +41970,7 @@ again"
     /// `caption` (TASK-077 review F1).
     fn album_photo(message_id: i64, file_id: &str, album: &str, caption: Option<&str>) -> Control {
         Control::Message(Inbound {
-            media: Some(crate::hub::updates::Media {
+            media: Some(InboundMedia::Classic(crate::hub::updates::Media {
                 file: Attachment {
                     kind: crate::wire::FileKind::Photo,
                     file_id: file_id.into(),
@@ -41645,7 +41980,7 @@ again"
                 caption: caption.map(str::to_owned),
                 album: Some(album.into()),
                 duration: None,
-            }),
+            })),
             text: None,
             ..match group_by(message_id, "", "Анна", None) {
                 Control::Message(input) => input,
@@ -41848,7 +42183,7 @@ again"
         let Control::Message(mut lone) = album_photo(12, "w", "-", None) else {
             unreachable!()
         };
-        if let Some(media) = lone.media.as_mut() {
+        if let Some(InboundMedia::Classic(media)) = lone.media.as_mut() {
             media.album = None;
         }
         slots.on_control(Control::Message(lone));
@@ -42574,7 +42909,7 @@ again"
         let file = |control: Control| match control {
             Control::Message(input) => Control::Message(Inbound {
                 text: None,
-                media: Some(crate::hub::updates::Media {
+                media: Some(InboundMedia::Classic(crate::hub::updates::Media {
                     file: Attachment {
                         kind: crate::wire::FileKind::Photo,
                         file_id: "f".into(),
@@ -42584,7 +42919,7 @@ again"
                     caption: None,
                     album: Some("album".into()),
                     duration: None,
-                }),
+                })),
                 ..input
             }),
             other => other,
@@ -45336,7 +45671,7 @@ again"
             reply_to: None,
             quote: None,
             forwarded: false,
-            media: Some(crate::hub::updates::Media {
+            media: Some(InboundMedia::Classic(crate::hub::updates::Media {
                 file: Attachment {
                     kind: FileKind::Voice,
                     file_id: "v".into(),
@@ -45346,7 +45681,7 @@ again"
                 caption: None,
                 album: None,
                 duration,
-            }),
+            })),
             from_name: from_name.map(str::to_owned),
             from_username: false,
             author: Some(from_name.unwrap_or(SHARER).to_owned()),

@@ -4665,6 +4665,7 @@ mod tests {
             .views
             .push(View::new(Chat::Group(GroupChat::of(-1002))));
         other.buffer.messages.push_back(crate::hub::buffer::Parked {
+            continuation: None,
             chat: Chat::GROUP,
             message_id: 5,
             thread_id: 700,
@@ -5551,6 +5552,7 @@ mod tests {
         let buffer = &mut registry.slots[0].buffer;
         buffer.push(
             Parked {
+                continuation: None,
                 chat: Chat::GROUP,
                 message_id: 5,
                 thread_id: 100,
@@ -6357,6 +6359,7 @@ mod tests {
             .buffer
             .messages
             .push_back(crate::hub::buffer::Parked {
+                continuation: None,
                 chat: Chat::GROUP,
                 message_id: 5,
                 thread_id: 700,
