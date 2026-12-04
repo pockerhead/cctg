@@ -581,9 +581,17 @@ impl BotApi {
         place: Place,
         document: &Document,
         notify: bool,
+        reply_to: Option<i64>,
     ) -> Result<Message, ApiError> {
-        self.send_file("sendDocument", "document", place, document, notify)
-            .await
+        self.send_file(
+            "sendDocument",
+            "document",
+            place,
+            document,
+            notify,
+            reply_to,
+        )
+        .await
     }
 
     /// `sendPhoto` of a JPEG, PNG or WebP of at most 10 MB (TASK-032).
@@ -593,7 +601,7 @@ impl BotApi {
         document: &Document,
         notify: bool,
     ) -> Result<Message, ApiError> {
-        self.send_file("sendPhoto", "photo", place, document, notify)
+        self.send_file("sendPhoto", "photo", place, document, notify, None)
             .await
     }
 
@@ -650,6 +658,7 @@ impl BotApi {
         place: Place,
         document: &Document,
         notify: bool,
+        reply_to: Option<i64>,
     ) -> Result<Message, ApiError> {
         let part = reqwest::multipart::Part::bytes(document.bytes.clone())
             .file_name(document.file_name.clone());
@@ -661,6 +670,12 @@ impl BotApi {
         }
         if let Some(thread_id) = place.thread {
             form = form.text("message_thread_id", thread_id.to_string());
+        }
+        if let Some(id) = reply_to {
+            form = form.text(
+                "reply_parameters",
+                serde_json::json!({"message_id": id}).to_string(),
+            );
         }
         if let Some(caption) = &document.caption {
             form = form.text("caption", caption.clone());
@@ -903,6 +918,9 @@ fn parse_envelope<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Ap
             .unwrap_or_else(|| "no description".to_owned()),
     })
 }
+
+#[cfg(test)]
+pub(super) use tests::{http_answer, recording_server, test_api};
 
 #[cfg(test)]
 mod tests {
@@ -1154,6 +1172,13 @@ mod tests {
     async fn fake_server(
         answers: Vec<Vec<u8>>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        recording_server(answers, Default::default()).await
+    }
+
+    pub(crate) async fn recording_server(
+        answers: Vec<Vec<u8>>,
+        bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1183,17 +1208,18 @@ mod tests {
                 }
                 // The whole body is read before the answer (an early answer
                 // can be lost to a reset on Windows).
+                let mut body = Vec::new();
                 if chunked {
-                    let mut body = Vec::new();
                     while !body.ends_with(b"0\r\n\r\n") {
                         let mut byte = [0u8];
                         stream.read_exact(&mut byte).await.unwrap();
                         body.push(byte[0]);
                     }
                 } else {
-                    let mut body = vec![0; length];
+                    body.resize(length, 0);
                     stream.read_exact(&mut body).await.unwrap();
                 }
+                bodies.lock().unwrap().push(body);
                 let mut stream = stream.into_inner();
                 stream.write_all(&answer).await.unwrap();
                 stream.shutdown().await.unwrap();
@@ -1241,7 +1267,7 @@ mod tests {
         assert_eq!(floods.count(Instant::now()), 2);
     }
 
-    fn test_api(url: &str) -> BotApi {
+    pub(crate) fn test_api(url: &str) -> BotApi {
         let token = super::super::config::Config::from_vars(|name| match name {
             "CCTG_BOT_TOKEN" => Some("777:test-token".to_owned()),
             "CCTG_CHAT_ID" => Some("-1001".to_owned()),
@@ -1254,7 +1280,7 @@ mod tests {
     }
 
     /// A raw HTTP answer with `head` lines, closing the connection.
-    fn http_answer(status: &str, head: &str, body: &[u8]) -> Vec<u8> {
+    pub(crate) fn http_answer(status: &str, head: &str, body: &[u8]) -> Vec<u8> {
         let mut answer =
             format!("HTTP/1.1 {status}\r\n{head}connection: close\r\n\r\n").into_bytes();
         answer.extend_from_slice(body);

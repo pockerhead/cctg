@@ -165,6 +165,7 @@ fn rich_send(text: &str, notify: bool) -> Op {
     let mut chunks = chunks(text);
     let last = chunks.pop().unwrap();
     Op::Send {
+        origin: None,
         chat: GROUP,
         thread_id: Some(5),
         text: last.text,
@@ -262,6 +263,7 @@ async fn a_refused_rich_answer_goes_as_its_html_messages_without_loss() {
 #[tokio::test]
 async fn a_rich_write_into_a_message_and_its_html_fallback() {
     let write = || Op::Stream {
+        origin: None,
         chat: GROUP,
         thread_id: 5,
         text: "Смотрю.\n• Bash: a<b ✓".to_owned(),
@@ -314,6 +316,7 @@ async fn a_rich_write_into_a_message_and_its_html_fallback() {
 #[tokio::test]
 async fn a_new_rich_stream_message_goes_as_send_rich_message() {
     let line = |notify: bool| Op::Stream {
+        origin: None,
         chat: GROUP,
         thread_id: 5,
         text: "Смотрю.".to_owned(),

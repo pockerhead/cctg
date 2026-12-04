@@ -1,0 +1,4 @@
+{"type":"user","promptId":"turn-a","isMeta":true,"message":{"role":"user","content":"<channel source=\"cctg\" place=\"private\" message_id=\"42\" thread_id=\"9\">same</channel>"}}
+{"type":"user","promptId":"turn-a","isMeta":true,"message":{"role":"user","content":"<channel source=\"cctg\" place=\"private\" message_id=\"42\" thread_id=\"bad\">same</channel>"}}
+{"type":"user","promptId":"turn-a","isMeta":true,"message":{"role":"user","content":"<channel source=\"cctg\" place=\"private\" message_id=\"42\" thread_id=\"9\" origin=\"frontend\">same</channel>"}}
+{"type":"attachment","promptId":"executing-turn","attachment":{"type":"queued_command","prompt":"<channel source=\"cctg\" place=\"private\" message_id=\"42\" thread_id=\"9\">same</channel>"}}

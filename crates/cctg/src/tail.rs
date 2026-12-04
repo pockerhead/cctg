@@ -730,7 +730,15 @@ fn skip_line(reader: &mut impl BufRead) -> Option<u64> {
 fn item(event: StreamEvent) -> Option<StreamItem> {
     Some(match event {
         StreamEvent::Prompt(text) => StreamItem::Prompt { text: cap(text) },
-        StreamEvent::Channel { place, message_id } => StreamItem::Channel {
+        StreamEvent::Channel {
+            place,
+            message_id,
+            thread_id,
+            prompt_id,
+        } => StreamItem::Channel {
+            prompt_id: prompt_id
+                .filter(|id| !id.is_empty() && id.len() <= crate::wire::MAX_PROMPT_ID),
+            thread_id,
             message_id,
             private: place == ChannelPlace::Private,
         },
@@ -757,7 +765,8 @@ fn item_len(item: &StreamItem) -> usize {
             | StreamItem::Thinking { text } => text.len(),
             StreamItem::Call { id, line } => id.len() + line.len(),
             StreamItem::Result { id, error } => id.len() + error.as_ref().map_or(0, String::len),
-            StreamItem::Channel { .. } | StreamItem::TurnEnd | StreamItem::Other => 0,
+            StreamItem::Channel { prompt_id, .. } => prompt_id.as_ref().map_or(0, String::len),
+            StreamItem::TurnEnd | StreamItem::Other => 0,
         }
 }
 

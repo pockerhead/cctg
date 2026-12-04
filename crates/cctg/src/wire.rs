@@ -43,6 +43,8 @@ use tokio::time::Instant;
 pub const VERSION: u32 = 1;
 /// Longest accepted agent-link line, newline included.
 pub const MAX_LINE: usize = 1 << 20;
+/// Upper bound for an optional transcript / Stop correlation key.
+pub const MAX_PROMPT_ID: usize = 256;
 /// Longest accepted hook POST body.
 pub const MAX_HOOK_BODY: usize = 1 << 20;
 pub const HOOK_PATH: &str = "/v1/hook";
@@ -699,6 +701,10 @@ pub enum StreamItem {
         /// so a group record reads as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         private: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<i64>,
     },
     Note {
         text: String,
@@ -1644,6 +1650,8 @@ mod tests {
                         StreamItem::Channel {
                             message_id: 7,
                             private: false,
+                            prompt_id: None,
+                            thread_id: None,
                         },
                         StreamItem::Note { text: "n".into() },
                         StreamItem::Call {
@@ -2271,6 +2279,8 @@ mod tests {
                         StreamItem::Channel {
                             message_id: 3,
                             private: false,
+                            prompt_id: None,
+                            thread_id: None,
                         }
                     ],
                 }],
@@ -3162,6 +3172,8 @@ mod tests {
         let group = StreamItem::Channel {
             message_id: 7,
             private: false,
+            prompt_id: None,
+            thread_id: None,
         };
         assert_eq!(
             serde_json::to_string(&group).unwrap(),
@@ -3170,7 +3182,19 @@ mod tests {
         let private = StreamItem::Channel {
             message_id: 7,
             private: true,
+            prompt_id: None,
+            thread_id: None,
         };
+        let bound = StreamItem::Channel {
+            message_id: 7,
+            private: true,
+            prompt_id: Some("turn".into()),
+            thread_id: Some(3),
+        };
+        assert_eq!(
+            serde_json::to_string(&bound).unwrap(),
+            r#"{"kind":"channel","message_id":7,"private":true,"prompt_id":"turn","thread_id":3}"#
+        );
         let text = serde_json::to_string(&private).unwrap();
         assert_eq!(text, r#"{"kind":"channel","message_id":7,"private":true}"#);
         assert_eq!(serde_json::from_str::<StreamItem>(&text).unwrap(), private);

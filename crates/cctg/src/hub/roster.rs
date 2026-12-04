@@ -428,6 +428,7 @@ pub async fn serve(
                     }
                     if !allowlist.is_owner(input.sender.expose()) {
                         let refusal = Op::Send {
+                            origin: None,
                             chat: input.chat,
                             thread_id: None,
                             text: OWNERS_ONLY.to_owned(),
@@ -467,7 +468,7 @@ pub async fn serve(
                     let (text, keyboard) = list(&devices, None);
                     submit(
                         &outbox,
-                        Op::Send { chat: input.chat, thread_id: None, text, html: None, rich: None, reply_markup: keyboard,
+                        Op::Send { origin: None, chat: input.chat, thread_id: None, text, html: None, rich: None, reply_markup: keyboard,
                             permission: false,
                             reply_to: None,
                             notify: false,
@@ -584,6 +585,7 @@ async fn delete(outbox: &Outbox, message: MessageKey) {
 /// A plain message of this worker into `chat`.
 fn plain(chat: Chat, text: String) -> Op {
     Op::Send {
+        origin: None,
         chat,
         thread_id: None,
         text,
@@ -632,6 +634,7 @@ async fn on_join(
         }
     };
     let op = Op::Send {
+        origin: None,
         chat,
         thread_id: None,
         text,
@@ -702,6 +705,7 @@ async fn on_join_frontend(
     info!("frontend join code minted from Telegram");
     let (text, html) = frontend_message(join, &code);
     let op = Op::Send {
+        origin: None,
         chat,
         thread_id: None,
         text,

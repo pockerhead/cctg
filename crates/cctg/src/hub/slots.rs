@@ -427,6 +427,7 @@ use super::items::{
 use super::mention;
 use super::menu::{self, MenuPress, OwnerPage, Page, RowSandbox, RowState, SlotAction};
 use super::mirror::{Detached, Follow, Landed, Mirror, Write};
+use super::origin::Origins;
 use super::people::{self, Book, Refusal};
 use super::permissions::{self, Edit, Opened, Prompt, Prompts, State};
 use super::pulse::{self, Pulse, Signal};
@@ -437,7 +438,7 @@ use super::registry::{
     cut, share_line,
 };
 use super::roster;
-use super::scheduler::{DEBOUNCE, Delivery, LiveText, Op, Outbox, Outcome, Rich};
+use super::scheduler::{AnswerOrigin, DEBOUNCE, Delivery, LiveText, Op, Outbox, Outcome, Rich};
 use super::status::{self, Activity, Buttons, Press, ShareButton};
 use super::stream::{self, Format, Held, Live, MirrorOp, Open, Step};
 use super::subagents::{
@@ -1714,6 +1715,22 @@ fn refused(kind: RefusalKind, notice: impl Into<String>) -> ActionOutcome {
     }
 }
 
+/// A non-stream Stop may spend one bounded tail page finding its channel
+/// record, never waiting on Telegram. At most one outstanding per session.
+struct OriginRead {
+    place: Option<Place>,
+    conn: u64,
+    until: Instant,
+    // Stops sharing this read are released in ingress order.
+    waiting: Vec<(Option<String>, String)>,
+    stage: OriginStage,
+}
+
+enum OriginStage {
+    Page(oneshot::Receiver<ItemsReply>),
+    Chunk(u64),
+}
+
 /// The fields of one `transcript_chunk`.
 struct Chunk<'a> {
     from: u64,
@@ -1934,8 +1951,7 @@ struct AfterSeparator {
     slot: SlotId,
     session: String,
     text: String,
-    kind: &'static str,
-    notify: bool,
+    kind: TextKind,
     /// Messages it takes; they count as messages into `chat` while it waits
     /// (TASK-069, [`Slots::queued_for`]).
     parts: usize,
@@ -1952,18 +1968,31 @@ struct Choosing {
     held: Option<Box<View>>,
 }
 
+/// The agent reply tool and the Stop answer share formatting, not addressing.
+#[derive(Clone, Copy)]
+enum TextKind {
+    Reply,
+    Answer(Option<AnswerOrigin>),
+}
+impl TextKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reply => "reply",
+            Self::Answer(_) => "answer",
+        }
+    }
+}
+
 /// The messages of [`Slots::send_text`]: with `rich` (TASK-075) one rich
 /// message of the whole text while it fits one ([`rich_form`]), carrying
 /// today's messages for the fallback; else the chunks of
 /// `split_markdown_for_telegram`, or one document when it prefers a file.
-fn text_ops(
-    place: Place,
-    session: &str,
-    text: &str,
-    kind: &str,
-    notify: bool,
-    rich: bool,
-) -> Vec<Op> {
+fn text_ops(place: Place, session: &str, text: &str, kind: TextKind, rich: bool) -> Vec<Op> {
+    let (notify, origin) = match kind {
+        TextKind::Reply => (false, None),
+        TextKind::Answer(origin) => (true, origin),
+    };
+    let kind = kind.name();
     let document = || Document {
         file_name: format!("{kind}-{}.txt", short(session)),
         bytes: text.as_bytes().to_vec(),
@@ -1975,6 +2004,7 @@ fn text_ops(
         .map(|(markdown, before, last, long)| (markdown, before, last, long.then(document)))
     {
         return vec![Op::Send {
+            origin,
             chat: place.chat,
             thread_id: place.thread,
             text: last.text,
@@ -1993,16 +2023,18 @@ fn text_ops(
     let split = split_markdown_for_telegram(text, SplitOptions::default());
     if split.prefer_file {
         vec![Op::SendDocument {
+            origin,
             chat: place.chat,
             thread_id: place.thread,
             document: document(),
             notify,
         }]
     } else {
-        split
+        let mut parts: Vec<_> = split
             .chunks
             .into_iter()
             .map(|chunk| Op::Send {
+                origin: None,
                 chat: place.chat,
                 thread_id: place.thread,
                 text: chunk.text,
@@ -2013,7 +2045,11 @@ fn text_ops(
                 reply_to: None,
                 notify,
             })
-            .collect()
+            .collect();
+        if let Some(last) = parts.last_mut() {
+            last.set_origin(origin);
+        }
+        parts
     }
 }
 
@@ -2416,6 +2452,8 @@ pub struct Slots {
     block_jobs: usize,
     /// Live transcript streams by session.
     streams: HashMap<String, Live>,
+    origins: HashMap<String, Origins>,
+    origin_reads: HashMap<String, OriginRead>,
     /// Texts of a slot's new session waiting behind its separator, oldest
     /// first ([`Slots::behind_drain`]).
     after_separator: Vec<AfterSeparator>,
@@ -2726,6 +2764,8 @@ impl Slots {
             title_failures: HashMap::new(),
             block_jobs: 0,
             streams: HashMap::new(),
+            origins: HashMap::new(),
+            origin_reads: HashMap::new(),
             after_separator: Vec::new(),
             reaction_warned: false,
             reactions: 0,
@@ -3136,6 +3176,9 @@ impl Slots {
         self.release_held();
         // Texts held behind a separator go to the dispatch task like the
         // messages queued before them.
+        for id in self.origin_reads.keys().cloned().collect::<Vec<_>>() {
+            self.finish_origin_read(&id);
+        }
         self.send_after_separator(true);
         self.pump();
         let save_task = self.save_task.take();
@@ -3158,6 +3201,11 @@ impl Slots {
             .candidates
             .next_due(|session| self.indexing.contains(session))
             .map_or(deadline, |due| deadline.min(due));
+        let deadline = self
+            .origin_reads
+            .values()
+            .map(|r| r.until)
+            .fold(deadline, Instant::min);
         let hooks = self.hook_asks.iter().map(|ask| ask.show_at.min(ask.until));
         let waiters = self.hook_waiters.values().map(|waiter| waiter.until);
         let questions = self.question_waiters.values().map(|waiter| waiter.until);
@@ -3386,7 +3434,10 @@ impl Slots {
                     AgentMsg::PermissionAck { verdict_id } => {
                         self.on_verdict_ack(conn, &session, verdict_id);
                     }
-                    AgentMsg::Reply { text } => self.on_reply_for(conn, &session, &text),
+                    AgentMsg::Reply { text } => {
+                        self.finish_origin_read(&session);
+                        self.on_reply_for(conn, &session, &text);
+                    }
                     AgentMsg::TranscriptChunk {
                         session_id,
                         from,
@@ -3404,7 +3455,23 @@ impl Slots {
                             more,
                             reset,
                         };
-                        self.on_chunk(conn, &session, &chunk);
+                        if self.origin_reads.get(&session).is_some_and(|r| {
+                            r.conn == conn
+                                && matches!(r.stage, OriginStage::Chunk(at) if at == from)
+                        }) {
+                            if !missing
+                                && !reset
+                                && to >= from
+                                && let Some(book) = self.origins.get_mut(&session)
+                            {
+                                for line in &lines {
+                                    book.observe(line.end, &line.items);
+                                }
+                            }
+                            self.finish_origin_read(&session);
+                        } else {
+                            self.on_chunk(conn, &session, &chunk);
+                        }
                     }
                     AgentMsg::ConsoleKeyWritten { key_id, written } => {
                         self.on_key_written(conn, &session, key_id, written);
@@ -3683,6 +3750,13 @@ impl Slots {
     }
 
     fn on_hook(&mut self, post: &HookPost) {
+        // Preserve delivery order and the destination before a run/slot change.
+        if matches!(
+            post.event,
+            HookEvent::SessionStart { .. } | HookEvent::SessionEnd { .. }
+        ) {
+            self.finish_origin_read(&post.session_id);
+        }
         let made = self.registry.slots.len();
         let start = matches!(post.event, HookEvent::SessionStart { .. });
         // Slots a cleanup archived (TASK-074): one this start takes back is
@@ -3698,6 +3772,7 @@ impl Slots {
         let followup = self.registry.apply_hook(post);
         let session = post.session_id.as_str();
         if start {
+            self.origins.remove(session);
             self.home_new_slot(post, made);
             if let Some(slot) = self
                 .registry
@@ -3720,6 +3795,8 @@ impl Slots {
         // rebind (TASK-112 QA rounds 6-7), or a grant queued before the end
         // would publish into whatever runs next.
         for gone in &followup.ended_sessions {
+            self.origins.remove(gone);
+            self.finish_origin_read(gone);
             self.retire_front_fetches_of_session(gone);
         }
         for gone in &followup.reaped {
@@ -3767,12 +3844,12 @@ impl Slots {
         }
         if let HookEvent::Stop {
             last_assistant_message: Some(answer),
-            ..
+            prompt_id,
         } = &post.event
         {
             // Kept in the registry, so a restart before the run ends keeps it.
             self.registry.set_nested_answer(session, answer);
-            self.on_turn_answer(session, answer);
+            self.on_turn_answer(session, answer, prompt_id.as_deref());
         }
         match &post.event {
             HookEvent::SubagentStart {
@@ -4433,6 +4510,7 @@ impl Slots {
                     BlockKey::Nested(id) => ("nested", id),
                 };
                 self.send_messages(vec![Op::SendDocument {
+                    origin: None,
                     chat: place.chat,
                     thread_id: place.thread,
                     document: Document {
@@ -4963,7 +5041,16 @@ impl Slots {
             agent: ask.agent,
             at: ask.at,
         };
-        let reply = ask.reply;
+        self.share_item_read(key, ask.reply, false);
+    }
+
+    fn share_item_read(
+        &mut self,
+        key: ReadKey,
+        reply: oneshot::Sender<ItemsReply>,
+        queue_first: bool,
+    ) {
+        let conn = key.conn;
         let in_flight = self
             .item_reads
             .get(&key)
@@ -4986,7 +5073,7 @@ impl Slots {
             ItemCounters::hit(&self.item_counters.merged);
             return;
         }
-        if self.item_load.get(&conn).copied().unwrap_or(0) < MAX_AGENT_ITEM_READS {
+        if !queue_first && self.item_load.get(&conn).copied().unwrap_or(0) < MAX_AGENT_ITEM_READS {
             return self.start_item_read(key, vec![reply]);
         }
         if self.item_queue.len() >= MAX_QUEUED_ITEM_READS {
@@ -6563,6 +6650,15 @@ impl Slots {
                 continue;
             }
             handed += taken.len();
+            if let Some(last) = taken.last().filter(|m| m.continuation.is_none()) {
+                self.origins
+                    .entry(session.clone())
+                    .or_default()
+                    .hand(AnswerOrigin {
+                        place: last.place(),
+                        id: last.message_id,
+                    });
+            }
             let ids: Vec<MessageKey> = taken
                 .iter()
                 .filter(|m| m.continuation.is_none())
@@ -6820,6 +6916,14 @@ impl Slots {
         self.registry.dirty = true;
         match outcome {
             Fetched::Handed { size } => {
+                if continuation.is_none()
+                    && let Some((session, _)) = self.live_agent(slot)
+                {
+                    self.origins.entry(session).or_default().hand(AnswerOrigin {
+                        place,
+                        id: message.id,
+                    });
+                }
                 info!(
                     ordinal,
                     size, "file of a kept message handed to the session agent"
@@ -7002,6 +7106,7 @@ impl Slots {
             }
         } else {
             Op::SendDocument {
+                origin: None,
                 chat: place.chat,
                 thread_id: place.thread,
                 document,
@@ -7109,6 +7214,7 @@ impl Slots {
                         }
                     } else {
                         Op::SendDocument {
+                            origin: None,
                             chat: place.chat,
                             thread_id,
                             document,
@@ -7445,6 +7551,7 @@ impl Slots {
                     chat: place.chat,
                 },
                 Op::Send {
+                    origin: None,
                     chat: place.chat,
                     thread_id: place.thread,
                     text: buffer::resume_text(&session),
@@ -7600,7 +7707,161 @@ impl Slots {
     /// Sends the final answer of a turn (from the `Stop` hook) to the topic
     /// of its session, like an agent reply, so the answer reaches Telegram
     /// whether or not the model called `reply`.
-    fn on_turn_answer(&mut self, session: &str, answer: &str) {
+    fn on_turn_answer(&mut self, session: &str, answer: &str, prompt: Option<&str>) {
+        let prompt = prompt.filter(|p| !p.is_empty() && p.len() <= crate::wire::MAX_PROMPT_ID);
+        if let Some(read) = self.origin_reads.get_mut(session) {
+            if read.waiting.len() < stream::MAX_HELD && Instant::now() < read.until {
+                read.waiting
+                    .push((prompt.map(str::to_owned), answer.to_owned()));
+                return;
+            }
+            self.finish_origin_read(session);
+        }
+        let origin = prompt.and_then(|id| self.origins.get_mut(session)?.take(id));
+        if origin.is_none()
+            && !answer.trim().is_empty()
+            && self.stream_target(session).is_none()
+            && let Some(prompt) = prompt
+            && self.start_origin_read(session, prompt, answer)
+        {
+            return;
+        }
+        self.deliver_turn_answer(session, answer, prompt, origin);
+    }
+
+    fn start_origin_read(&mut self, session: &str, prompt: &str, answer: &str) -> bool {
+        let Some(slot) = self.current_slot(session) else {
+            return false;
+        };
+        if !self.origins.get(session).is_some_and(Origins::has_inputs)
+            || self
+                .streams
+                .get(session)
+                .is_some_and(|s| s.reading.is_some())
+            || self.origin_reads.len() >= MAX_QUEUED_MESSAGES
+        {
+            return false;
+        }
+        let Some(entry) = self.registry.sessions.get(session) else {
+            return false;
+        };
+        let Some(conn) = entry.agent else {
+            return false;
+        };
+        let Some(bound) = self.conns.get(&conn).filter(|b| {
+            b.reads && !b.leaving && b.session == session && !entry.transcript_path.is_empty()
+        }) else {
+            return false;
+        };
+        let stage = if bound.session_reads {
+            // `Before(None)` supplies a recent, valid line boundary, not the
+            // answer's identity. Only the Channel item of the second read can bind it.
+            let (reply, page) = oneshot::channel();
+            let key = ReadKey {
+                conn,
+                session: session.to_owned(),
+                agent: None,
+                at: transcript::PageAt::Before { to: None },
+            };
+            self.share_item_read(key, reply, true);
+            OriginStage::Page(page)
+        } else {
+            let from = entry.stream.as_ref().and_then(|s| s.offset).unwrap_or(0);
+            let ask = HubMsg::TranscriptRead {
+                session_id: session.to_owned(),
+                path: entry.transcript_path.clone(),
+                from: Some(from),
+            };
+            if bound.to_agent.try_send(ask).is_err() {
+                return false;
+            }
+            OriginStage::Chunk(from)
+        };
+        let until = Instant::now() + self.options.hold_answer.min(Duration::from_secs(1));
+        self.origin_reads.insert(
+            session.to_owned(),
+            OriginRead {
+                place: self.registry.place(slot),
+                conn,
+                waiting: vec![(Some(prompt.to_owned()), answer.to_owned())],
+                until,
+                stage,
+            },
+        );
+        true
+    }
+
+    fn finish_origin_read(&mut self, session: &str) {
+        let Some(read) = self.origin_reads.remove(session) else {
+            return;
+        };
+        for (prompt, answer) in read.waiting {
+            let origin = prompt
+                .as_deref()
+                .and_then(|id| self.origins.get_mut(session)?.take(id));
+            if self.current_slot(session).is_none() {
+                // A concurrent start reaped this run while the optional read was out.
+                if let Some(place) = read.place {
+                    self.send_text(place, session, &answer, TextKind::Answer(None));
+                }
+            } else {
+                self.deliver_turn_answer(session, &answer, None, origin);
+            }
+        }
+    }
+
+    fn pump_origin_reads(&mut self) {
+        let mut done = Vec::new();
+        for (session, read) in &mut self.origin_reads {
+            let bound = self
+                .conns
+                .get(&read.conn)
+                .filter(|b| !b.leaving && &b.session == session);
+            let entry = self
+                .registry
+                .sessions
+                .get(session)
+                .filter(|e| e.agent == Some(read.conn));
+            let (Some(bound), Some(entry)) = (bound, entry) else {
+                done.push(session.clone());
+                continue;
+            };
+            if Instant::now() >= read.until {
+                done.push(session.clone());
+                continue;
+            }
+            if let OriginStage::Page(page) = &mut read.stage {
+                match page.try_recv() {
+                    Ok(ItemsReply::Page(page)) if !page.reset && !page.missing => {
+                        let from = page.from;
+                        let ask = HubMsg::TranscriptRead {
+                            session_id: session.clone(),
+                            path: entry.transcript_path.clone(),
+                            from: Some(from),
+                        };
+                        if bound.to_agent.try_send(ask).is_ok() {
+                            read.stage = OriginStage::Chunk(from);
+                        } else {
+                            done.push(session.clone());
+                        }
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                    _ => done.push(session.clone()),
+                }
+            }
+        }
+        for session in done {
+            self.finish_origin_read(&session);
+        }
+    }
+
+    fn deliver_turn_answer(
+        &mut self,
+        session: &str,
+        answer: &str,
+        prompt: Option<&str>,
+        origin: Option<AnswerOrigin>,
+    ) {
         // A streamed session's blank answer still takes its turn end.
         let streamed = self.stream_target(session).is_some();
         if answer.trim().is_empty() && !streamed {
@@ -7617,7 +7878,7 @@ impl Slots {
         let Some(place) = self.registry.place(slot) else {
             if streamed
                 || answer.trim().is_empty()
-                || !self.wait_for_topic(slot, session, answer, "answer", true)
+                || !self.wait_for_topic(slot, session, answer, TextKind::Answer(origin))
             {
                 info!(
                     ordinal,
@@ -7630,6 +7891,12 @@ impl Slots {
         if let Some(live) = self.streams.get_mut(session).filter(|_| streamed) {
             let now = Instant::now();
             let mut held = Held {
+                origin,
+                prompt: prompt
+                    .filter(|p| {
+                        origin.is_none() && !p.is_empty() && p.len() <= crate::wire::MAX_PROMPT_ID
+                    })
+                    .map(str::to_owned),
                 place,
                 answer: answer.to_owned(),
                 until: now + self.options.hold_answer,
@@ -7664,10 +7931,10 @@ impl Slots {
             return;
         }
         if self.behind_drain(slot, Instant::now()) {
-            self.hold_after_separator(slot, place, session, answer, "answer", true);
+            self.hold_after_separator(slot, place, session, answer, TextKind::Answer(origin));
             return;
         }
-        if let Some(parts) = self.send_text(place, session, answer, "answer", true) {
+        if let Some(parts) = self.send_text(place, session, answer, TextKind::Answer(origin)) {
             info!(
                 ordinal,
                 session = short(session),
@@ -7691,14 +7958,19 @@ impl Slots {
                     self.stream_answer(session, ops);
                     return;
                 }
-                Err(held) => held,
+                Err(held) => *held,
             },
             None => held,
         };
         if held.answer.trim().is_empty() {
             return;
         }
-        if let Some(parts) = self.send_text(held.place, session, &held.answer, "answer", true) {
+        if let Some(parts) = self.send_text(
+            held.place,
+            session,
+            &held.answer,
+            TextKind::Answer(held.origin),
+        ) {
             info!(session = short(session), parts, "turn answer queued");
         }
     }
@@ -7774,6 +8046,9 @@ impl Slots {
         for session in sessions {
             // Drained by `pump_drains`.
             if self.current_slot(&session).is_none() {
+                continue;
+            }
+            if self.origin_reads.contains_key(&session) {
                 continue;
             }
             let target = self.stream_target(&session);
@@ -8000,18 +8275,9 @@ impl Slots {
         place: Place,
         session: &str,
         text: &str,
-        kind: &'static str,
-        notify: bool,
+        kind: TextKind,
     ) {
-        let parts = text_ops(
-            place,
-            session,
-            text,
-            kind,
-            notify,
-            self.rich_anywhere(place),
-        )
-        .len();
+        let parts = text_ops(place, session, text, kind, self.rich_anywhere(place)).len();
         if self.queued_for(Some(place.chat)) + parts > MAX_QUEUED_MESSAGES {
             if !self.overflow_warned {
                 self.overflow_warned = true;
@@ -8023,7 +8289,8 @@ impl Slots {
         }
         debug!(
             session = short(session),
-            kind, "waits behind the separator of its slot"
+            kind = kind.name(),
+            "waits behind the separator of its slot"
         );
         self.count_queued(Some(place.chat), parts);
         self.after_separator.push(AfterSeparator {
@@ -8031,7 +8298,6 @@ impl Slots {
             session: session.to_owned(),
             text: text.to_owned(),
             kind,
-            notify,
             parts,
             chat: place.chat,
         });
@@ -8057,7 +8323,7 @@ impl Slots {
             if !current {
                 debug!(
                     session = short(&held.session),
-                    kind = held.kind,
+                    kind = held.kind.name(),
                     "held text of a session that is not the live one of its slot; not sent"
                 );
                 continue;
@@ -8069,13 +8335,11 @@ impl Slots {
                 );
                 continue;
             };
-            if let Some(parts) =
-                self.send_text(place, &held.session, &held.text, held.kind, held.notify)
-            {
+            if let Some(parts) = self.send_text(place, &held.session, &held.text, held.kind) {
                 info!(
                     session = short(&held.session),
                     parts,
-                    kind = held.kind,
+                    kind = held.kind.name(),
                     "held text queued after the separator"
                 );
             }
@@ -8266,6 +8530,7 @@ impl Slots {
                     "session transcript was cut or replaced; the stream reads it again from its start"
                 );
             }
+            self.origins.remove(session);
             live.reset();
             live.next_read = Some(now);
             for mirror in &mirrors {
@@ -8288,6 +8553,19 @@ impl Slots {
             // The first read of a stream that starts at the end of the file.
             stream.offset = Some(from);
             self.registry.dirty = true;
+        }
+        // Bind before visibility filters and before a TurnEnd can release a
+        // held Stop. The byte cursor makes a repeated chunk idempotent.
+        if let Some(book) = self.origins.get_mut(session) {
+            for line in lines {
+                book.observe(line.end, &line.items);
+            }
+            for held in &mut live.held {
+                if let Some(target) = held.prompt.as_deref().and_then(|id| book.take(id)) {
+                    held.origin = Some(target);
+                    held.prompt = None;
+                }
+            }
         }
         let mut actions = Vec::new();
         let mut queued = queued_start;
@@ -8312,7 +8590,7 @@ impl Slots {
                     if let Some(rolling) = &mut rolling {
                         rolling.posted += 1;
                     }
-                    actions.push(Action::Release(held));
+                    actions.push(Action::Release(*held));
                     1
                 }
             };
@@ -8431,6 +8709,7 @@ impl Slots {
                         for (text, html) in chunks {
                             queued += 1;
                             let op = Op::Stream {
+                                origin: None,
                                 chat,
                                 thread_id,
                                 text,
@@ -8475,7 +8754,7 @@ impl Slots {
                                     if let Some(rolling) = &mut rolling {
                                         rolling.posted += 1;
                                     }
-                                    actions.push(Action::Release(held));
+                                    actions.push(Action::Release(*held));
                                     1
                                 }
                             };
@@ -8791,16 +9070,16 @@ impl Slots {
         };
         let ordinal = self.ordinal(slot);
         let Some(place) = self.registry.place(slot) else {
-            if !self.wait_for_topic(slot, &session, text, "reply", false) {
+            if !self.wait_for_topic(slot, &session, text, TextKind::Reply) {
                 warn!(ordinal, "reply for a slot without a topic yet; dropped");
             }
             return;
         };
         if self.behind_drain(slot, Instant::now()) {
-            self.hold_after_separator(slot, place, &session, text, "reply", false);
+            self.hold_after_separator(slot, place, &session, text, TextKind::Reply);
             return;
         }
-        if let Some(parts) = self.send_text(place, &session, text, "reply", false) {
+        if let Some(parts) = self.send_text(place, &session, text, TextKind::Reply) {
             info!(
                 ordinal,
                 session = short(&session),
@@ -8819,17 +9098,9 @@ impl Slots {
         place: Place,
         session: &str,
         text: &str,
-        kind: &str,
-        notify: bool,
+        kind: TextKind,
     ) -> Option<usize> {
-        let ops = text_ops(
-            place,
-            session,
-            text,
-            kind,
-            notify,
-            self.rich_anywhere(place),
-        );
+        let ops = text_ops(place, session, text, kind, self.rich_anywhere(place));
         let parts = ops.len();
         self.queue_messages(|| Work::Content, false, ops)
             .then_some(parts)
@@ -9318,6 +9589,7 @@ impl Slots {
                 continue;
             };
             let op = Op::Send {
+                origin: None,
                 chat: place.chat,
                 thread_id: place.thread,
                 text: ask.text(),
@@ -9659,6 +9931,7 @@ impl Slots {
             let reply_markup =
                 (prompt.state == State::Open).then(|| permissions::keyboard(&prompt.request_id));
             let op = Op::Send {
+                origin: None,
                 chat: place.chat,
                 thread_id: place.thread,
                 text: prompt.text.clone(),
@@ -9853,14 +10126,7 @@ impl Slots {
     /// TASK-063) waits for that topic instead of being dropped. `false`:
     /// the slot makes no topic now, or private chats are off (the group
     /// alone drops it, as before).
-    fn wait_for_topic(
-        &mut self,
-        slot: SlotId,
-        session: &str,
-        text: &str,
-        kind: &str,
-        notify: bool,
-    ) -> bool {
+    fn wait_for_topic(&mut self, slot: SlotId, session: &str, text: &str, kind: TextKind) -> bool {
         let making = self.registry.private
             && self.registry.slot(slot).is_some_and(|entry| {
                 entry
@@ -9878,7 +10144,7 @@ impl Slots {
         // Pointed at the slot's primary topic once there is one; rich, which
         // its target's view may drop then ([`Self::in_own_view`]).
         let nowhere = Place::new(self.registry.default_chat(), None);
-        for op in text_ops(nowhere, session, text, kind, notify, true) {
+        for op in text_ops(nowhere, session, text, kind, true) {
             self.keep_lost(LostMessage {
                 slot,
                 chat: nowhere.chat,
@@ -10383,6 +10649,7 @@ impl Slots {
                 .and_then(|bound| bound.client.as_ref())
                 .map(|client| crate::client::short(&client.build));
             let op = Op::Send {
+                origin: None,
                 chat: place.chat,
                 thread_id: place.thread,
                 text: status::outdated_text(agent.as_deref(), &crate::client::short(&hub)),
@@ -12712,6 +12979,7 @@ impl Slots {
                 | StatusJob::Replace { place, content, .. } => {
                     let (text, keyboard) = content.shown();
                     Op::Send {
+                        origin: None,
                         chat: place.chat,
                         thread_id: place.thread,
                         text,
@@ -13620,6 +13888,9 @@ impl Slots {
             }
             _ => return None,
         }
+        if op.answer_target().is_none() {
+            op.set_origin(None);
+        }
         Some(self.in_view(op, to))
     }
 
@@ -13631,21 +13902,23 @@ impl Slots {
         if self.rich_in(to) {
             return op;
         }
-        let (place, notify, rich) = match &mut op {
+        let (place, notify, origin, rich) = match &mut op {
             Op::Send {
                 chat,
                 thread_id,
                 notify,
+                origin,
                 rich: Some(rich),
                 ..
-            } => (Place::new(*chat, *thread_id), *notify, rich),
+            } => (Place::new(*chat, *thread_id), *notify, *origin, rich),
             Op::Stream {
                 chat,
                 thread_id,
                 notify,
+                origin,
                 rich: Some(rich),
                 ..
-            } => (Place::topic(*chat, *thread_id), *notify, rich),
+            } => (Place::topic(*chat, *thread_id), *notify, *origin, rich),
             _ => return op,
         };
         if rich.markdown.take().is_none() {
@@ -13653,6 +13926,7 @@ impl Slots {
         }
         match rich.file.take() {
             Some(document) => Op::SendDocument {
+                origin,
                 chat: place.chat,
                 thread_id: place.thread,
                 document,
@@ -13856,6 +14130,7 @@ impl Slots {
                 into,
                 ..
             } => Op::Stream {
+                origin: None,
                 chat: place.chat,
                 thread_id,
                 text,
@@ -13873,6 +14148,7 @@ impl Slots {
                 rich,
                 ..
             } => Op::Stream {
+                origin: None,
                 chat: place.chat,
                 thread_id,
                 text,
@@ -13938,6 +14214,7 @@ impl Slots {
                 0,
                 TwinCall {
                     op: Op::Send {
+                        origin: None,
                         chat: place.chat,
                         thread_id: place.thread,
                         text,
@@ -14902,6 +15179,7 @@ impl Slots {
         self.send_as(
             true,
             vec![Op::Send {
+                origin: None,
                 chat: place.chat,
                 thread_id: place.thread,
                 text,
@@ -15325,6 +15603,7 @@ impl Slots {
                     self.hand_off(
                         Work::Menu(MenuJob::Proposal { owner, token }),
                         Op::Send {
+                            origin: None,
                             chat: Chat::Private(owner),
                             thread_id: None,
                             text: people::confirm_text(&label),
@@ -15358,6 +15637,7 @@ impl Slots {
         self.hand_off(
             Work::Menu(MenuJob::People),
             Op::Send {
+                origin: None,
                 chat: Chat::Private(chat),
                 thread_id: None,
                 text,
@@ -16133,6 +16413,7 @@ impl Slots {
         self.hand_off(
             Work::Menu(MenuJob::Show { chat }),
             Op::Send {
+                origin: None,
                 chat: Chat::Private(chat),
                 thread_id: None,
                 text: content.0.clone(),
@@ -17468,6 +17749,7 @@ impl Slots {
             // At most once: the block is marked notified whether or not
             // this send goes through.
             self.send_messages(vec![Op::Send {
+                origin: None,
                 chat: notice.place.chat,
                 thread_id: notice.place.thread,
                 text: notice.text,
@@ -17669,6 +17951,7 @@ impl Slots {
         self.send_questions();
         self.send_prompt_edits();
         self.send_question_edits();
+        self.pump_origin_reads();
         self.pump_streams();
         self.pump_pulses();
         self.pump_item_reads();
@@ -17711,10 +17994,11 @@ impl Slots {
 /// own view without rich messages at the hand-off.
 fn answer_ops(
     live: &mut Live,
-    held: Held,
+    mut held: Held,
     room: usize,
     session: &str,
-) -> Result<Vec<(u64, Op)>, Held> {
+) -> Result<Vec<(u64, Op)>, Box<Held>> {
+    held.prompt = None; // Freeze the snapshot also for rewinds.
     if held.answer.trim().is_empty() {
         live.answered_outside(&held);
         return Ok(Vec::new());
@@ -17726,7 +18010,7 @@ fn answer_ops(
         // today; its twins still get the rich form ([`Slots::send_text`]).
         if before.len() + 1 > room || (long && !held.rich_here) {
             live.answered_outside(&held);
-            return Err(held);
+            return Err(Box::new(held));
         }
         let Place {
             chat,
@@ -17734,7 +18018,7 @@ fn answer_ops(
         } = held.place
         else {
             live.answered_outside(&held);
-            return Err(held);
+            return Err(Box::new(held));
         };
         live.close_open();
         let file = long.then(|| Document {
@@ -17743,6 +18027,7 @@ fn answer_ops(
             caption: None,
         });
         let op = Op::Stream {
+            origin: held.origin,
             chat,
             thread_id,
             text: last.text,
@@ -17762,7 +18047,7 @@ fn answer_ops(
     let split = split_markdown_for_telegram(&held.answer, SplitOptions::default());
     if split.prefer_file || split.chunks.len() > room {
         live.answered_outside(&held);
-        return Err(held);
+        return Err(Box::new(held));
     }
     let Place {
         chat,
@@ -17770,7 +18055,7 @@ fn answer_ops(
     } = held.place
     else {
         live.answered_outside(&held);
-        return Err(held);
+        return Err(Box::new(held));
     };
     let mut chunks = split.chunks;
     let Some(last) = chunks.pop() else {
@@ -17781,6 +18066,7 @@ fn answer_ops(
     // it again, so it closes the message for rewinds too.
     live.close_open();
     let op = |live: &mut Live, chunk: HtmlChunk| Op::Stream {
+        origin: None,
         chat,
         thread_id,
         text: chunk.text,
@@ -17796,7 +18082,8 @@ fn answer_ops(
         let message = op(live, chunk);
         ops.push((live.sent(&message), message));
     }
-    let message = op(live, last);
+    let mut message = op(live, last);
+    message.set_origin(held.origin);
     ops.push((live.sent_answer(held, &message), message));
     Ok(ops)
 }
@@ -17975,6 +18262,7 @@ fn roll(
         {
             *open = grown;
             let op = Op::Stream {
+                origin: None,
                 chat,
                 thread_id,
                 text: open.text.clone(),
@@ -17997,6 +18285,7 @@ fn roll(
             Err((text, html)) => (text, html, None),
         };
         let op = Op::Stream {
+            origin: None,
             chat,
             thread_id,
             text,
@@ -18154,6 +18443,7 @@ fn topic_op(job: &TopicJob) -> Op {
             text,
             ..
         } => Op::Send {
+            origin: None,
             chat: *chat,
             thread_id: Some(*thread_id),
             text: text.clone(),
@@ -18358,6 +18648,7 @@ fn voice_fits(duration: Option<u64>, size: Option<u64>) -> bool {
 /// A plain message without a sound.
 fn message_op(place: Place, text: String) -> Op {
     Op::Send {
+        origin: None,
         chat: place.chat,
         thread_id: place.thread,
         text,
@@ -18536,6 +18827,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 
 #[cfg(test)]
 mod tests {
+
     use std::collections::HashSet;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -19194,7 +19486,7 @@ again"
         })
         .await;
         assert!(ops.iter().any(|op| matches!(op,
-            Op::SendDocument { chat: Chat::GROUP, thread_id: Some(100), document, notify: false } if document.bytes == huge.as_bytes())));
+            Op::SendDocument { origin: None, chat: Chat::GROUP, thread_id: Some(100), document, notify: false } if document.bytes == huge.as_bytes())));
     }
 
     #[tokio::test]
@@ -19415,7 +19707,7 @@ again"
         })
         .await;
         assert!(ops.iter().any(|op| matches!(op,
-            Op::SendDocument { chat: Chat::GROUP, thread_id: Some(100), document, notify: true }
+            Op::SendDocument { origin: None, chat: Chat::GROUP, thread_id: Some(100), document, notify: true }
                 if document.bytes == huge.as_bytes() && document.file_name == "answer-aaaaaaaa.txt")));
     }
 
@@ -26526,6 +26818,7 @@ again"
         // Unlike a new stream post, the scheduler only completes the edit;
         // there is no corresponding Done::Landed to invalidate the topic.
         let number = slots.streams.get_mut(A).unwrap().sent(&Op::Stream {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: 100,
             into: Some(200),
@@ -37576,6 +37869,8 @@ again"
                         StreamItem::Channel {
                             message_id: 5005,
                             private: true,
+                            prompt_id: None,
+                            thread_id: None,
                         },
                         StreamItem::Note {
                             text: "On it.".into(),
@@ -38009,6 +38304,7 @@ again"
             menu::Display::default()
         );
         let answer = |chat: Chat, thread: i64| Op::Send {
+            origin: None,
             chat,
             thread_id: Some(thread),
             text: "done".into(),
@@ -40479,6 +40775,8 @@ again"
         let owner = private_owner();
         let mut live = Live::new(Some(0), Vec::new());
         let held = Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(owner, 700),
             answer: "done".into(),
             until: Instant::now(),
@@ -41161,6 +41459,8 @@ again"
         let mut live = Live::new(Some(0), Vec::new());
         live.restart = true;
         let held = Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(private_owner(), 700),
             answer: long.clone(),
             until: Instant::now(),
@@ -41195,6 +41495,8 @@ again"
     async fn a_streamed_answer_keeps_its_rich_form_for_a_rich_mirror() {
         let owner = private_owner();
         let held = |answer: &str| Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(owner, 700),
             answer: answer.to_owned(),
             until: Instant::now(),
@@ -41248,6 +41550,8 @@ again"
         for rich in [true, false] {
             let mut live = Live::new(Some(0), Vec::new());
             let held = Held {
+                origin: None,
+                prompt: None,
                 place: Place::topic(owner, 700),
                 answer: answer.clone(),
                 until: Instant::now(),
@@ -47948,5 +48252,490 @@ again"
             false,
         );
         assert!(!slots.activity[A].in_turn(), "the first read took the Esc");
+    }
+
+    mod answer_reply {
+        //! TASK-121: exercise the identity of the Stop, separate from the byte used
+        //! to order a streamed answer, and check the actual Bot API request bodies.
+        use super::*;
+        use crate::hub::api::{http_answer, recording_server, test_api};
+        use serde_json::{Value, json};
+
+        fn agent(slots: &mut Slots, msg: AgentMsg) {
+            slots.on_agent(AgentEvent::Message {
+                conn: 1,
+                received_at: StdInstant::now(),
+                msg,
+            });
+        }
+
+        fn finished(slots: &mut Slots, prompt: &str, answer: &str) {
+            slots.on_hook(&hook(
+                A,
+                HookEvent::Stop {
+                    prompt_id: Some(prompt.into()),
+                    last_assistant_message: Some(answer.into()),
+                },
+            ));
+        }
+
+        fn ok() -> Vec<u8> {
+            http_answer("200 OK", "", br#"{"ok":true,"result":{"message_id":17}}"#)
+        }
+        fn refused(code: u16, text: &str) -> Vec<u8> {
+            let mut body = json!({"ok":false,"error_code":code,"description":text});
+            if code == 429 {
+                body["parameters"] = json!({"retry_after":1});
+            }
+            http_answer(&format!("{code} Refused"), "", body.to_string().as_bytes())
+        }
+
+        /// Feed the actor's real output through the real scheduler and HTTP encoder.
+        async fn wire(
+            ops: Vec<Op>,
+            answers: Vec<Vec<u8>>,
+            success: bool,
+        ) -> Vec<(String, Vec<u8>)> {
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (url, methods) = recording_server(answers, bodies.clone()).await;
+            let (scheduler, queue) = Scheduler::new(Arc::new(test_api(&url)), FAST);
+            let worker = tokio::spawn(scheduler.run());
+            for op in ops {
+                let delivery = queue.submit(op).await.await.unwrap();
+                assert_eq!(delivery.is_ok(), success, "{delivery:?}");
+                if !success {
+                    assert!(
+                        matches!(delivery, Err(ApiError::Telegram {code:400, ref description}) if description == "TOPIC_ID_INVALID")
+                    );
+                }
+            }
+            drop(queue);
+            worker.await.unwrap();
+            methods
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .zip(bodies.lock().unwrap().clone())
+                .collect()
+        }
+
+        fn body(request: &(String, Vec<u8>)) -> Value {
+            serde_json::from_slice(&request.1).unwrap()
+        }
+
+        #[tokio::test]
+        async fn input_to_no_stream_stop_replies_only_to_its_own_message_on_the_wire() {
+            let dir = TempDir::new("answer-reply-off");
+            let (mut slots, mut work, mut link) = gather_slots(&dir);
+            let path = transcript_file(&dir, A);
+            let project =
+                crate::tail::OwnProject::at(std::path::Path::new(&path).parent().unwrap().into());
+            let entry = slots.registry.sessions.get_mut(A).unwrap();
+            entry.stream = None;
+            entry.transcript_path = path.clone();
+            let bound = slots.conns.get_mut(&1).unwrap();
+            bound.reads = true;
+            bound.session_reads = true;
+            // B is handed to the agent before A finishes. Identical texts are not keys.
+            slots.options.gather_quiet = Duration::ZERO;
+            for (prompt, id) in [("turn-a", 71), ("turn-b", 72)] {
+                slots.on_topic_message(topic_text(id, "same", false));
+                slots.flush(SlotId(0));
+                let inbound = inbounds(&mut link);
+                assert_eq!(inbound.len(), 1);
+                let meta = &inbound[0].1;
+                let tag = format!(
+                    "<channel source=\"cctg\" place=\"{}\" thread_id=\"{}\" message_id=\"{}\">same</channel>",
+                    meta["place"], meta["thread_id"], meta["message_id"]
+                );
+                append(
+                    &path,
+                    &format!(
+                        "{}\n",
+                        json!({"type":"user","isMeta":true,"promptId":prompt,"message":{"role":"user","content":tag}})
+                    ),
+                );
+            }
+            all_work(&mut work);
+            finished(&mut slots, "turn-a", "answer A");
+            finished(&mut slots, "terminal", "terminal answer");
+            finished(&mut slots, "turn-b", "answer B");
+            slots.pump_item_reads();
+            let (read_id, at) = loop {
+                if let HubMsg::SessionRead {
+                    read_id,
+                    ask: SessionAsk::ItemsAt { at, .. },
+                    ..
+                } = link.try_recv().expect("expected a bounded tail page")
+                {
+                    break (read_id, at);
+                }
+            };
+            agent(
+                &mut slots,
+                AgentMsg::SessionAnswer {
+                    read_id,
+                    answer: crate::wire::SessionAnswer::Items(crate::tail::read_items_at(
+                        Some(&project),
+                        A,
+                        None,
+                        at,
+                    )),
+                },
+            );
+            slots.pump_origin_reads();
+            let HubMsg::TranscriptRead { from, .. } = link.try_recv().unwrap() else {
+                panic!("expected channel items")
+            };
+            agent(&mut slots, crate::tail::read_chunk(Some(&project), A, from));
+            agent(
+                &mut slots,
+                AgentMsg::Reply {
+                    text: "tool reply".into(),
+                },
+            );
+            assert!(slots.registry.sessions[A].stream.is_none());
+            let ops: Vec<_> = all_work(&mut work).into_iter().map(|(_, op)| op).collect();
+            assert_eq!(ops.len(), 4, "{ops:?}");
+            let sent = wire(ops, vec![ok(); 4], true).await;
+            for ((request, text), id) in sent
+                .iter()
+                .zip(["answer A", "terminal answer", "answer B", "tool reply"])
+                .zip([Some(71), None, Some(72), None])
+            {
+                assert!(request.0.contains("/sendMessage "));
+                let json = body(request);
+                assert_eq!(json["text"], text);
+                assert_eq!(json["message_thread_id"], 100);
+                assert_eq!(
+                    json.get("reply_parameters").cloned(),
+                    id.map(|id| json!({"message_id":id}))
+                );
+            }
+        }
+
+        fn origin() -> AnswerOrigin {
+            AnswerOrigin {
+                place: Place::topic(Chat::GROUP, 100),
+                id: 71,
+            }
+        }
+        fn held(answer: &str, rich: bool) -> Held {
+            Held {
+                origin: Some(origin()),
+                prompt: None,
+                place: origin().place,
+                answer: answer.into(),
+                until: Instant::now(),
+                end: Some(11),
+                gone: None,
+                rich,
+                rich_here: rich,
+            }
+        }
+
+        #[tokio::test]
+        async fn split_rich_stream_keeps_reply_only_on_the_final_part_and_only_retries_that_part() {
+            let mut live = Live::new(Some(0), vec![]);
+            let text = format!("{}\n\n{}", "a".repeat(3000), "b".repeat(3000));
+            let ops = answer_ops(&mut live, held(&text, true), 10, A).unwrap();
+            assert_eq!(ops.len(), 1);
+            let sent = wire(
+                vec![ops[0].1.clone()],
+                vec![
+                    refused(400, "RICH_MESSAGE_INVALID"),
+                    ok(),
+                    refused(400, "Bad Request: Message To Be Replied Not Found"),
+                    ok(),
+                ],
+                true,
+            )
+            .await;
+            assert_eq!(sent.len(), 4);
+            assert!(sent[0].0.contains("/sendRichMessage "));
+            assert!(sent[1..].iter().all(|r| r.0.contains("/sendMessage ")));
+            assert_eq!(body(&sent[0])["reply_parameters"]["message_id"], 71);
+            assert!(body(&sent[1]).get("reply_parameters").is_none());
+            let mut last = body(&sent[2]);
+            assert_eq!(
+                last.as_object_mut().unwrap().remove("reply_parameters"),
+                Some(json!({"message_id":71}))
+            );
+            assert_eq!(body(&sent[3]), last);
+            assert_ne!(body(&sent[1])["text"], last["text"]);
+        }
+
+        #[tokio::test]
+        async fn final_document_keeps_bytes_and_target_across_flood_but_not_across_deleted_reply() {
+            let text = "z".repeat(25000);
+            let ops = text_ops(
+                origin().place,
+                A,
+                &text,
+                TextKind::Answer(Some(origin())),
+                false,
+            );
+            assert!(matches!(ops[..], [Op::SendDocument { .. }]));
+            let sent = wire(
+                ops,
+                vec![
+                    refused(429, "Too Many Requests"),
+                    refused(400, "message to be replied not found"),
+                    ok(),
+                ],
+                true,
+            )
+            .await;
+            assert_eq!(sent.len(), 3);
+            for (i, (method, raw)) in sent.iter().enumerate() {
+                assert!(method.contains("/sendDocument "));
+                let raw = std::str::from_utf8(raw).unwrap();
+                assert!(raw.contains(&text) && raw.contains("answer-aaaaaaaa.txt"));
+                assert_eq!(
+                    raw.contains("name=\"reply_parameters\"\r\n\r\n{\"message_id\":71}"),
+                    i < 2
+                );
+            }
+            let ops = text_ops(
+                origin().place,
+                A,
+                "bad topic",
+                TextKind::Answer(Some(origin())),
+                false,
+            );
+            assert_eq!(
+                wire(ops, vec![refused(400, "TOPIC_ID_INVALID")], false)
+                    .await
+                    .len(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        async fn stream_order_and_rewind_do_not_decide_who_is_notified() {
+            for first in [true, false] {
+                for terminal in [true, false] {
+                    let dir = TempDir::new("answer-reply-stream");
+                    let (mut slots, mut work) =
+                        private_streaming(&dir, menu::Settings::default(), None);
+                    let (tx, mut link) = mpsc::channel(16);
+                    slots.conns.get_mut(&1).unwrap().to_agent = tx;
+                    slots.on_control(owner_says(Some(700), 81, "identical"));
+                    slots.end_gather(SlotId(0));
+                    slots.flush(SlotId(0));
+                    assert!(matches!(link.try_recv(), Ok(HubMsg::Inbound { .. })));
+                    let stop = |s: &mut Slots| {
+                        finished(s, if terminal { "terminal" } else { "ch" }, "done")
+                    };
+                    if first {
+                        stop(&mut slots);
+                    }
+                    agent(
+                        &mut slots,
+                        AgentMsg::TranscriptChunk {
+                            session_id: A.into(),
+                            from: 0,
+                            to: 10,
+                            missing: false,
+                            reset: false,
+                            more: false,
+                            lines: vec![StreamLine {
+                                end: 10,
+                                items: vec![
+                                    StreamItem::Channel {
+                                        private: true,
+                                        message_id: 81,
+                                        thread_id: Some(700),
+                                        prompt_id: Some("ch".into()),
+                                    },
+                                    StreamItem::Note {
+                                        text: "working".into(),
+                                    },
+                                    StreamItem::TurnEnd,
+                                ],
+                            }],
+                        },
+                    );
+                    if !first {
+                        stop(&mut slots);
+                    }
+                    let output = all_work(&mut work);
+                    let mut sends = Vec::new();
+                    let mut n = None;
+                    for (work, op) in output {
+                        if let Work::Stream { number, .. } = work {
+                            if is_answer(&op) {
+                                n = Some(number);
+                            }
+                            sends.push(op);
+                        }
+                    }
+                    assert_eq!(sends.len(), 2, "{sends:?}");
+                    let live = slots.streams.get_mut(A).unwrap();
+                    live.answered(n.unwrap(), false);
+                    live.rewind(Some(0), vec![], Instant::now(), Duration::from_secs(1));
+                    let held = live.turn_end(10).unwrap();
+                    sends.push(answer_ops(live, held, 10, A).unwrap().remove(0).1);
+                    let sent = wire(sends, vec![ok(); 3], true).await;
+                    assert_eq!(sent.len(), 3);
+                    for (i, r) in sent.iter().enumerate() {
+                        let json = body(r);
+                        let target = (!terminal && i > 0).then(|| json!({"message_id":81}));
+                        assert_eq!(
+                            json.get("reply_parameters").cloned(),
+                            target,
+                            "Stop first={first}, terminal={terminal}, part={i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn deferred_answer_attaches_in_the_origin_view_not_its_other_copies() {
+            let dir = TempDir::new("answer-reply-mirror");
+            let (mut slots, mut work) = shared_slot(&dir, private_only_options());
+            let primary = Place::topic(private_owner(), 700);
+            slots.hold_after_separator(
+                SlotId(0),
+                primary,
+                A,
+                "after separator",
+                TextKind::Answer(Some(origin())),
+            );
+            assert!(all_work(&mut work).is_empty());
+            slots.send_after_separator(false);
+            let ops: Vec<_> = all_work(&mut work).into_iter().map(|(_, op)| op).collect();
+            assert_eq!(ops.len(), 2, "{ops:?}");
+            let sent = wire(ops, vec![ok(); 2], true).await;
+            assert_eq!(
+                sent.iter()
+                    .filter(|r| body(r)["message_thread_id"] == 100)
+                    .count(),
+                1
+            );
+            for r in sent {
+                let json = body(&r);
+                assert_eq!(
+                    json.get("reply_parameters").cloned(),
+                    (json["message_thread_id"] == 100).then(|| json!({"message_id":71}))
+                );
+            }
+            // A LostMessage waits even before there is a topic; its rich form
+            // becomes a document in the new plain view. Same chat, changed thread.
+            let (mut slots, mut work) = private_slot(&dir, private_only_options());
+            slots.registry.slots[0].views[0].topic_id = None;
+            slots.registry.person_mut(owner_chat()).settings.rich = false;
+            let old = AnswerOrigin {
+                place: primary,
+                id: 81,
+            };
+            assert!(slots.wait_for_topic(
+                SlotId(0),
+                A,
+                &table_answer(6),
+                TextKind::Answer(Some(old))
+            ));
+            assert_eq!(slots.lost_messages.len(), 1);
+            slots
+                .registry
+                .topic_created(SlotId(0), private_owner(), 701, "t", None);
+            slots.send_lost_messages();
+            let ops: Vec<_> = all_work(&mut work).into_iter().map(|(_, op)| op).collect();
+            assert!(matches!(
+                ops.as_slice(),
+                [Op::SendDocument {
+                    thread_id: Some(701),
+                    ..
+                }]
+            ));
+            let sent = wire(ops, vec![ok()], true).await;
+            assert!(
+                !std::str::from_utf8(&sent[0].1)
+                    .unwrap()
+                    .contains("reply_parameters")
+            );
+        }
+
+        #[test]
+        fn a_tag_is_not_an_address_until_its_concrete_chat_is_unambiguous() {
+            let mut book = Origins::default();
+            let other = AnswerOrigin {
+                place: Place::topic(Chat::Group(GroupChat::of(-42)), 100),
+                ..origin()
+            };
+            for input in [origin(), other] {
+                book.hand(input);
+            }
+            let item = |prompt: Option<&str>, thread_id| StreamItem::Channel {
+                private: false,
+                thread_id,
+                prompt_id: prompt.map(str::to_owned),
+                message_id: 71,
+            };
+            book.observe(1, &[item(Some("ambiguous"), Some(100))]);
+            assert!(book.take("ambiguous").is_none());
+            // Evict the first of the colliding coordinates, not the second.
+            for id in 100..131 {
+                book.hand(AnswerOrigin { id, ..origin() });
+            }
+            book.observe(2, &[item(Some("still ambiguous"), Some(100))]);
+            assert!(book.take("still ambiguous").is_none());
+            let mut book = Origins::default();
+            book.hand(origin());
+            book.observe(1, &[item(None, None), item(Some("wrong topic"), Some(200))]);
+            assert!(book.take("wrong topic").is_none());
+            book.observe(2, &[item(Some("confirmed"), None)]);
+            assert_eq!(book.take("confirmed"), Some(origin()));
+            book.observe(2, &[item(Some("confirmed"), None)]);
+            assert!(book.take("confirmed").is_none(), "rewind must not rebind");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_missing_origin_read_times_out_without_losing_the_answer_or_leaking_into_a_new_run()
+         {
+            let dir = TempDir::new("answer-reply-timeout");
+            let (mut slots, mut work, _link) = gather_slots(&dir);
+            slots.registry.sessions.get_mut(A).unwrap().stream = None;
+            slots.registry.sessions.get_mut(A).unwrap().transcript_path = transcript_file(&dir, A);
+            slots.conns.get_mut(&1).unwrap().reads = true;
+            slots.origins.entry(A.into()).or_default().hand(origin());
+            finished(&mut slots, "late", "on timeout");
+            assert!(slots.origin_reads.contains_key(A));
+            tokio::time::advance(Duration::from_secs(2)).await;
+            slots.pump_origin_reads();
+            assert!(
+                all_work(&mut work).iter().any(
+                    |(_, op)| matches!(op, Op::Send{text,origin:None,..} if text=="on timeout")
+                )
+            );
+            slots.on_hook(&start(A, 20));
+            assert!(!slots.origins.contains_key(A));
+            assert!(!slots.origin_reads.contains_key(A));
+        }
+
+        #[tokio::test]
+        async fn a_status_carries_no_answer_target() {
+            let dir = TempDir::new("answer-reply-status");
+            let (mut slots, _) = keyed_slots(
+                &dir,
+                Options {
+                    status_every: Some(STATUS_EVERY),
+                    ..status_options()
+                },
+            );
+            slots.registry.slots[0].views[0].pending_separator = None;
+            slots.origins.entry(A.into()).or_default().hand(origin());
+            let mut work = capture_dispatch(&mut slots);
+            slots.pump_status();
+            let ops: Vec<_> = all_work(&mut work)
+                .into_iter()
+                .filter_map(|(w, op)| matches!(w, Work::Status { .. }).then_some(op))
+                .collect();
+            assert!(matches!(ops.as_slice(), [Op::Send { .. }]));
+            let sent = wire(ops, vec![ok()], true).await;
+            assert!(body(&sent[0]).get("reply_parameters").is_none());
+        }
     }
 }

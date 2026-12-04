@@ -788,6 +788,7 @@ pub fn apply_line(
             StreamItem::Channel {
                 message_id,
                 private,
+                ..
             } => {
                 let found = receipts.iter().position(|known| {
                     known.id == *message_id && known.chat.is_private() == *private
@@ -899,6 +900,9 @@ pub fn take_parts(stream: &mut Stream, key: MessageKey) -> Vec<MessageKey> {
 /// A turn answer held until the stream lines before it are handed out.
 #[derive(Debug)]
 pub struct Held {
+    pub origin: Option<super::scheduler::AnswerOrigin>,
+    /// A Stop received before the transcript read. Cleared before the first send.
+    pub prompt: Option<String>,
     /// The topic it goes to.
     pub place: Place,
     /// Blank for a `Stop` without text: it only takes its turn end.
@@ -1514,6 +1518,7 @@ mod tests {
 
     fn stream_op(text: &str) -> Op {
         Op::Stream {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: 100,
             text: text.into(),
@@ -1740,14 +1745,20 @@ mod tests {
                 StreamItem::Channel {
                     message_id: 8,
                     private: false,
+                    prompt_id: None,
+                    thread_id: None,
                 },
                 StreamItem::Channel {
                     message_id: 7,
                     private: false,
+                    prompt_id: None,
+                    thread_id: None,
                 },
                 StreamItem::Channel {
                     message_id: 7,
                     private: false,
+                    prompt_id: None,
+                    thread_id: None,
                 },
             ],
         );
@@ -1774,6 +1785,8 @@ mod tests {
         let record = |private| StreamItem::Channel {
             message_id: 7,
             private,
+            prompt_id: None,
+            thread_id: None,
         };
         let steps = apply_line(&mut Vec::new(), &mut stream.receipts, &[record(true)]);
         assert_eq!(steps, [Step::Working(private)]);
@@ -1798,6 +1811,8 @@ mod tests {
             &[StreamItem::Channel {
                 message_id: 3,
                 private: false,
+                prompt_id: None,
+                thread_id: None,
             }],
         );
         assert_eq!(steps, [Step::Working(key(3))]);
@@ -1865,6 +1880,8 @@ mod tests {
     fn a_rewind_holds_again_the_answers_not_in_the_topic_before_the_held_ones() {
         let now = Instant::now();
         let held = |answer: &str| Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(Chat::GROUP, 100),
             answer: answer.into(),
             until: now,
@@ -1918,6 +1935,8 @@ mod tests {
     fn an_answer_gone_by_its_timeout_keeps_its_turn_end() {
         let now = Instant::now();
         let held = |answer: &str| Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(Chat::GROUP, 100),
             answer: answer.into(),
             until: now,
@@ -1962,6 +1981,8 @@ mod tests {
         let now = Instant::now();
         let mut live = Live::new(Some(0), Vec::new());
         live.held.push_back(Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(Chat::GROUP, 100),
             answer: "a file".into(),
             until: now,
@@ -1979,6 +2000,8 @@ mod tests {
         assert!(live.stuck());
         live.rewind(Some(0), Vec::new(), now, Duration::ZERO);
         live.held.push_back(Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(Chat::GROUP, 100),
             answer: "next".into(),
             until: now,
@@ -2004,6 +2027,8 @@ mod tests {
         let now = Instant::now();
         let mut live = Live::new(Some(0), Vec::new());
         live.held.push_back(Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(Chat::GROUP, 100),
             answer: "first".into(),
             until: now,
@@ -2091,6 +2116,8 @@ mod tests {
 
     fn unpaired(answer: &str, now: Instant) -> Held {
         Held {
+            origin: None,
+            prompt: None,
             place: Place::topic(Chat::GROUP, 100),
             answer: answer.into(),
             until: now,

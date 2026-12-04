@@ -406,6 +406,7 @@ async fn submit(outbox: &Outbox, op: Op) -> Result<Outcome, DeliveryError> {
 
 pub async fn send_text(outbox: &Outbox, place: Place, text: String) -> Result<(), DeliveryError> {
     let op = Op::Send {
+        origin: None,
         chat: place.chat,
         thread_id: place.thread,
         text,
@@ -433,6 +434,7 @@ async fn send_document(
     submit(
         outbox,
         Op::SendDocument {
+            origin: None,
             chat: place.chat,
             thread_id: place.thread,
             document,
@@ -784,6 +786,7 @@ mod tests {
         assert_eq!(ops.len(), 1);
         match &ops[0] {
             Op::SendDocument {
+                origin: None,
                 chat: Chat::GROUP,
                 thread_id,
                 document,

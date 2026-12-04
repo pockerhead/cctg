@@ -41,6 +41,8 @@ fn a_turn_streams_its_prompt_notes_and_calls_but_not_its_final_answer() {
             StreamEvent::Channel {
                 place: ChannelPlace::Group,
                 message_id: 7,
+                thread_id: None,
+                prompt_id: Some("redacted".into()),
             },
             call("toolu_demo32", "↳ Explore: Explore crate"),
             ok("toolu_demo32"),
@@ -65,6 +67,8 @@ fn queued_channel_messages_errors_and_service_records() {
             StreamEvent::Channel {
                 place: ChannelPlace::Group,
                 message_id: 12,
+                thread_id: Some(5),
+                prompt_id: None,
             },
             // Queue operations, a typed queued prompt, sidechain records, text
             // with no tool call after it (the answer comes from the Stop hook)
@@ -94,6 +98,8 @@ fn only_cctg_channel_records_match_and_a_bom_line_still_counts() {
         [StreamEvent::Channel {
             place: ChannelPlace::Group,
             message_id: 42,
+            thread_id: None,
+            prompt_id: None,
         }]
     );
     for foreign in ["webhook", "plugin:fakechat:fakechat", "cctg2", ""] {
@@ -134,6 +140,8 @@ fn a_frontend_channel_record_streams_as_a_prompt() {
         [StreamEvent::Channel {
             place: ChannelPlace::Group,
             message_id: 42,
+            thread_id: None,
+            prompt_id: None,
         }]
     );
     // Queued while a turn ran: the attachment's prompt.
@@ -309,6 +317,8 @@ fn a_channel_record_names_its_place_and_an_old_one_is_the_group() {
     let event = |place| StreamEvent::Channel {
         place,
         message_id: 42,
+        thread_id: None,
+        prompt_id: None,
     };
     assert_eq!(
         stream_events(&channel("place=\\\"group\\\"")),
@@ -325,4 +335,23 @@ fn a_channel_record_names_its_place_and_an_old_one_is_the_group() {
     assert!(stream_events(&channel("place=\\\"elsewhere\\\"")).is_empty());
     let queued = "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"<channel source=\\\"cctg\\\" place=\\\"private\\\" message_id=\\\"42\\\">x</channel>\"}}";
     assert_eq!(stream_events(queued), [event(ChannelPlace::Private)]);
+}
+
+#[test]
+fn a_reply_key_requires_a_consumed_channel_record_and_valid_coordinates() {
+    let channel = |thread_id, prompt: Option<&str>| StreamEvent::Channel {
+        place: ChannelPlace::Private,
+        message_id: 42,
+        thread_id,
+        prompt_id: prompt.map(str::to_owned),
+    };
+    assert_eq!(
+        events(include_str!("fixtures/channel_origins.jsonl")),
+        [
+            channel(Some(9), Some("turn-a")),
+            channel(None, None),
+            channel(Some(9), None),
+            channel(Some(9), None)
+        ]
+    );
 }

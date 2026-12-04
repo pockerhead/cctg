@@ -103,6 +103,7 @@ async fn html_refused_by_telegram_is_sent_again_once_as_plain_text() {
     let running = tokio::spawn(scheduler.run());
     let answer = outbox
         .submit(Op::Send {
+            origin: None,
             chat: GROUP,
             thread_id: Some(5),
             text: "**done** <ok>".to_owned(),
@@ -135,6 +136,7 @@ async fn only_loud_sends_go_without_disable_notification() {
     let (scheduler, outbox) = scheduler(bodies.clone()).await;
     let running = tokio::spawn(scheduler.run());
     let send = |text: &str, notify| Op::Send {
+        origin: None,
         chat: GROUP,
         thread_id: Some(5),
         text: text.to_owned(),
@@ -146,6 +148,7 @@ async fn only_loud_sends_go_without_disable_notification() {
         notify,
     };
     let line = |text: &str, notify| Op::Stream {
+        origin: None,
         chat: GROUP,
         thread_id: 5,
         text: text.to_owned(),
@@ -157,6 +160,7 @@ async fn only_loud_sends_go_without_disable_notification() {
         into: None,
     };
     let document = |name: &str, notify| Op::SendDocument {
+        origin: None,
         chat: GROUP,
         thread_id: Some(5),
         document: Document {
@@ -221,6 +225,7 @@ async fn every_request_goes_to_the_chat_its_op_names() {
     let (scheduler, outbox) = scheduler(bodies.clone()).await;
     let running = tokio::spawn(scheduler.run());
     let send = |chat| Op::Send {
+        origin: None,
         chat,
         thread_id: Some(5),
         text: "hi".to_owned(),
@@ -250,6 +255,7 @@ async fn every_request_goes_to_the_chat_its_op_names() {
         icon_custom_emoji_id: None,
     };
     let document = |chat| Op::SendDocument {
+        origin: None,
         chat,
         thread_id: Some(5),
         document: Document {

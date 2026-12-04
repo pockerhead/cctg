@@ -31,6 +31,7 @@ impl Transport for Fake {
 const GROUP: Chat = Chat::Group(GroupChat::of(-1001));
 fn send(chat: Chat) -> Op {
     Op::Send {
+        origin: None,
         chat,
         thread_id: Some(19),
         text: "private-payload".into(),
@@ -83,6 +84,7 @@ async fn only_group_waits_start_an_episode_and_drain_rearms_it() {
         vec![
             send(GROUP),
             Op::Stream {
+                origin: None,
                 chat: GROUP,
                 thread_id: 2,
                 text: "line".into(),

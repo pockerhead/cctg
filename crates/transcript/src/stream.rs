@@ -31,6 +31,8 @@ pub enum StreamEvent {
     Channel {
         place: ChannelPlace,
         message_id: i64,
+        thread_id: Option<i64>,
+        prompt_id: Option<String>,
     },
     /// Assistant text written before a tool call (`stop_reason: tool_use`),
     /// or Claude Code's `[Request interrupted by user...]` line.
@@ -122,8 +124,8 @@ pub fn stream_events(line: &str) -> Vec<StreamEvent> {
     for block in &turn.blocks {
         match (turn.role, block) {
             (Role::User, Block::Text(text)) if turn.is_meta => {
-                if let Some((place, message_id)) = channel_message(text) {
-                    events.push(StreamEvent::Channel { place, message_id });
+                if let Some(event) = channel_message(text, Some(line)) {
+                    events.push(event);
                 } else if let Some(body) = frontend_channel(text) {
                     events.push(StreamEvent::Prompt(body.to_owned()));
                 }
@@ -367,8 +369,8 @@ fn queued_channel(line: &str) -> Option<StreamEvent> {
         return None;
     }
     let prompt = record.attachment.get("prompt")?.as_str()?;
-    if let Some((place, message_id)) = channel_message(prompt) {
-        return Some(StreamEvent::Channel { place, message_id });
+    if let Some(event) = channel_message(prompt, None) {
+        return Some(event);
     }
     frontend_channel(prompt).map(|body| StreamEvent::Prompt(body.to_owned()))
 }
@@ -396,7 +398,7 @@ fn frontend_channel(text: &str) -> Option<&str> {
 /// when the id is all digits. No `place` is the group (older hubs sent
 /// `chat_id`); a place this crate does not know matches nothing. Another
 /// channel server's tag never counts, whatever its ids.
-fn channel_message(text: &str) -> Option<(ChannelPlace, i64)> {
+fn channel_message(text: &str, user_record: Option<&str>) -> Option<StreamEvent> {
     if channel_attribute(text, "source")? != SOURCE {
         return None;
     }
@@ -409,7 +411,27 @@ fn channel_message(text: &str) -> Option<(ChannelPlace, i64)> {
     if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    Some((place, id.parse().ok()?))
+    #[derive(Deserialize)]
+    struct Prompt {
+        #[serde(default, rename = "promptId")]
+        id: Option<String>,
+    }
+    // Only a consumed user record proves a turn; never the attachment of a
+    // prompt queued during another turn, even if it has an outer promptId.
+    let thread = channel_attribute(text, "thread_id");
+    let thread_id = thread
+        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| id.parse().ok());
+    let prompt_id = user_record
+        .filter(|_| thread.is_none() || thread_id.is_some())
+        .filter(|_| channel_attribute(text, "origin") != Some("frontend"))
+        .and_then(|line| serde_json::from_str::<Prompt>(line).ok()?.id);
+    Some(StreamEvent::Channel {
+        place,
+        message_id: id.parse().ok()?,
+        thread_id,
+        prompt_id,
+    })
 }
 
 /// The validated `echo_id` of a frontend channel tag (TASK-112), under the

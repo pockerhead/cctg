@@ -131,11 +131,21 @@ const SLOWEST_RATE: f64 = 0.25;
 /// to full in five minutes.
 const RECOVERY_PER_MINUTE: f64 = 0.1;
 
+/// A confirmed user message, not a bot message whose twins should be looked up.
+/// Keep its complete address through layout and topic recreation; only the
+/// final HTTP destination decides whether this send is a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerOrigin {
+    pub place: Place,
+    pub id: i64,
+}
+
 /// Every op but a callback answer names its chat (TASK-061): topics and
 /// messages are numbered per chat.
 #[derive(Debug, Clone)]
 pub enum Op {
     Send {
+        origin: Option<AnswerOrigin>,
         chat: Chat,
         thread_id: Option<i64>,
         /// Plain text; the fallback when `html` is set and refused.
@@ -156,6 +166,7 @@ pub enum Op {
         notify: bool,
     },
     SendDocument {
+        origin: Option<AnswerOrigin>,
         chat: Chat,
         thread_id: Option<i64>,
         document: Document,
@@ -235,6 +246,7 @@ pub enum Op {
     /// `restart`: the first line of a stream (again); it ends a break of its
     /// topic's stream.
     Stream {
+        origin: Option<AnswerOrigin>,
         chat: Chat,
         thread_id: i64,
         text: String,
@@ -290,6 +302,25 @@ enum Lane {
 }
 
 impl Op {
+    pub(super) fn set_origin(&mut self, value: Option<AnswerOrigin>) {
+        match self {
+            Self::Send { origin, .. }
+            | Self::Stream { origin, .. }
+            | Self::SendDocument { origin, .. } => *origin = value,
+            _ => {}
+        }
+    }
+
+    pub(super) fn answer_target(&self) -> Option<i64> {
+        let origin = match self {
+            Self::Send { origin, .. }
+            | Self::Stream { origin, .. }
+            | Self::SendDocument { origin, .. } => origin.as_ref()?,
+            _ => return None,
+        };
+        (self.posts() == Some(origin.place)).then_some(origin.id)
+    }
+
     fn lane(&self) -> Lane {
         match self {
             Op::Send { .. }
@@ -462,7 +493,7 @@ impl Transport for BotApi {
                     text,
                     reply_markup.as_ref(),
                     parse_mode,
-                    *reply_to,
+                    op.answer_target().or(*reply_to),
                     *notify,
                 )
                 .await
@@ -473,8 +504,14 @@ impl Transport for BotApi {
                 thread_id,
                 document,
                 notify,
+                ..
             } => self
-                .send_document(Place::new(*chat, *thread_id), document, *notify)
+                .send_document(
+                    Place::new(*chat, *thread_id),
+                    document,
+                    *notify,
+                    op.answer_target(),
+                )
                 .await
                 .map(Outcome::Sent),
             Op::SendPhoto {
@@ -588,7 +625,7 @@ impl Transport for BotApi {
                     text,
                     None,
                     parse_mode,
-                    None,
+                    op.answer_target(),
                     *notify,
                 )
                 .await
@@ -624,7 +661,7 @@ async fn execute_rich(api: &BotApi, op: &Op) -> Option<Delivery> {
                 Place::new(*chat, *thread_id),
                 markdown,
                 reply_markup.as_ref(),
-                *reply_to,
+                op.answer_target().or(*reply_to),
                 *notify,
             )
             .await
@@ -665,7 +702,7 @@ async fn execute_rich(api: &BotApi, op: &Op) -> Option<Delivery> {
                 Place::topic(*chat, *thread_id),
                 markdown,
                 None,
-                None,
+                op.answer_target(),
                 *notify,
             )
             .await
@@ -1441,7 +1478,9 @@ impl<T: Transport> Scheduler<T> {
         }
         if let (
             Op::Send {
-                permission: true, ..
+                origin: None,
+                permission: true,
+                ..
             },
             Some(place),
         ) = (&job.op, job.op.place())
@@ -1812,6 +1851,13 @@ impl<T: Transport> Scheduler<T> {
             }
         }
         let result = self.transport.execute(&job.op).await;
+        if matches!(&result, Err(ApiError::Telegram { code: 400, description }) if description.to_ascii_lowercase().contains("message to be replied not found"))
+            && job.op.answer_target().is_some()
+        {
+            job.op.set_origin(None);
+            self.lane_mut(lane).push_front(job);
+            return;
+        }
         // A refused picture gets a new admission; keep the same reply and
         // owned bytes, including when a later 429 requeues the document.
         if let Err(error) = &result
@@ -1824,6 +1870,7 @@ impl<T: Transport> Scheduler<T> {
             } = job.op
         {
             job.op = Op::SendDocument {
+                origin: None,
                 chat,
                 thread_id,
                 document,
@@ -1956,6 +2003,7 @@ impl<T: Transport> Scheduler<T> {
             .enumerate()
             .map(|(index, (part_text, part_html))| {
                 let mut op = job.op.clone();
+                op.set_origin(None);
                 match &mut op {
                     Op::Send {
                         text,
@@ -2299,6 +2347,7 @@ mod tests {
 
     fn send_in(chat: Chat, text: &str) -> Op {
         Op::Send {
+            origin: None,
             chat,
             thread_id: Some(7),
             text: text.to_owned(),
@@ -2513,6 +2562,7 @@ mod tests {
 
     fn send(thread: i64, text: &str) -> Op {
         Op::Send {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: Some(thread),
             text: text.to_owned(),
@@ -2626,6 +2676,7 @@ mod tests {
         let fake = Fake::new(&[]);
         let mut ops: Vec<Op> = (0..10).map(|i| send(1, &format!("m{i}"))).collect();
         ops.push(Op::Send {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: Some(2),
             text: "permission".to_owned(),
@@ -2781,6 +2832,7 @@ mod tests {
 
     fn permission(thread: i64, text: &str) -> Op {
         Op::Send {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: Some(thread),
             text: text.to_owned(),
@@ -2804,6 +2856,7 @@ mod tests {
     async fn permission_never_overtakes_its_own_topic() {
         let fake = Fake::new(&[]);
         let document = Op::SendDocument {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: Some(7),
             document: Document {
@@ -2937,6 +2990,7 @@ mod tests {
         let status = outbox.submit_status(op, live.clone()).await;
         let file = outbox
             .submit(Op::SendDocument {
+                origin: None,
                 chat: Chat::GROUP,
                 thread_id: Some(1),
                 notify: false,
@@ -3088,6 +3142,7 @@ mod tests {
 
     fn line(thread: i64, text: &str) -> Op {
         Op::Stream {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: thread,
             text: text.to_owned(),
@@ -3251,6 +3306,7 @@ mod tests {
 
     fn stream_op(thread: i64, text: &str, restart: bool) -> Op {
         Op::Stream {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: thread,
             text: text.to_owned(),
@@ -3355,6 +3411,7 @@ mod tests {
         let fake = Fake::new(&[]);
         let mut ops: Vec<Op> = (0..8)
             .map(|i| Op::Stream {
+                origin: None,
                 chat: Chat::GROUP,
                 thread_id: 1,
                 text: format!("s{i}"),
@@ -3433,6 +3490,7 @@ mod tests {
 
     fn formatted_send(text: &str, html: &str) -> Op {
         Op::Send {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: Some(1),
             text: text.to_owned(),
@@ -3465,6 +3523,7 @@ mod tests {
         let answer = outbox.submit(formatted_send("**a**", "<b>a</b>")).await;
         let line = outbox
             .submit(Op::Stream {
+                origin: None,
                 chat: Chat::GROUP,
                 thread_id: 1,
                 text: "_b_".to_owned(),
@@ -3520,6 +3579,7 @@ mod tests {
     async fn a_formatted_line_merged_with_plain_lines_makes_one_html_message() {
         let fake = Fake::new(&[]);
         let formatted = Op::Stream {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: 1,
             text: "\u{1F4AD} **x**".to_owned(),
@@ -3561,6 +3621,7 @@ mod tests {
         let mut receivers = Vec::new();
         for i in 0..5 {
             let op = Op::Stream {
+                origin: None,
                 chat: Chat::GROUP,
                 thread_id: 1,
                 text: format!("**l{i}**"),
@@ -3706,6 +3767,7 @@ mod tests {
                     (
                         at,
                         Op::SendDocument {
+                            origin: None,
                             chat: Chat::GROUP,
                             thread_id: Some(thread),
                             document: Document {
@@ -4476,6 +4538,7 @@ mod tests {
                 notify,
                 ..
             } => Op::Stream {
+                origin: None,
                 chat,
                 thread_id,
                 text,
@@ -4816,6 +4879,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_mirror_turn_message_not_merge_is_never_joined() {
         let mirror = |text: &str, merge: bool| Op::Stream {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: 1,
             text: text.to_owned(),
@@ -4975,6 +5039,7 @@ mod tests {
 
     fn rich_send(markdown: Option<&str>, before: &[&str], text: &str) -> Op {
         Op::Send {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: Some(1),
             text: text.to_owned(),
@@ -4989,6 +5054,7 @@ mod tests {
 
     fn rich_stream(into: Option<i64>, markdown: Option<&str>, text: &str, merge: bool) -> Op {
         Op::Stream {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: 1,
             text: text.to_owned(),
@@ -5259,6 +5325,7 @@ mod tests {
         });
         let (scheduler, outbox) = Scheduler::new(fake.clone(), BucketConfig::default());
         let answer = Op::Stream {
+            origin: None,
             chat: Chat::GROUP,
             thread_id: 1,
             text: "c".to_owned(),
