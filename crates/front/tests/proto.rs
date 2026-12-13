@@ -3,8 +3,8 @@
 use cctg_front::fleet::{self, Cursor, Event, Resync, SlotPhase, SlotView, Snapshot};
 use cctg_front::item::{Item, ItemBody, ItemPage, PageAt};
 use cctg_front::proto::{
-    self, Bye, ClientInfo, DeviceView, ErrorCode, FrameError, FrontMsg, HubFrontMsg, ReadError,
-    Role,
+    self, AnswerId, Bye, ClientInfo, DeviceView, ErrorCode, FrameError, FrontMsg, HubFrontMsg,
+    ReadError, Role, UnreadState, UnreadTopic,
 };
 
 fn cursor() -> Cursor {
@@ -386,6 +386,7 @@ fn every_client_type_is_known() {
         "read_items",
         "watch",
         "unwatch",
+        "viewed",
         "submit",
         "decide",
         "answer",
@@ -535,8 +536,8 @@ fn action_frames_have_their_wire_names() {
     assert_eq!(value["type"], "action_ack");
 }
 
-/// A build before TASK-107 reads `action_ack` as [`HubFrontMsg::Unknown`]
-/// and keeps the link.
+/// A build before TASK-107 reads `action_ack` and `unread` as
+/// [`HubFrontMsg::Unknown`] and keeps the link.
 #[test]
 fn an_old_build_reads_an_action_ack_as_unknown() {
     #[derive(serde::Deserialize)]
@@ -554,6 +555,15 @@ fn an_old_build_reads_an_action_ack_as_unknown() {
     let value: serde_json::Value = serde_json::from_slice(&ack).unwrap();
     assert!(matches!(
         serde_json::from_value::<OldHubFrontMsg>(value).unwrap(),
+        OldHubFrontMsg::Unknown
+    ));
+    let unread = proto::encode(&HubFrontMsg::Unread {
+        cursor: cursor(),
+        revision: 1,
+        topics: vec![],
+    });
+    assert!(matches!(
+        serde_json::from_slice::<OldHubFrontMsg>(&unread).unwrap(),
         OldHubFrontMsg::Unknown
     ));
 }
@@ -650,4 +660,175 @@ fn a_worst_case_file_chunk_frame_fits() {
         assembled.extend_from_slice(&piece);
     }
     assert_eq!(assembled, all);
+}
+
+// TASK-126: private unread replacements and exact receipts.
+
+#[test]
+fn unread_and_viewed_round_trip_only_metadata_at_full_precision() {
+    let first = AnswerId {
+        offset: 0,
+        index: 0,
+    };
+    let last = AnswerId {
+        offset: u64::MAX,
+        index: u32::MAX,
+    };
+    let cursor = Cursor {
+        epoch: u64::MAX,
+        seq: u64::MAX - 1,
+    };
+    let topic = UnreadTopic {
+        slot: u32::MAX,
+        session: "root".into(),
+        generation: u64::MAX - 2,
+        count: u64::MAX,
+        first: Some(first),
+        last: Some(last),
+        state: UnreadState::Fresh,
+    };
+    let viewed = FrontMsg::Viewed {
+        epoch: cursor.epoch,
+        slot: topic.slot,
+        session: topic.session.clone(),
+        generation: topic.generation,
+        ids: vec![first, last],
+    };
+    let unread = HubFrontMsg::Unread {
+        cursor,
+        revision: u64::MAX,
+        topics: vec![topic],
+    };
+    let up = proto::encode(&viewed);
+    let down = proto::encode(&unread);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&up).unwrap(),
+        serde_json::json!({
+            "v":1, "type":"viewed", "epoch":u64::MAX, "slot":u32::MAX, "session":"root",
+            "generation":u64::MAX - 2, "ids":[{"offset":0,"index":0},{"offset":u64::MAX,"index":u32::MAX}]
+        })
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&down).unwrap(),
+        serde_json::json!({
+            "v":1, "type":"unread", "cursor":cursor, "revision":u64::MAX, "topics":[{
+                "slot":u32::MAX, "session":"root", "generation":u64::MAX - 2, "count":u64::MAX,
+                "first":first, "last":last, "state":"fresh"
+            }]
+        })
+    );
+    assert_eq!(format!("{viewed:?}"), "Viewed { ids: 2 }");
+    assert_eq!(format!("{unread:?}"), "Unread { topics: 1 }");
+    assert_eq!(proto::decode_up(&up), Ok(viewed));
+    assert_eq!(proto::decode_hub(&down), Ok(unread));
+}
+
+#[test]
+fn unknown_unread_state_is_not_fresh_and_bad_types_are_malformed() {
+    let mut value = serde_json::json!({
+        "v":1, "type":"unread", "cursor":cursor(), "revision":1, "topics":[{
+            "slot":2, "session":"root", "generation":3, "count":0, "state":"catching_up"
+        }]
+    });
+    for (wire, expected) in [
+        ("catching_up", UnreadState::CatchingUp),
+        ("unavailable", UnreadState::Unavailable),
+        ("future", UnreadState::Other),
+    ] {
+        value["topics"][0]["state"] = wire.into();
+        let Ok(HubFrontMsg::Unread { topics, .. }) =
+            proto::decode_hub(value.to_string().as_bytes())
+        else {
+            panic!("expected unread");
+        };
+        assert_eq!(topics[0].state, expected);
+        assert_eq!((topics[0].first, topics[0].last), (None, None));
+    }
+    value["topics"][0]["count"] = "0".into();
+    assert_eq!(
+        proto::decode_hub(value.to_string().as_bytes()),
+        Err(FrameError::Malformed)
+    );
+    for ids in [
+        "[]",
+        "null",
+        r#"[{"offset":-1,"index":0}]"#,
+        r#"[{"offset":0,"index":4294967296}]"#,
+    ] {
+        let up = format!(
+            r#"{{"v":1,"type":"viewed","epoch":1,"slot":2,"session":"root","generation":3,"ids":{ids}}}"#
+        );
+        assert_eq!(proto::decode_up(up.as_bytes()), Err(FrameError::Malformed));
+    }
+}
+
+#[test]
+fn unread_requires_both_capabilities_on_each_peer() {
+    assert_eq!(proto::CAP_UNREAD, "unread");
+    for (caps, expected) in [
+        (vec![], false),
+        (vec!["items".into()], false),
+        (vec!["unread".into()], false),
+        (vec!["unread".into(), "items".into()], true),
+    ] {
+        let attach = FrontMsg::AttachFrontend {
+            since: None,
+            caps: caps.clone(),
+            client: ClientInfo::default(),
+        };
+        let attached = HubFrontMsg::Attached {
+            caps,
+            frontend_id: "device".into(),
+            display_name: String::new(),
+        };
+        let Ok(FrontMsg::AttachFrontend { caps, .. }) = proto::decode_up(&proto::encode(&attach))
+        else {
+            panic!("expected attach");
+        };
+        assert_eq!(proto::supports_unread(&caps), expected);
+        let Ok(HubFrontMsg::Attached { caps, .. }) = proto::decode_hub(&proto::encode(&attached))
+        else {
+            panic!("expected attached");
+        };
+        assert_eq!(proto::supports_unread(&caps), expected);
+    }
+}
+
+#[test]
+fn viewed_batches_fit_the_encoded_limit_without_losing_ids() {
+    let ids: Vec<_> = (0..4096)
+        .map(|index| AnswerId {
+            offset: u64::MAX,
+            index: u32::MAX - index,
+        })
+        .collect();
+    let session = "ж\"\\\n".repeat(32);
+    let batches = proto::viewed_frames(u64::MAX, u32::MAX, &session, u64::MAX, &ids).unwrap();
+    assert!(batches.len() > 1);
+    let mut all = Vec::new();
+    for frame in batches {
+        let mut line = proto::encode(&frame);
+        line.push(b'\n');
+        assert!(line.len() <= proto::MAX_UP);
+        assert_eq!(proto::decode_up(&line).as_ref(), Ok(&frame));
+        let FrontMsg::Viewed { ids, .. } = frame else {
+            panic!("expected viewed");
+        };
+        assert!(!ids.is_empty());
+        all.extend(ids);
+    }
+    assert_eq!(all, ids);
+    assert_eq!(proto::viewed_frames(1, 2, "root", 3, &[]), Some(vec![]));
+    assert!(proto::viewed_frames(1, 2, &"x".repeat(proto::MAX_UP), 3, &ids).is_none());
+    let oversized = FrontMsg::Viewed {
+        epoch: 1,
+        slot: 2,
+        session,
+        generation: 3,
+        ids,
+    };
+    assert_eq!(
+        proto::decode_up(&proto::encode(&oversized)),
+        Err(FrameError::Malformed)
+    );
 }

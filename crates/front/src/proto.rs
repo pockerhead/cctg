@@ -51,6 +51,12 @@
 //!   after a pause; on `unavailable`, `unsupported` after the next fleet event
 //!   of that session; on `unknown`, `not_live`, `too_many` never.
 //!
+//! Unread answers (TASK-126, [`CAP_UNREAD`]): both `attach_frontend` and
+//! `attached` must include `items` and `unread`. Only then does the hub send
+//! private `unread` replacements (also after an empty replay or resync) and
+//! accept `viewed` for exact answers. The reader is the authenticated owner,
+//! never a field of either frame. Neither frame is a fleet event or action.
+//!
 //! Actions (TASK-107, capability [`CAP_ACTIONS`]): a client sends `submit`
 //! (a prompt or a harness `/`/`!` command; the hub classifies), `decide` (a
 //! permission allow/deny) and `answer` (an `AskUserQuestion` reply or "to
@@ -105,6 +111,7 @@ pub const CAP_FLEET: &str = "fleet";
 pub const CAP_DEVICES: &str = "devices";
 pub const CAP_PULSE: &str = "pulse";
 pub const CAP_ITEMS: &str = "items";
+pub const CAP_UNREAD: &str = "unread";
 pub const CAP_ACTIONS: &str = "actions";
 pub const CAP_LIMIT_WINDOWS: &str = "limit_windows";
 pub const CAP_INTERRUPT: &str = "interrupt";
@@ -149,9 +156,88 @@ pub fn file_chunk_bytes(data: &str) -> Option<Vec<u8>> {
     (!bytes.is_empty() && bytes.len() <= FRONT_FILE_CHUNK).then_some(bytes)
 }
 
+/// An answer's item address within one generation of a root transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AnswerId {
+    pub offset: u64,
+    pub index: u32,
+}
+
+/// Only `Fresh` makes the count authoritative, including a zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadState {
+    Fresh,
+    CatchingUp,
+    Unavailable,
+    #[serde(other)]
+    Other,
+}
+
+/// One visible slot's current root. The endpoints are the remaining set's
+/// extrema, not a contiguous range; both are absent for an empty set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadTopic {
+    pub slot: u32,
+    pub session: String,
+    /// Opaque file binding. Never apply a receipt from another generation.
+    pub generation: u64,
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<AnswerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<AnswerId>,
+    pub state: UnreadState,
+}
+
+/// Required on each side of the handshake; `unread` alone is not enough.
+pub fn supports_unread(caps: &[String]) -> bool {
+    caps.iter().any(|cap| cap == CAP_ITEMS) && caps.iter().any(|cap| cap == CAP_UNREAD)
+}
+
+/// Split one sample into nonempty frames that fit even with the TCP newline.
+/// `None` if the envelope and a single ID cannot fit; never return a prefix.
+pub fn viewed_frames(
+    epoch: u64,
+    slot: u32,
+    session: &str,
+    generation: u64,
+    ids: &[AnswerId],
+) -> Option<Vec<FrontMsg>> {
+    let frame = |ids| FrontMsg::Viewed {
+        epoch,
+        slot,
+        session: session.to_owned(),
+        generation,
+        ids,
+    };
+    // The empty envelope includes both array brackets and the escaped
+    // session. Only the encoded IDs and their separating commas are extra.
+    let budget = MAX_UP.checked_sub(encode(&frame(Vec::new())).len() + 1)?;
+    let mut frames = Vec::new();
+    let mut batch = Vec::new();
+    let mut used = 0;
+    for id in ids {
+        let len = serde_json::to_vec(id).ok()?.len();
+        if len > budget {
+            return None;
+        }
+        if used + usize::from(!batch.is_empty()) + len > budget {
+            frames.push(frame(std::mem::take(&mut batch)));
+            used = 0;
+        }
+        used += usize::from(!batch.is_empty()) + len;
+        batch.push(*id);
+    }
+    if !batch.is_empty() {
+        frames.push(frame(batch));
+    }
+    Some(frames)
+}
+
 /// The longest type name an [`FrameError::UnknownType`] keeps, in bytes.
 const TYPE_ECHO: usize = 64;
-const UP_KINDS: [&str; 13] = [
+const UP_KINDS: [&str; 14] = [
     "attach_frontend",
     "ping",
     "pong",
@@ -159,6 +245,7 @@ const UP_KINDS: [&str; 13] = [
     "read_items",
     "watch",
     "unwatch",
+    "viewed",
     "submit",
     "decide",
     "answer",
@@ -208,6 +295,15 @@ pub enum FrontMsg {
     },
     Unwatch {
         session: String,
+    },
+    /// A nonempty sample of answers actually viewed. Only the intersection
+    /// with the current unread set is removed; there is no action ack.
+    Viewed {
+        epoch: u64,
+        slot: u32,
+        session: String,
+        generation: u64,
+        ids: Vec<AnswerId>,
     },
     /// A prompt or a harness `/`/`!` command for the current session of a
     /// slot (capability [`CAP_ACTIONS`]); the hub classifies. Answered with
@@ -307,6 +403,7 @@ impl fmt::Debug for FrontMsg {
             Self::Unwatch { session } => {
                 f.debug_struct("Unwatch").field("session", session).finish()
             }
+            Self::Viewed { ids, .. } => f.debug_struct("Viewed").field("ids", &ids.len()).finish(),
             Self::Submit { op, session, .. } => f
                 .debug_struct("Submit")
                 .field("op", op)
@@ -449,6 +546,13 @@ pub enum HubFrontMsg {
         seq: u64,
         event: fleet::Event,
     },
+    /// A complete private replacement, not a delta. Apply only once the
+    /// fleet has reached `cursor`; revisions increase per owner and epoch.
+    Unread {
+        cursor: fleet::Cursor,
+        revision: u64,
+        topics: Vec<UnreadTopic>,
+    },
     /// A `snapshot` follows at once.
     Resync {
         reason: fleet::Resync,
@@ -532,6 +636,10 @@ impl fmt::Debug for HubFrontMsg {
                 .debug_struct("Event")
                 .field("seq", seq)
                 .field("event", event)
+                .finish(),
+            Self::Unread { topics, .. } => f
+                .debug_struct("Unread")
+                .field("topics", &topics.len())
                 .finish(),
             Self::Resync { reason } => f.debug_struct("Resync").field("reason", reason).finish(),
             Self::Devices { devices } => {
@@ -721,13 +829,19 @@ pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
 /// Hub side: JSON, then `v`, then `type` against the known client types,
 /// then the fields.
 pub fn decode_up(bytes: &[u8]) -> Result<FrontMsg, FrameError> {
+    if bytes.len() > MAX_UP {
+        return Err(FrameError::Malformed);
+    }
     let value = versioned(bytes)?;
     match value.get("type").and_then(Value::as_str) {
         Some(kind) if UP_KINDS.contains(&kind) => {}
         Some(kind) => return Err(FrameError::UnknownType(cut(kind, TYPE_ECHO).to_owned())),
         None => return Err(FrameError::Malformed),
     }
-    fields(value)
+    match fields(value)? {
+        FrontMsg::Viewed { ids, .. } if ids.is_empty() => Err(FrameError::Malformed),
+        msg => Ok(msg),
+    }
 }
 
 /// Client side: JSON, then `v`, then the fields; an unknown `type` is

@@ -584,7 +584,13 @@ impl Link {
             strip_untagged_limits(&mut stripped);
             return self.send_bytes(proto::encode(&stripped)).await;
         }
-        self.send_bytes(proto::encode(msg)).await
+        let frame = proto::encode(msg);
+        if matches!(msg, HubFrontMsg::Unread { .. }) && frame.len() > MAX_DOWN {
+            // A partial replacement would silently clear omitted topics.
+            self.bye(Bye::TooLarge).await;
+            return false;
+        }
+        self.send_bytes(frame).await
     }
 
     async fn error(&mut self, code: ErrorCode, about: Option<String>) -> bool {
@@ -592,7 +598,8 @@ impl Link {
     }
 
     async fn bye(&mut self, reason: Bye) {
-        self.send(&HubFrontMsg::Bye { reason }).await;
+        self.send_bytes(proto::encode(&HubFrontMsg::Bye { reason }))
+            .await;
     }
 
     /// `false`: the link is over (a write failed, or the snapshot is over
@@ -797,6 +804,7 @@ async fn relay(
                             link.error(ErrorCode::AlreadyAttached, None).await
                         }
                         Ok(FrontMsg::Redeem { .. }) => link.error(ErrorCode::Unsupported, None).await,
+                        Ok(FrontMsg::Viewed { .. }) => link.error(ErrorCode::Unsupported, None).await,
                         Ok(FrontMsg::ReadItems { req, session, agent, at }) => {
                             if well_named(&session, agent.as_deref()) {
                                 items.read(front, req, session, agent, at, &mut out).await;
@@ -2288,6 +2296,70 @@ mod tests {
         assert_eq!(
             (first.from, first.to, offsets(&first)),
             (0, 100, vec![0, 50])
+        );
+    }
+
+    #[tokio::test]
+    async fn viewed_without_unread_is_unsupported() {
+        let mut rig = items_rig("front-no-unread", 1);
+        rig.send(FrontMsg::Viewed {
+            epoch: 1,
+            slot: 2,
+            session: S.into(),
+            generation: 3,
+            ids: vec![proto::AnswerId {
+                offset: 0,
+                index: 0,
+            }],
+        })
+        .await;
+        assert_eq!(
+            rig.frame().await,
+            HubFrontMsg::Error {
+                code: ErrorCode::Unsupported,
+                about: None
+            }
+        );
+        rig.quiet().await;
+        assert!(rig.asks.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_unread_is_refused_whole() {
+        let (client, hub) = tokio::io::duplex(1 << 16);
+        let mut link = Link {
+            conn: 1,
+            out: Out::Tcp(Box::new(hub)),
+            liveness: Liveness::new(Some(Heartbeat::default())),
+            tagged_limits: false,
+            accepts_files: false,
+            upload: None,
+        };
+        let mut msg = HubFrontMsg::Unread {
+            cursor: Cursor { epoch: 1, seq: 2 },
+            revision: 1,
+            topics: vec![],
+        };
+        let mut lines = TokioBufReader::new(client).lines();
+        assert!(link.send(&msg).await);
+        assert_eq!(next(&mut lines).await, msg);
+        if let HubFrontMsg::Unread { topics, .. } = &mut msg {
+            topics.push(proto::UnreadTopic {
+                slot: 1,
+                session: "x".repeat(MAX_DOWN),
+                generation: 1,
+                count: 0,
+                first: None,
+                last: None,
+                state: proto::UnreadState::Unavailable,
+            });
+        }
+        assert!(!link.send(&msg).await);
+        assert_eq!(
+            next(&mut lines).await,
+            HubFrontMsg::Bye {
+                reason: Bye::TooLarge
+            }
         );
     }
 
