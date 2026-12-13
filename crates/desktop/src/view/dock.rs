@@ -98,7 +98,7 @@ pub(crate) fn feedback(state: &OpState) -> String {
 /// the read-only line otherwise (an old hub, an ended session).
 fn composer(s: &State, t: &Tokens) -> El {
     let Some(session) = s.composer_session() else {
-        return col()
+        let block = col()
             .key("read-only-composer")
             .w_full()
             .px(12.0)
@@ -108,6 +108,10 @@ fn composer(s: &State, t: &Tokens) -> El {
                     .font(type_::LABEL)
                     .color(t.muted),
             );
+        return match ended_root(s) {
+            Some(root) => delivery_error(s, t, block, root, true),
+            None => block,
+        };
     };
     // Multiline (TASK-112): plain Enter submits (the input's `on_submit`),
     // Shift+Enter inserts a newline (rune's non-single-line field).
@@ -206,71 +210,7 @@ fn composer(s: &State, t: &Tokens) -> El {
                 )),
         );
     }
-    let mut failures = s
-        .client
-        .echoes(&session)
-        .into_iter()
-        .rev()
-        .filter(|e| matches!(e.state, cctg_client_core::EchoState::Failed(_)));
-    if let Some(echo) = failures.next()
-        && let cctg_client_core::EchoState::Failed(notice) = echo.state
-    {
-        let count = 1 + failures.count();
-        let edit_session = session.clone();
-        let edit_token = echo.echo.clone();
-        let dismiss_session = session.clone();
-        let free = s.composer.text.is_empty() && s.staged.is_none();
-        let hint = if free {
-            ""
-        } else {
-            "Сначала освободите поле. "
-        };
-        let line = format!("Не отправлено ({count}). {hint}{notice}");
-        block = block.child(
-            row()
-                .key("delivery-error")
-                .label(&line)
-                .w_full()
-                .gap(4.)
-                .center_y()
-                .child(
-                    text(line)
-                        .font(type_::LABEL)
-                        .color(t.warning)
-                        .wrap_anywhere()
-                        .max_lines(3)
-                        .grow(1.)
-                        .shrink()
-                        .min_w(0.),
-                )
-                .child(press(
-                    "edit-failure",
-                    "Изменить",
-                    t,
-                    free,
-                    move |s, tx| {
-                        if s.composer_session().as_ref() == Some(&edit_session)
-                            && s.composer.text.is_empty()
-                            && s.staged.is_none()
-                            && let Some(failed) =
-                                s.client.take_failed_echo(&edit_session, &edit_token)
-                        {
-                            s.composer = rune::edit::TextEdit::new(failed.text);
-                            tx.focus(keys::COMPOSER, true);
-                        }
-                    },
-                ))
-                .child(
-                    press("dismiss-failure", "×", t, true, move |s, tx| {
-                        if s.composer_session().as_ref() == Some(&dismiss_session) {
-                            s.client.take_failed_echo(&dismiss_session, &echo.echo);
-                            tx.focus(keys::COMPOSER, true);
-                        }
-                    })
-                    .label("Скрыть ошибку доставки"),
-                ),
-        );
-    }
+    block = delivery_error(s, t, block, &session, false);
     block = block.child(row_el);
     if let Some(notice) = &s.attach_notice {
         block = block.child(
@@ -297,6 +237,111 @@ fn composer(s: &State, t: &Tokens) -> El {
                 .color(t.muted)
                 .wrap_anywhere(),
         );
+    }
+    block
+}
+
+fn ended_root(s: &State) -> Option<&str> {
+    let root = super::fleet::root(s.client.fleet(), s.slot(s.selected?)?)?;
+    root.ended.then_some(root.id.as_str())
+}
+
+fn delivery_error(s: &State, t: &Tokens, mut block: El, session: &str, ended: bool) -> El {
+    let mut failures = s
+        .client
+        .echoes(session)
+        .into_iter()
+        .rev()
+        .filter(|e| matches!(e.state, cctg_client_core::EchoState::Failed(_)));
+    if let Some(echo) = failures.next()
+        && let cctg_client_core::EchoState::Failed(notice) = echo.state
+    {
+        let count = 1 + failures.count();
+        let edit_session = session.to_owned();
+        let edit_token = echo.echo.clone();
+        let dismiss_session = session.to_owned();
+        let free = ended || (s.composer.text.is_empty() && s.staged.is_none());
+        let hint = if free {
+            ""
+        } else {
+            "Сначала освободите поле. "
+        };
+        let line = format!("Не отправлено ({count}). {hint}{notice}");
+        let editing = ended && s.recovery.0 == echo.echo;
+        block = block.child(
+            row()
+                .key("delivery-error")
+                .label(&line)
+                .w_full()
+                .gap(4.)
+                .center_y()
+                .child(
+                    text(line)
+                        .font(type_::LABEL)
+                        .color(t.warning)
+                        .wrap_anywhere()
+                        .max_lines(3)
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.),
+                )
+                .child(press(
+                    "edit-failure",
+                    "Изменить",
+                    t,
+                    free,
+                    move |s, tx| {
+                        if ended {
+                            if ended_root(s) == Some(&edit_session) {
+                                if s.recovery.0 != edit_token {
+                                    s.recovery = (
+                                        edit_token.clone(),
+                                        rune::edit::TextEdit::new(echo.text.clone()),
+                                    );
+                                }
+                                tx.focus("recovery-editor", true);
+                            }
+                        } else if s.composer_session().as_ref() == Some(&edit_session)
+                            && s.composer.text.is_empty()
+                            && s.staged.is_none()
+                            && let Some(failed) =
+                                s.client.take_failed_echo(&edit_session, &edit_token)
+                        {
+                            s.composer = rune::edit::TextEdit::new(failed.text);
+                            tx.focus(keys::COMPOSER, true);
+                        }
+                    },
+                ))
+                .child(
+                    press("dismiss-failure", "×", t, true, move |s, tx| {
+                        if ended_root(s) == Some(&dismiss_session)
+                            || s.composer_session().as_ref() == Some(&dismiss_session)
+                        {
+                            s.client.take_failed_echo(&dismiss_session, &echo.echo);
+                            if s.recovery.0 == echo.echo {
+                                s.recovery = (String::new(), rune::edit::TextEdit::new(""));
+                            }
+                            if !ended {
+                                tx.focus(keys::COMPOSER, true);
+                            }
+                        }
+                    })
+                    .label("Скрыть ошибку доставки"),
+                ),
+        );
+        if editing {
+            block = block.child(
+                text_input(&s.recovery.1, type_::BODY)
+                    .key("recovery-editor")
+                    .label("Отклонённое сообщение — только для правки и копирования")
+                    .w_full()
+                    .max_h(140.)
+                    .padding(10.)
+                    .color(t.text)
+                    .fill(t.raised)
+                    .on_edit(|s: &mut State| &mut s.recovery.1),
+            );
+        }
     }
     block
 }

@@ -1993,6 +1993,76 @@ mod unread_ui {
         }
     }
 
+    #[test]
+    fn ended_refusal_stays_local_in_both_event_orders() {
+        for size in [(1440., 900.), (390., 844.)] {
+            for ended_first in [false, true] {
+                let (mut rt, wire) = setup(size);
+                open(&mut rt, 1);
+                let original = "ordinary prompt\nsecond line";
+                let (op, _) = submit(&mut rt, &wire, original);
+                rt.update(|_, tx| tx.focus("composer", true));
+                typed(&mut rt, "newer draft");
+                let mut parent = rt.state.client.fleet().sessions[PARENT].clone();
+                parent.ended = true;
+                parent.channel = false;
+                let mut events = [
+                    HubFrontMsg::Event {
+                        seq: 12,
+                        event: Event::SessionUpsert(Box::new(parent.clone())),
+                    },
+                    HubFrontMsg::ActionAck {
+                        op,
+                        outcome: ActionOutcome::Refused {
+                            kind: RefusalKind::Offline,
+                            notice: "Offline".into(),
+                        },
+                    },
+                ];
+                if !ended_first {
+                    events.reverse();
+                }
+                for msg in events {
+                    frame(&mut rt, msg);
+                }
+                visible(&rt, "delivery-error");
+                assert!(has(&rt, "Offline"));
+                assert!(find(&rt, "composer-send").is_none());
+                visible(&rt, "dismiss-failure");
+                click(&mut rt, "edit-failure");
+                assert!(has(&rt, original));
+                key(&mut rt, Key::Enter);
+                typed(&mut rt, "edited");
+                assert!(has(&rt, "edited"));
+                if ended_first {
+                    click(&mut rt, "dismiss-failure");
+                    assert!(find(&rt, "delivery-error").is_none());
+                    assert!(rt.state.client.echoes(PARENT).is_empty());
+                }
+                parent.id = "successor".into();
+                parent.ended = false;
+                parent.channel = true;
+                let mut slot = rt.state.client.fleet().slots[&1].clone();
+                slot.current_session = Some(parent.id.clone());
+                for (seq, event) in [
+                    (13, Event::SessionUpsert(Box::new(parent))),
+                    (14, Event::SlotUpsert(slot)),
+                ] {
+                    frame(&mut rt, HubFrontMsg::Event { seq, event });
+                }
+                assert!(find(&rt, "delivery-error").is_none());
+                assert!(find(&rt, "recovery-editor").is_none());
+                assert!(has(&rt, "newer draft"));
+                assert!(!has(&rt, "ordinary prompt"));
+                assert!(
+                    !sent_frames(&wire)
+                        .iter()
+                        .any(|f| matches!(f, FrontMsg::Submit { .. }))
+                );
+            }
+        }
+    }
+
     fn frames(rt: &mut Ui) {
         for _ in 0..35 {
             rt.frame(DT);
