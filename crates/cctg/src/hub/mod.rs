@@ -1,6 +1,7 @@
 //! `cctg hub`: Telegram side of the bridge.
 
 pub mod api;
+mod bootstrap;
 pub mod buffer;
 pub mod chat;
 pub mod commands;
@@ -439,50 +440,33 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         private_limits,
     )?);
 
-    // A network hiccup at start (seen live: a TLS handshake cut) must not
-    // end the hub: `cctg deploy` counts an exit in its trial as a failure.
-    let mut tries = 0;
-    let me = loop {
-        match api.get_me().await {
-            Err(ApiError::Http(error)) if tries < START_TRIES => {
-                tries += 1;
-                warn!(%error, tries, "getMe failed; trying again");
-                tokio::time::sleep(Duration::from_secs(tries)).await;
-            }
-            answer => break answer.context("getMe failed; check CCTG_BOT_TOKEN")?,
-        }
+    // Restore before the first probe. Distinguish a deferred check from a
+    // real startup error (notably a missing Manage Topics right).
+    api.gate.load(&config.state_dir).await;
+    api.gate.begin_bootstrap(default_group);
+    api.gate
+        .fence_restored_groups(registry.groups.iter().filter(|g| !g.left).map(|g| g.chat));
+    let identity = bootstrap::identify(&api).await?;
+    let rights = if let Some(identity) = &identity {
+        bootstrap::rights(&api, default_group, identity.me.id).await?
+    } else {
+        None
     };
-    let member = api
-        .get_chat_member(Chat::Group(default_group), me.id)
-        .await
-        .context(
-            "getChatMember for the bot failed; check CCTG_CHAT_ID and that the bot is in the group",
-        )?;
-    check_topic_rights(&member)?;
-    let can_delete = member.status == "creator" || member.can_delete_messages;
-    if !can_delete {
-        warn!("the bot lacks can_delete_messages; forum service messages will stay visible");
+    let can_delete = rights.is_some_and(|r| r.delete);
+    let can_pin = rights.is_some_and(|r| r.pin);
+    if rights.is_some() {
+        registry.join_group(default_group, None, true, can_delete);
+        api.gate.verified(Some(default_group));
     }
-    // Its name for the group picker (TASK-069); not needed to start.
-    // The membership check consumed this group's first interval.
-    let title = loop {
-        match api.get_chat(Chat::Group(default_group)).await {
-            Err(ApiError::Deferred(at)) => tokio::time::sleep_until(at).await,
-            Ok(info) => break info.title.as_deref().and_then(updates::group_title),
-            Err(_) => {
-                warn!("getChat of the CCTG_CHAT_ID group failed; it goes by a fixed name");
-                break None;
-            }
-        }
-    };
-    registry.join_group(default_group, title, true, can_delete);
-    let can_pin = member.status == "creator" || member.can_pin_messages;
-    if !can_pin {
-        warn!(
-            "the bot lacks can_pin_messages; an old pinned status message that cannot be deleted stays pinned"
-        );
+    if identity.is_some() {
+        api.gate.verified(None);
+    } else {
+        warn!("Telegram verification deferred; local hub and frontend remain available");
     }
-    let icons = checked_icons(api.get_forum_topic_icon_stickers().await)?;
+    let icons = identity
+        .as_ref()
+        .map(|id| id.icons.clone())
+        .unwrap_or_default();
     // Agents running another build are shown as outdated (TASK-040); a
     // build is its git commit when it has one (TASK-035).
     let build = tokio::task::spawn_blocking(crate::client::own_build)
@@ -492,37 +476,10 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     if build.is_none() {
         warn!("cannot read this executable; agents are not checked for updates");
     }
-    info!(
-        bot = me.username.as_deref().unwrap_or("?"),
-        build = build
-            .as_deref()
-            .map_or_else(|| "?".to_owned(), crate::client::short),
-        release = crate::client::release().unwrap_or("-"),
-        "hub started, polling"
-    );
-
-    // Topics in private chats (TASK-063): Threaded Mode of the bot in
-    // @BotFather. Each chat is paced on its own, each group too (TASK-069).
-    let private = me.has_topics_enabled;
-    if private {
-        info!(
-            "the bot has topics in private chats: sessions show in their owner's private chat too"
-        );
-        if me.allows_users_to_create_topics {
-            warn!(
-                "users may create and delete topics in their private chat with the bot; turn that off in @BotFather (Threaded Mode)"
-            );
-        }
-        if config.allowlist.owners_len() > 1 {
-            info!(
-                "several allowed users: a device shows in the private chat of who ran its /join, else of the first allowed user"
-            );
-        }
-    } else {
-        warn!(
-            "the bot has no topics in private chats (Threaded Mode in @BotFather); sessions show in the group only"
-        );
-    }
+    let running_build = build.clone();
+    // While verification is pending keep the persisted private views
+    // usable locally. No new fallback or topic until the actor has getMe.
+    let private = identity.as_ref().is_none_or(|id| id.me.has_topics_enabled);
     let outbox = Outbox::per_chat(api.clone(), group_limits, private_limits);
     let owners = config
         .allowlist
@@ -534,16 +491,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
             share_new: false,
         });
     // A shared slot's group topic answers mentions of the bot (TASK-077).
-    let mentions = match me.username.clone() {
-        Some(username) => Some(slots::MentionBot {
-            id: me.id,
-            username,
-        }),
-        None => {
-            warn!("the bot has no username; group topics of shared sessions take every message");
-            None
-        }
-    };
+    let mentions = identity.as_ref().and_then(|id| bootstrap::mentions(&id.me));
     let groups = groups::KnownGroups::default();
     // Before the actor: the menu's «➕ Добавить устройство» asks the roster
     // worker too (TASK-074).
@@ -615,23 +563,12 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         Some(_) => warn!("voice recognition off: helper or model missing"),
         None => info!("voice recognition off"),
     }
-    slots.look_up_groups(Arc::new(groups::BotLookup::new(api.clone(), me.id)));
+    let startup = slots.bootstrap(identity.is_none(), api.gate.clone());
+    if let Some(id) = &identity {
+        slots.look_up_groups(Arc::new(groups::BotLookup::new(api.clone(), id.me.id)));
+    }
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
-    tokio::spawn(commands::serve(
-        commands_rx,
-        outbox.clone(),
-        Arc::new(commands::Asks(transcript_asks, Some(control_tx.clone()))),
-        me.username.clone(),
-    ));
-    tokio::spawn(roster::serve(
-        roster_rx,
-        outbox,
-        devices.clone(),
-        join,
-        me.username.clone(),
-        config.allowlist.clone(),
-    ));
     let (agents_tx, agents_rx) = mpsc::channel(256);
     let (hooks_tx, hooks_rx) = mpsc::channel(256);
     tokio::spawn(ingress::serve_agents_and_frontends(
@@ -642,7 +579,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     ));
     tokio::spawn(ingress::serve_hooks_and_asks(
         hook_listener,
-        devices,
+        devices.clone(),
         hooks_tx,
         permission_asks,
         question_asks,
@@ -652,23 +589,83 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     }
     let actor = tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
 
-    // Owners' display names for their frontend links (TASK-101).
-    let mut route = route_inbound(&commands_tx, &roster_tx, &control_tx, me.id, default_group);
-    let allowlist = config.allowlist.clone();
-    let handle = move |routed: Routed| {
-        front::note_name(&names, &allowlist, &routed);
-        route(routed)
-    };
-    updates::poll_until(
-        api.as_ref(),
-        &groups,
-        &config.allowlist,
-        private,
-        &offsets,
-        handle,
-        stop_requested(stop_on_stdin),
-    )
-    .await;
+    let mut stop = std::pin::pin!(stop_requested(stop_on_stdin));
+    let serve = async {
+        let me = match identity {
+            Some(identity) => identity.me,
+            None => tokio::select! {
+                () = &mut stop => return Ok(()),
+                result = bootstrap::resume_identity(api.clone(), &startup) => result?,
+            },
+        };
+        info!(
+            build = running_build
+                .as_deref()
+                .map_or_else(|| "?".to_owned(), crate::client::short),
+            release = crate::client::release().unwrap_or("-"),
+            "hub started, polling"
+        );
+
+        // Topics in private chats (TASK-063): Threaded Mode of the bot in
+        // @BotFather. Each chat is paced on its own, each group too (TASK-069).
+        let private = me.has_topics_enabled;
+        if private {
+            info!(
+                "the bot has topics in private chats: sessions show in their owner's private chat too"
+            );
+            if me.allows_users_to_create_topics {
+                warn!(
+                    "users may create and delete topics in their private chat with the bot; turn that off in @BotFather (Threaded Mode)"
+                );
+            }
+            if config.allowlist.owners_len() > 1 {
+                info!(
+                    "several allowed users: a device shows in the private chat of who ran its /join, else of the first allowed user"
+                );
+            }
+        } else {
+            warn!(
+                "the bot has no topics in private chats (Threaded Mode in @BotFather); sessions show in the group only"
+            );
+        }
+        tokio::spawn(commands::serve(
+            commands_rx,
+            outbox.clone(),
+            Arc::new(commands::Asks(transcript_asks, Some(control_tx.clone()))),
+            me.username.clone(),
+        ));
+        tokio::spawn(roster::serve(
+            roster_rx,
+            outbox,
+            devices.clone(),
+            join,
+            me.username.clone(),
+            config.allowlist.clone(),
+        ));
+        // Owners' display names for their frontend links (TASK-101).
+        let mut route = route_inbound(&commands_tx, &roster_tx, &control_tx, me.id, default_group);
+        let allowlist = config.allowlist.clone();
+        let handle = move |routed: Routed| {
+            front::note_name(&names, &allowlist, &routed);
+            route(routed)
+        };
+        let group_check = bootstrap::resume_group(&api, &startup, default_group, me.id, rights.is_some());
+        let polling = updates::poll_until(
+            api.as_ref(),
+            &groups,
+            &config.allowlist,
+            private,
+            &offsets,
+            handle,
+            &mut stop,
+        );
+        tokio::pin!(polling);
+        tokio::select! {
+            () = &mut polling => {},
+            () = group_check => polling.await,
+        }
+        Ok::<_,anyhow::Error>(())
+    }.await;
     // Behind every message the poll already handed over.
     let _ = control_tx.send(Control::Stop);
     match tokio::time::timeout(STOP_TIMEOUT, actor).await {
@@ -676,7 +673,8 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         Ok(Err(_)) => warn!("slot actor failed; the registry may miss the last changes"),
         Err(_) => warn!("slot actor did not stop in time; the registry may miss the last changes"),
     }
-    Ok(())
+    api.gate.flush().await;
+    serve
 }
 
 #[cfg(test)]

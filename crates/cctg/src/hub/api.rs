@@ -372,6 +372,7 @@ fn forget_old(floods: &mut VecDeque<Instant>, now: Instant) {
 pub struct BotApi {
     pub(super) gate: Gate,
     queue: Queue,
+    bootstrap: bool,
     http: reqwest::Client,
     /// `<api>/bot<token>`; never logged, see the manual `Debug`.
     base: Arc<str>,
@@ -442,6 +443,7 @@ impl BotApi {
             http,
             gate: Gate::new(BotKey(id), scope, group, private),
             queue: Queue::default(),
+            bootstrap: false,
             base: format!("{api_url}/bot{}", token.expose()).into(),
             file_base: format!("{api_url}/file/bot{}", token.expose()).into(),
             floods: Floods::default(),
@@ -462,6 +464,32 @@ impl BotApi {
         }
     }
 
+    /// Only for identity and group verification probes. This bypasses the
+    /// verification fence, not a single rate or storage check.
+    pub(super) fn verifier(&self) -> Self {
+        Self {
+            bootstrap: true,
+            ..self.clone()
+        }
+    }
+
+    async fn committed<T>(
+        &self,
+        attempt: Attempt,
+        result: Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let result = self.noted(attempt, result);
+        if matches!(result, Err(ApiError::RetryAfter(_))) {
+            self.gate.flush().await;
+            if self.gate.failed() {
+                return Err(ApiError::Deferred(
+                    tokio::time::Instant::now() + Duration::from_secs(86_400),
+                ));
+            }
+        }
+        result
+    }
+
     fn noted<T>(&self, attempt: Attempt, result: Result<T, ApiError>) -> Result<T, ApiError> {
         if let Err(ApiError::RetryAfter(wait)) = &result {
             self.gate.pause(attempt, *wait);
@@ -477,7 +505,10 @@ impl BotApi {
         request: reqwest::RequestBuilder,
     ) -> Result<(Attempt, reqwest::Response), ApiError> {
         let request = request.build().map_err(ApiError::http)?;
-        let attempt = self.gate.start(method, chat, self.queue)?;
+        let attempt = self
+            .gate
+            .admit(method, chat, self.queue, self.bootstrap)
+            .await?;
         let response = self.http.execute(request).await.map_err(ApiError::http)?;
         Ok((attempt, response))
     }
@@ -489,7 +520,7 @@ impl BotApi {
         request: reqwest::RequestBuilder,
     ) -> Result<T, ApiError> {
         let (attempt, response) = self.start(method, chat, request).await?;
-        self.noted(attempt, decode(response).await)
+        self.committed(attempt, decode(response).await).await
     }
 
     /// The Bot API `chat_id` of `chat`; only request bodies carry it.
@@ -796,7 +827,7 @@ impl BotApi {
                     description: "file download failed".to_owned(),
                 },
             };
-            return self.noted(attempt, Err(error));
+            return self.committed(attempt, Err(error)).await;
         }
         if response
             .content_length()
@@ -958,9 +989,17 @@ fn retry_header(response: &reqwest::Response) -> Duration {
         .headers()
         .get_all(reqwest::header::RETRY_AFTER)
         .iter()
-        .filter_map(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+        .filter_map(|value| {
+            let value = value.to_str().ok()?.trim();
+            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+            }
+            httpdate::parse_http_date(value)
+                .ok()?
+                .duration_since(std::time::SystemTime::now())
+                .ok()
+        })
         .max()
-        .map(Duration::from_secs)
         .unwrap_or_default()
 }
 
@@ -980,13 +1019,41 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, A
     }
 }
 
+fn retry_hint(body: &[u8]) -> Option<Duration> {
+    #[derive(Deserialize)]
+    struct Hint {
+        error_code: Option<Value>,
+        parameters: Option<Value>,
+    }
+    let hint = serde_json::from_slice::<Hint>(body).ok()?;
+    if let Some(seconds) = hint.parameters.as_ref().and_then(|p| p.get("retry_after")) {
+        if let Some(n) = seconds.as_u64() {
+            return Some(Duration::from_secs(n).max(MIN_RETRY_AFTER));
+        }
+        if seconds.as_f64().is_some_and(|n| n >= u64::MAX as f64) {
+            return Some(Duration::MAX);
+        }
+    }
+    (hint.error_code.and_then(|code| code.as_i64()) == Some(429)).then_some(FALLBACK_RETRY_AFTER)
+}
+
 /// Maps a Bot API response body to a result. Pure, so it is unit-tested.
 fn parse_envelope<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, ApiError> {
     let envelope: Envelope<T> = match serde_json::from_slice(body) {
         Ok(envelope) => envelope,
-        Err(_) if status == 429 => return Err(ApiError::RetryAfter(FALLBACK_RETRY_AFTER)),
-        Err(error) if (200..300).contains(&status) => return Err(ApiError::Decode(error)),
-        Err(_) => {
+        // An invalid result/description or an overflowing JSON integer must
+        // not erase an independent flood hint. Never pass the body on.
+        Err(error) => {
+            if let Some(wait) = retry_hint(body) {
+                return Err(ApiError::RetryAfter(wait));
+            }
+            if status == 429 {
+                return Err(ApiError::RetryAfter(FALLBACK_RETRY_AFTER));
+            }
+            if (200..300).contains(&status) {
+                return Err(ApiError::Decode(error));
+            }
+
             return Err(ApiError::Telegram {
                 code: i64::from(status),
                 description: "non-JSON error response".to_owned(),
@@ -1165,6 +1232,30 @@ mod tests {
         }
         let bare = origin(r#"{"type":"user","date":1}"#);
         assert!(bare.sender_user.is_none());
+    }
+
+    #[tokio::test]
+    async fn durable_retry_hint_survives_invalid_result_overflow_and_http_date() {
+        let date = "Retry-After: Thu, 31 Dec 2099 23:59:59 GMT\r\n";
+        let (url, _) = fake_server(vec![
+            http_answer(
+                "400 Bad Request",
+                "",
+                br#"{"result":false,"parameters":{"retry_after":33264}}"#,
+            ),
+            http_answer(
+                "429 Busy",
+                "",
+                br#"{"parameters":{"retry_after":18446744073709551616}}"#,
+            ),
+            http_answer("429 Busy", date, b""),
+        ])
+        .await;
+        for min in [33_264, u64::MAX, 86_400] {
+            assert!(
+                matches!(test_api(&url).get_me().await, Err(ApiError::RetryAfter(d)) if d.as_secs() >= min)
+            );
+        }
     }
 
     #[test]

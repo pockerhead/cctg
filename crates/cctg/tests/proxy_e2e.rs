@@ -124,7 +124,7 @@ fn bot_api(method: &str) -> Value {
     let ok = |result: Value| json!({"ok": true, "result": result});
     match method {
         "getMe" => {
-            ok(json!({"id": 3003, "is_bot": true, "first_name": "b", "username": "fake_bot"}))
+            ok(json!({"id": 123456, "is_bot": true, "first_name": "b", "username": "fake_bot"}))
         }
         "getChatMember" => ok(json!({"status": "administrator", "can_manage_topics": true})),
         "getForumTopicIconStickers" => ok(json!(

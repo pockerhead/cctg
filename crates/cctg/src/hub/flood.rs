@@ -2,7 +2,18 @@
 //! debit and accounting; never held over I/O. A scheduler's readiness
 //! check is advisory: another producer can win the same interval.
 
-use std::collections::HashMap;
+#[cfg(test)]
+#[path = "flood/tests.rs"]
+mod durable_tests;
+mod store;
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+// Includes two keys per forum, chat gaps, active requests and the
+// conservative catch-all. Never evict a live restriction to make room.
+const MAX_KEYS: usize = 1024;
+const REVISIT: Duration = Duration::from_secs(1);
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -14,7 +25,7 @@ use super::chat::{Chat, GroupChat};
 use super::config::FloodScope;
 use super::scheduler::{Bucket, BucketConfig, Limits};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct BotKey(pub u64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -106,8 +117,9 @@ pub(super) struct Attempt {
     depth: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Scope {
+    All,
     Bot(BotKey),
     Chat(BotKey, Chat),
     Forum(GroupChat),
@@ -133,6 +145,13 @@ struct State {
     group: Option<BucketConfig>,
     private: Option<BucketConfig>,
     budgets: HashMap<Scope, Bucket>,
+    idle: HashMap<Scope, Instant>,
+    gaps: HashMap<Scope, Option<Instant>>,
+    store: Option<store::Ledger>,
+    failed: bool,
+    verifying: bool,
+    unchecked: HashSet<GroupChat>,
+    reservations: Arc<tokio::sync::Mutex<()>>,
     // An unrepresentable wait is a hold, never an instant retry.
     pauses: HashMap<Scope, Option<Instant>>,
     counts: HashMap<(BotKey, Method, Class), Count>,
@@ -153,13 +172,54 @@ pub(super) struct Ready {
 const RECHECK: Duration = Duration::from_secs(86_400);
 
 impl State {
-    fn ready(&mut self, bot: BotKey, chat: Option<Chat>, now: Instant) -> Ready {
+    fn fail(&mut self) {
+        if !self.failed {
+            tracing::error!(
+                "Telegram cooldown state unavailable; requests blocked until state recovery and restart"
+            );
+            self.failed = true;
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.pauses.retain(|_, at| at.is_none_or(|at| at > now));
+        self.gaps.retain(|_, at| at.is_none_or(|at| at > now));
+        self.idle.retain(|scope, at| {
+            if *at > now {
+                return true;
+            }
+            self.budgets.remove(scope);
+            false
+        });
+    }
+
+    fn ready(&mut self, bot: BotKey, chat: Option<Chat>, now: Instant, check: bool) -> Ready {
         let mut at = now;
+        if self.failed {
+            at = now + RECHECK;
+        } else if self
+            .store
+            .as_ref()
+            .is_some_and(|store| !store.trustworthy(now))
+            || (!check
+                && (self.verifying
+                    || matches!(chat, Some(Chat::Group(g)) if self.unchecked.contains(&g))))
+        {
+            at = now + REVISIT;
+        }
         let mut apply = |scope| {
+            if self
+                .store
+                .as_ref()
+                .is_some_and(|store| store.committing_pause(scope))
+            {
+                at = at.max(now + REVISIT);
+            }
             if let Some(deadline) = self.pauses.get(&scope) {
                 at = at.max(deadline.unwrap_or(now + RECHECK));
             }
         };
+        apply(Scope::All);
         apply(Scope::Bot(bot));
         if let Some(chat) = chat {
             apply(Scope::Chat(bot, chat));
@@ -168,6 +228,9 @@ impl State {
             }
         }
         let paused = at > now;
+        if let Some(gap) = chat.and_then(|key| self.gaps.get(&Scope::budget(bot, key))) {
+            at = at.max(gap.unwrap_or(now + RECHECK));
+        }
         let mut refill_per_min = 0.0;
         if let Some(bucket) = chat.and_then(|key| self.budgets.get_mut(&Scope::budget(bot, key))) {
             at = at.max(bucket.ready_at(now));
@@ -178,6 +241,19 @@ impl State {
             paused,
             refill_per_min,
         }
+    }
+
+    fn record(&mut self, scope: Scope, gap: bool, now: Instant, at: Option<Instant>) -> bool {
+        if let Some(store) = &mut self.store
+            && !store.record(scope, gap, now, at)
+        {
+            let end = store.collapse(at, now);
+            self.pauses.clear();
+            self.gaps.clear();
+            self.extend(Scope::All, end);
+            return false;
+        }
+        true
     }
 
     fn extend(&mut self, scope: Scope, until: Option<Instant>) -> Option<Instant> {
@@ -196,6 +272,13 @@ impl Gate {
                 group: group.group,
                 private: private.group,
                 budgets: HashMap::new(),
+                idle: HashMap::new(),
+                gaps: HashMap::new(),
+                store: None,
+                failed: false,
+                verifying: false,
+                unchecked: HashSet::new(),
+                reservations: Arc::default(),
                 pauses: HashMap::new(),
                 counts: HashMap::new(),
             })),
@@ -215,7 +298,88 @@ impl Gate {
     }
 
     pub fn ready(&self, chat: Option<Chat>, now: Instant) -> Ready {
-        self.state().ready(self.bot, chat, now)
+        self.state().ready(self.bot, chat, now, false)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.state().failed
+    }
+
+    pub fn matches(&self, id: i64) -> bool {
+        id > 0 && id as u64 == self.bot.0
+    }
+
+    pub fn begin_bootstrap(&self, group: GroupChat) {
+        let mut state = self.state();
+        state.verifying = true;
+        state.unchecked.insert(group);
+    }
+
+    pub fn fence_restored_groups(&self, groups: impl Iterator<Item = GroupChat>) {
+        let mut state = self.state();
+        for group in groups {
+            if state.pauses.contains_key(&Scope::Forum(group)) {
+                state.unchecked.insert(group);
+            }
+        }
+    }
+
+    pub fn verified(&self, group: Option<GroupChat>) {
+        let mut state = self.state();
+        match group {
+            None => state.verifying = false,
+            Some(g) => {
+                state.unchecked.remove(&g);
+            }
+        }
+    }
+
+    // Reserve a conservative start window on disk. Recheck all gates
+    // after fsync: no quota debit or HTTP when a concurrent 429 won.
+    pub async fn admit(
+        &self,
+        method: Method,
+        chat: Option<Chat>,
+        queue: Queue,
+        check: bool,
+    ) -> Result<Attempt, ApiError> {
+        let lock = {
+            let state = self.state();
+            (chat.is_some() && state.store.is_some()).then(|| state.reservations.clone())
+        };
+        let (Some(chat), Some(lock)) = (chat, lock) else {
+            return self.start_checked(method, chat, queue, check, None);
+        };
+        let _reservation = lock.lock().await;
+        let expires = {
+            let mut state = self.state();
+            let now = Instant::now();
+            state.prune(now);
+            let ready = state.ready(self.bot, Some(chat), now, check);
+            if ready.at > now {
+                return Err(ApiError::Deferred(ready.at));
+            }
+            let config = if chat.is_private() {
+                state.private
+            } else {
+                state.group
+            };
+            let scope = Scope::budget(self.bot, chat);
+            let expires = now + REVISIT;
+            if let Some(config) = config {
+                let mut projected = state
+                    .budgets
+                    .get(&scope)
+                    .cloned()
+                    .unwrap_or_else(|| Bucket::new(config, now));
+                projected.take(now);
+                let until = projected.ready_at(now).checked_add(REVISIT);
+                state.record(scope, true, now, until);
+            }
+            expires
+        };
+        self.flush().await;
+        self.start_checked(method, Some(chat), queue, check, Some(expires))
     }
 
     pub fn start(
@@ -224,9 +388,23 @@ impl Gate {
         chat: Option<Chat>,
         queue: Queue,
     ) -> Result<Attempt, ApiError> {
+        self.start_checked(method, chat, queue, false, None)
+    }
+
+    fn start_checked(
+        &self,
+        method: Method,
+        chat: Option<Chat>,
+        queue: Queue,
+        check: bool,
+        expires: Option<Instant>,
+    ) -> Result<Attempt, ApiError> {
         let mut state = self.state();
         let now = Instant::now();
-        let ready = state.ready(self.bot, chat, now);
+        if expires.is_some_and(|end| now >= end) {
+            return Err(ApiError::Deferred(now + REVISIT));
+        }
+        let ready = state.ready(self.bot, chat, now, check);
         if ready.at > now {
             return Err(ApiError::Deferred(ready.at));
         }
@@ -237,6 +415,17 @@ impl Gate {
                 state.group
             };
             if let Some(config) = config {
+                let scope = Scope::budget(self.bot, chat);
+                if state.budgets.len() >= MAX_KEYS && !state.budgets.contains_key(&scope) {
+                    state.prune(now);
+                    if state.budgets.len() >= MAX_KEYS {
+                        return Err(ApiError::Deferred(
+                            state.idle.values().copied().min().unwrap_or(now + REVISIT),
+                        ));
+                    }
+                }
+                // After ten idle minutes even the slowest rate has recovered.
+                state.idle.insert(scope, now + Duration::from_secs(600));
                 state
                     .budgets
                     .entry(Scope::budget(self.bot, chat))
@@ -267,20 +456,39 @@ impl Gate {
     pub fn pause(&self, attempt: Attempt, wait: Duration) {
         let mut state = self.state();
         let now = Instant::now();
-        let until = now.checked_add(wait.max(Duration::from_secs(1)));
+        state.prune(now);
+        let wait = wait.max(Duration::from_secs(1));
+        let until = u64::try_from(wait.as_nanos())
+            .ok()
+            .and_then(|_| now.checked_add(wait));
         let scope = match (state.policy, attempt.chat) {
             (FloodScope::Auto, Some(chat)) => Scope::Chat(attempt.bot, chat),
             _ => Scope::Bot(attempt.bot),
         };
+        let until = until.filter(|end| {
+            state
+                .store
+                .as_ref()
+                .is_none_or(|store| store.representable(now, *end))
+        });
         let mut end = state.extend(scope, until);
+        state.record(scope, false, now, end);
         if let Some(Chat::Group(group)) = attempt.chat {
             end = state.extend(Scope::Forum(group), end);
+            state.record(Scope::Forum(group), false, now, end);
         }
         if let Some(bucket) = attempt
             .chat
             .and_then(|chat| state.budgets.get_mut(&Scope::budget(attempt.bot, chat)))
         {
-            bucket.slow_down(end.unwrap_or(now + RECHECK));
+            let until = end.unwrap_or(now + RECHECK);
+            bucket.slow_down(until);
+            if let Some(chat) = attempt.chat {
+                state.idle.insert(
+                    Scope::budget(attempt.bot, chat),
+                    until.checked_add(Duration::from_secs(600)).unwrap_or(until),
+                );
+            }
         }
     }
 

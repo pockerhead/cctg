@@ -298,12 +298,13 @@ impl GroupLookup for BotLookup {
 
     async fn member(&self, group: GroupChat) -> Result<ChatMember, ApiError> {
         self.api
+            .verifier()
             .get_chat_member(Chat::Group(group), self.bot_id)
             .await
     }
 
     async fn info(&self, group: GroupChat) -> Result<ChatInfo, ApiError> {
-        self.api.get_chat(Chat::Group(group)).await
+        self.api.verifier().get_chat(Chat::Group(group)).await
     }
 
     async fn leave(&self, group: GroupChat) -> Result<(), ApiError> {

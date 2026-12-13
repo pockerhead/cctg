@@ -1084,6 +1084,7 @@ pub enum Control {
 
 #[derive(Debug)]
 enum Done {
+    Bootstrap(Box<super::bootstrap::Verified>, oneshot::Sender<()>),
     /// A new message for `place` was answered (TASK-062), before its own
     /// `Done`: its id when Telegram took it as a message of its own.
     Posted {
@@ -2417,7 +2418,23 @@ impl UpdateAsk {
     }
 }
 
+/// The startup worker waits for the actor, never the other way round.
+pub(super) struct Bootstrap(mpsc::UnboundedSender<Done>);
+
+impl Bootstrap {
+    pub async fn apply(&self, verified: super::bootstrap::Verified) -> anyhow::Result<()> {
+        let (ack, done) = oneshot::channel();
+        self.0
+            .send(Done::Bootstrap(Box::new(verified), ack))
+            .map_err(|_| anyhow::anyhow!("slot actor stopped during bootstrap"))?;
+        done.await?;
+        Ok(())
+    }
+}
+
 pub struct Slots {
+    verifying_bot: bool,
+    startup_gate: Option<super::flood::Gate>,
     registry: Registry,
     dispatch: mpsc::UnboundedSender<(Work, Op)>,
     options: Options,
@@ -2793,6 +2810,8 @@ impl Slots {
         tokio::spawn(dispatch_loop(outbox, work, done_tx.clone()));
         let now = Instant::now();
         let slots = Self {
+            verifying_bot: false,
+            startup_gate: None,
             registry,
             dispatch,
             saver,
@@ -2951,6 +2970,42 @@ impl Slots {
         self.options
             .allowlist
             .set_members(self.registry.members.iter().map(|member| member.chat));
+    }
+
+    pub(super) fn bootstrap(&mut self, waiting: bool, gate: super::flood::Gate) -> Bootstrap {
+        self.startup_gate = Some(gate);
+        self.verifying_bot = waiting;
+        Bootstrap(self.done_tx.clone())
+    }
+
+    fn verified(&mut self, verified: super::bootstrap::Verified) {
+        use super::bootstrap::Verified;
+        match verified {
+            Verified::Bot(identity, api) => {
+                self.options.icons = identity.icons;
+                self.options.mentions = super::bootstrap::mentions(&identity.me);
+                if !identity.me.has_topics_enabled {
+                    self.options.owners = None;
+                    self.registry.private = false;
+                }
+                self.verifying_bot = false;
+                self.look_up_groups(Arc::new(groups::BotLookup::new(api, identity.me.id)));
+            }
+            Verified::Group(rights) => {
+                self.options.can_pin = rights.pin;
+                self.options.can_delete = rights.delete;
+                self.registry
+                    .join_group(self.registry.default_group, None, true, rights.delete);
+                self.publish_groups();
+            }
+            Verified::Title(title) => {
+                let chat = self.registry.default_group;
+                if let Some(group) = self.registry.group(chat).filter(|group| !group.left) {
+                    self.registry
+                        .join_group(chat, Some(title), group.ready, group.can_delete);
+                }
+            }
+        }
     }
 
     /// Starts the task that checks groups with `lookup` (TASK-069): the
@@ -15569,6 +15624,13 @@ impl Slots {
                 match checked {
                     Ok((info, member)) => {
                         let supergroup = info.kind == "supergroup";
+                        if supergroup
+                            && info.is_forum
+                            && super::check_topic_rights(&member).is_ok()
+                            && let Some(gate) = &self.startup_gate
+                        {
+                            gate.verified(Some(chat));
+                        }
                         match groups::membership(supergroup, info.is_forum, &member) {
                             Membership::Gone => {
                                 if self.registry.leave_group(chat) {
@@ -17813,6 +17875,10 @@ impl Slots {
                     debug!(%error, "group picker edit failed");
                 }
             }
+            Done::Bootstrap(verified, ack) => {
+                self.verified(*verified);
+                let _ = ack.send(());
+            }
             Done::GroupChecked(answer) => self.on_group_checked(answer),
             Done::DeviceRevoked { owner, id, revoked } => {
                 self.on_device_revoked(owner, id, revoked);
@@ -18039,18 +18105,24 @@ impl Slots {
         self.flush_all();
         self.offer_resume();
         let edits = Instant::now() >= self.grace_until;
-        self.ensure_private_views();
-        self.offer_menus();
+        if !self.verifying_bot {
+            self.ensure_private_views();
+            self.offer_menus();
+        }
         self.delete_unshared();
         self.delete_cleaned();
         self.pump_drains();
         let draining = self.draining_slots(Instant::now());
-        for job in self
-            .registry
-            .topic_work_except(&self.options.icons, edits, &draining)
-        {
-            let op = topic_op(&job);
-            self.hand_off(Work::Topic(job), op);
+        // Do not construct jobs with provisional icons, or make a group
+        // fallback from an unknown private-topics capability.
+        if !self.verifying_bot {
+            for job in self
+                .registry
+                .topic_work_except(&self.options.icons, edits, &draining)
+            {
+                let op = topic_op(&job);
+                self.hand_off(Work::Topic(job), op);
+            }
         }
         self.follow_primaries();
         self.send_lost_messages();
@@ -35470,6 +35542,48 @@ again"
                 ..crate::hub::registry::View::new(Chat::GROUP)
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn durable_unverified_actor_keeps_private_views_until_identity_ack() {
+        use crate::hub::bootstrap::{Identity, Verified};
+        let dir = TempDir::new("boot-actor");
+        let mut slots = stalled_slots(&dir, private_only_options());
+        let api = Arc::new(crate::hub::api::test_api("http://127.0.0.1:9"));
+        let bootstrap = slots.bootstrap(true, api.gate.clone());
+        let mut work = capture_dispatch(&mut slots);
+        slots.on_hook(&start(A, 10));
+        slots.pump();
+        assert_eq!(
+            slots.registry.slots[0].views,
+            [crate::hub::registry::View::new(private_owner())]
+        );
+        assert!(work.try_recv().is_err());
+        let me = crate::hub::api::User {
+            id: 777,
+            is_bot: true,
+            has_topics_enabled: true,
+            ..Default::default()
+        };
+        let apply = tokio::spawn(async move {
+            bootstrap
+                .apply(Verified::Bot(
+                    Identity {
+                        me,
+                        icons: Default::default(),
+                    },
+                    api,
+                ))
+                .await
+        });
+        let event = slots.done_rx.as_mut().unwrap().recv().await.unwrap();
+        slots.on_done(event);
+        apply.await.unwrap().unwrap();
+        slots.pump();
+        assert!(
+            matches!(work.try_recv(), Ok((Work::Topic(_), Op::CreateTopic { chat, .. })) if chat == private_owner())
+        );
+        assert_eq!(slots.registry.slots[0].views.len(), 1);
     }
 
     fn private_owner() -> Chat {

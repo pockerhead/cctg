@@ -26,6 +26,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # already in the lock file through reqwest.
 http = "1"
 http-body-util = "0.1"
+# Retry-After also accepts HTTP-date. Already in the HTTP stack.
+httpdate = "1"
 # Let's Encrypt certificate of the frontend WebSocket listener (TASK-101);
 # its HTTP goes through our reqwest.
 instant-acme = { version = "0.8.5", default-features = false, features = ["aws-lc-rs", "rcgen"] }

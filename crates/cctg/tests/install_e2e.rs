@@ -1575,7 +1575,7 @@ impl Bot {
         let ok = |result: Value| serde_json::json!({"ok": true, "result": result});
         match method {
             "getMe" => ok(
-                serde_json::json!({"id": 3003, "is_bot": true, "first_name": "b", "username": "fake_bot"}),
+                serde_json::json!({"id": 123456, "is_bot": true, "first_name": "b", "username": "fake_bot"}),
             ),
             "getChatMember" => ok(serde_json::json!({
                 "status": "administrator", "can_manage_topics": true, "can_delete_messages": true,

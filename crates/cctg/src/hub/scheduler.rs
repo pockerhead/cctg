@@ -1012,7 +1012,7 @@ impl From<BucketConfig> for Limits {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Bucket {
     config: BucketConfig,
     tokens: f64,
