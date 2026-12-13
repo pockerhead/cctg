@@ -94,6 +94,16 @@ impl Assembly {
         }
     }
 
+    /// Only for a size already validated and reserved by the hub. Growing a
+    /// large upload geometrically would exceed its reservation during a move
+    /// and could leave excess capacity pinned by a small album slice.
+    pub(crate) fn reserved(size: usize) -> Self {
+        Self {
+            size: size as u64,
+            bytes: Vec::with_capacity(size),
+        }
+    }
+
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -508,6 +518,21 @@ mod tests {
         assert_eq!(assembly.into_bytes(), bytes);
         assert_eq!(chunks(1, &[]).count(), 0);
         assert!(Assembly::new(0).is_complete());
+    }
+
+    #[test]
+    fn multipart_reserved_assembly_keeps_one_exact_allocation() {
+        let source = vec![3; 7 * CHUNK + 1];
+        let mut upload = Assembly::reserved(source.len());
+        let original = upload.bytes.as_ptr();
+        for chunk in chunks(1, &source) {
+            upload.push(&chunk).unwrap();
+            assert_eq!(upload.bytes.capacity(), source.len());
+            assert_eq!(upload.bytes.as_ptr(), original);
+        }
+        let data = upload.into_bytes();
+        assert_eq!(data.as_ptr(), original);
+        assert_eq!(data, source);
     }
 
     #[test]

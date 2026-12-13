@@ -724,7 +724,7 @@ async fn on_join_frontend(
                 thread_id: None,
                 document: Document {
                     file_name: "cctg-join.png".into(),
-                    bytes,
+                    bytes: bytes.into(),
                     caption: Some(QR_CAPTION.into()),
                 },
                 notify: false,

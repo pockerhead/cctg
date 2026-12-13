@@ -428,7 +428,7 @@ async fn send_document(
 ) -> Result<(), DeliveryError> {
     let document = Document {
         file_name: reply.file_name.clone(),
-        bytes: text.into_bytes(),
+        bytes: text.into(),
         caption: Some(reply.caption.clone()),
     };
     submit(
@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(ops.len(), 3, "{ops:?}");
         match &ops[2] {
             Op::SendDocument { document, .. } => {
-                let document = String::from_utf8(document.bytes.clone()).unwrap();
+                let document = std::str::from_utf8(&document.bytes).unwrap();
                 assert_eq!(format!("{}{document}", chunks[0]), want);
             }
             other => panic!("expected a document, got {other:?}"),

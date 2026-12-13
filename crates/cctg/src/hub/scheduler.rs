@@ -3260,7 +3260,7 @@ mod tests {
             thread_id: Some(7),
             document: Document {
                 file_name: "doc".to_owned(),
-                bytes: Vec::new(),
+                bytes: Vec::new().into(),
                 caption: None,
             },
             notify: false,
@@ -3395,7 +3395,7 @@ mod tests {
                 notify: false,
                 document: Document {
                     file_name: "file.txt".into(),
-                    bytes: vec![1],
+                    bytes: vec![1].into(),
                     caption: None,
                 },
             })
@@ -4171,7 +4171,7 @@ mod tests {
                             thread_id: Some(thread),
                             document: Document {
                                 file_name: format!("{i}.txt"),
-                                bytes: vec![],
+                                bytes: vec![].into(),
                                 caption: None,
                             },
                             notify: false,

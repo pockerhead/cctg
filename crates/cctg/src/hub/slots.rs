@@ -401,7 +401,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
 use cctg_front::proto::{ActionOutcome, QuestionReply, ReadError, RefusalKind};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
@@ -959,6 +959,19 @@ enum FileStep {
     Gone { delivered: bool },
 }
 
+/// One allocation per accepted offer. All album ranges, mirror jobs and
+/// in-flight HTTP frames keep this same reservation until the last drop.
+struct FileBacking {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for FileBacking {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// A file from an agent being received.
 struct Upload {
     transfer_id: u64,
@@ -967,6 +980,7 @@ struct Upload {
     /// The files of an album offer, in order (TASK-059); empty for one file.
     parts: Vec<FilePart>,
     assembly: files::Assembly,
+    permit: OwnedSemaphorePermit,
     /// When it was accepted or its last chunk came.
     touched: Instant,
 }
@@ -2081,7 +2095,7 @@ fn text_ops(place: Place, session: &str, text: &str, kind: TextKind, rich: bool)
     let kind = kind.name();
     let document = || Document {
         file_name: format!("{kind}-{}.txt", short(session)),
-        bytes: text.as_bytes().to_vec(),
+        bytes: bytes::Bytes::copy_from_slice(text.as_bytes()),
         caption: None,
     };
     if let Some((markdown, before, last, file)) = rich
@@ -2634,8 +2648,8 @@ pub struct Slots {
     transfers: u64,
     /// Files coming from agents, one per connection.
     uploads: HashMap<u64, Upload>,
-    /// Bytes of [`Self::uploads`] and of files waiting for Telegram.
-    file_bytes: u64,
+    /// Source bytes available to all links and destinations together.
+    file_budget: Arc<Semaphore>,
     /// Album offers waiting for Telegram, by `(conn, transfer_id)`.
     albums: HashMap<(u64, u64), Album>,
     /// A status message could not be cleared away; later failures are
@@ -2907,7 +2921,7 @@ impl Slots {
             channel_off_told: HashSet::new(),
             transfers: 0,
             uploads: HashMap::new(),
-            file_bytes: 0,
+            file_budget: Arc::new(Semaphore::new(MAX_FILE_BYTES as usize)),
             albums: HashMap::new(),
             retire_warned: false,
             mirror,
@@ -3717,8 +3731,7 @@ impl Slots {
             }
             AgentEvent::Disconnected { conn } => {
                 self.fail_reads_of(conn);
-                if let Some(upload) = self.uploads.remove(&conn) {
-                    self.file_bytes = self.file_bytes.saturating_sub(upload.assembly.size());
+                if self.uploads.remove(&conn).is_some() {
                     info!(conn, "agent link closed during a file; the file is dropped");
                 }
                 // An update it did not answer goes to the session's next agent.
@@ -4672,7 +4685,7 @@ impl Slots {
                     thread_id: place.thread,
                     document: Document {
                         file_name: format!("{kind}-{}.txt", short(id)),
-                        bytes: whole.into_bytes(),
+                        bytes: whole.into(),
                         caption: None,
                     },
                     notify: false,
@@ -7137,8 +7150,7 @@ impl Slots {
             caption,
             parts,
         } = offer;
-        if let Some(old) = self.uploads.remove(&conn) {
-            self.file_bytes = self.file_bytes.saturating_sub(old.assembly.size());
+        if self.uploads.remove(&conn).is_some() {
             debug!(
                 conn,
                 "an unfinished file of the agent is dropped for its next offer"
@@ -7153,7 +7165,6 @@ impl Slots {
             .collect();
         for idle in idle {
             if let Some(upload) = self.uploads.remove(&idle) {
-                self.file_bytes = self.file_bytes.saturating_sub(upload.assembly.size());
                 info!(conn = idle, "file from an agent stopped coming; dropped");
                 self.answer_file(idle, upload.transfer_id, FileOutcome::Failed);
             }
@@ -7161,32 +7172,22 @@ impl Slots {
         let target = self
             .live_reply_slot(conn, frame_session)
             .filter(|(_, slot)| self.registry.place(*slot).is_some());
+        let count = parts.len().max(1);
         let outcome = if target.is_none() {
             FileOutcome::NoTopic
         } else if size == 0 || size > files::MAX_UPLOAD || !album_fits(&parts, size) {
             FileOutcome::Failed
-        } else if self.file_bytes + size > MAX_FILE_BYTES
-            || self.queued_for(
-                target
-                    .as_ref()
-                    .and_then(|(_, slot)| self.registry.place(*slot))
-                    .map(|place| place.chat),
-            ) + offer_messages(&parts)
-                > MAX_QUEUED_MESSAGES
+        } else if self.queued_for(
+            target
+                .as_ref()
+                .and_then(|(_, slot)| self.registry.place(*slot))
+                .map(|place| place.chat),
+        ) + offer_messages(&parts)
+            > MAX_QUEUED_MESSAGES
         {
             FileOutcome::Busy
-        } else {
-            FileOutcome::Accepted
-        };
-        info!(
-            conn,
-            size,
-            files = parts.len().max(1),
-            ?outcome,
-            "file offered by an agent"
-        );
-        if outcome == FileOutcome::Accepted {
-            self.file_bytes += size;
+        } else if let Ok(permit) = self.file_budget.clone().try_acquire_many_owned(size as u32) {
+            // Validated above against MAX_UPLOAD (50 MiB), before Accepted.
             self.uploads.insert(
                 conn,
                 Upload {
@@ -7194,11 +7195,22 @@ impl Slots {
                     name,
                     caption,
                     parts,
-                    assembly: files::Assembly::new(size),
+                    assembly: files::Assembly::reserved(size as usize),
+                    permit,
                     touched: Instant::now(),
                 },
             );
-        }
+            FileOutcome::Accepted
+        } else {
+            FileOutcome::Busy
+        };
+        info!(
+            conn,
+            size,
+            files = count,
+            ?outcome,
+            "file offered by an agent"
+        );
         self.answer_file(conn, transfer_id, outcome);
     }
 
@@ -7225,7 +7237,6 @@ impl Slots {
         };
         let size = upload.assembly.size();
         if let Some(error) = broken {
-            self.file_bytes = self.file_bytes.saturating_sub(size);
             warn!(conn, %error, "file from an agent broken; dropped");
             self.answer_file(conn, upload.transfer_id, FileOutcome::Failed);
             return;
@@ -7241,7 +7252,6 @@ impl Slots {
             Some(_) => None,
         };
         let (Some((slot, place)), None) = (target, refused) else {
-            self.file_bytes = self.file_bytes.saturating_sub(size);
             let outcome = refused.unwrap_or(FileOutcome::NoTopic);
             info!(conn, size, ?outcome, "file from an agent not sent");
             self.answer_file(conn, upload.transfer_id, outcome);
@@ -7251,7 +7261,10 @@ impl Slots {
             self.send_album(conn, slot, place, upload);
             return;
         }
-        let bytes = upload.assembly.into_bytes();
+        let bytes = bytes::Bytes::from_owner(FileBacking {
+            bytes: upload.assembly.into_bytes(),
+            _permit: upload.permit,
+        });
         let photo = size <= files::MAX_PHOTO && files::is_photo(&bytes);
         let document = Document {
             file_name: files::clean_name(&upload.name, "file"),
@@ -7299,7 +7312,6 @@ impl Slots {
         delivery: Option<Delivery>,
     ) {
         self.uncount_queued(chat, 1);
-        self.file_bytes = self.file_bytes.saturating_sub(size);
         let outcome = match delivery {
             Some(Ok(_)) => {
                 info!(conn, size, "file from the session sent to its topic");
@@ -7324,13 +7336,16 @@ impl Slots {
     /// photo shows its file name (TASK-051). One message token per message.
     fn send_album(&mut self, conn: u64, slot: SlotId, place: Place, upload: Upload) {
         let size = upload.assembly.size();
-        let bytes = upload.assembly.into_bytes();
+        let bytes = bytes::Bytes::from_owner(FileBacking {
+            bytes: upload.assembly.into_bytes(),
+            _permit: upload.permit,
+        });
         let mut photos = Vec::new();
         let mut others = Vec::new();
         let mut offset = 0usize;
         for (index, part) in upload.parts.iter().enumerate() {
             let end = offset + part.size as usize;
-            let bytes = bytes[offset..end].to_vec();
+            let bytes = bytes.slice(offset..end);
             offset = end;
             let photo = part.size <= files::MAX_PHOTO && files::is_photo(&bytes);
             let file_name = files::clean_name(&part.name, "file");
@@ -7396,7 +7411,6 @@ impl Slots {
         // `album_fits` checked that the sizes add up to the bytes.
         debug_assert_eq!(offset as u64, size);
         if self.queued_for(Some(place.chat)) + ops.len() > MAX_QUEUED_MESSAGES {
-            self.file_bytes = self.file_bytes.saturating_sub(size);
             info!(
                 conn,
                 size,
@@ -7446,7 +7460,6 @@ impl Slots {
         delivery: Option<Delivery>,
     ) {
         self.uncount_queued(chat, 1);
-        self.file_bytes = self.file_bytes.saturating_sub(size);
         let went = matches!(delivery, Some(Ok(_)));
         match delivery {
             Some(Ok(_)) => info!(
@@ -18220,7 +18233,7 @@ fn answer_ops(
         live.close_open();
         let file = long.then(|| Document {
             file_name: format!("answer-{}.txt", short(session)),
-            bytes: held.answer.as_bytes().to_vec(),
+            bytes: bytes::Bytes::copy_from_slice(held.answer.as_bytes()),
             caption: None,
         });
         let op = Op::Stream {
@@ -33433,6 +33446,10 @@ again"
         });
     }
 
+    fn reserved_bytes(slots: &Slots) -> u64 {
+        MAX_FILE_BYTES - slots.file_budget.available_permits() as u64
+    }
+
     fn offer(slots: &mut Slots, conn: u64, transfer_id: u64, name: &str, size: u64) {
         let msg = AgentMsg::FileOffer {
             transfer_id,
@@ -33448,6 +33465,90 @@ again"
         for chunk in files::chunks(transfer_id, bytes) {
             from_agent(slots, conn, AgentMsg::FileChunk(chunk));
         }
+    }
+
+    #[tokio::test]
+    async fn multipart_mirror_keeps_the_source_reserved_after_primary_done() {
+        let dir = TempDir::new("slots-file-lease");
+        let (mut slots, mut work) = shared_slot(&dir, private_only_options());
+        let mut agent = connect_files(&mut slots, 1, A, Some(10), true);
+        offer(&mut slots, 1, 1, "doc.bin", 3);
+        assert_eq!(file_answers(&mut agent), [(1, FileOutcome::Accepted)]);
+        send_bytes(&mut slots, 1, 1, b"one");
+        let mut copies: Vec<_> = all_work(&mut work)
+            .into_iter()
+            .filter_map(|(_, op)| {
+                if let Op::SendDocument { chat, document, .. } = op {
+                    Some((chat, document))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(copies.len(), 2);
+        let (other, mirror) = copies.pop().unwrap();
+        let (local, primary) = copies.pop().unwrap();
+        assert_eq!((local, other), (private_owner(), Chat::GROUP));
+        assert_eq!(primary.bytes.as_ptr(), mirror.bytes.as_ptr());
+        drop(primary);
+        slots.on_done(Done::File {
+            conn: 1,
+            transfer_id: 1,
+            size: 3,
+            chat: Some(local),
+            delivery: Some(Ok(Outcome::Sent(Message::default()))),
+        });
+        offer(&mut slots, 1, 2, "full.bin", MAX_FILE_BYTES);
+        assert_eq!(
+            file_answers(&mut agent),
+            [(1, FileOutcome::Sent), (2, FileOutcome::Busy)]
+        );
+        drop(mirror);
+        offer(&mut slots, 1, 3, "full.bin", MAX_FILE_BYTES);
+        assert_eq!(file_answers(&mut agent), [(3, FileOutcome::Accepted)]);
+    }
+
+    #[tokio::test]
+    async fn multipart_album_and_its_mirror_share_the_assembled_ranges() {
+        let dir = TempDir::new("slots-file-ranges");
+        let (mut slots, mut work) = shared_slot(&dir, private_only_options());
+        let mut agent = connect_files(&mut slots, 1, A, Some(10), true);
+        let png: &[u8] = b"\x89PNG\r\n\x1a\ntest";
+        let files = [("a.png", png), ("b.bin", b"abc".as_slice()), ("c.png", png)];
+        album_offer(&mut slots, 1, &files, None);
+        assert_eq!(file_answers(&mut agent), [(1, FileOutcome::Accepted)]);
+        send_bytes(&mut slots, 1, 1, &[png, b"abc", png].concat());
+        let calls = all_work(&mut work);
+        let mut starts = Vec::new();
+        let mut middle = Vec::new();
+        for (_, op) in &calls {
+            match op {
+                Op::SendAlbum {
+                    photos: true,
+                    items,
+                    ..
+                } => {
+                    let ptr = items[0].bytes.as_ptr();
+                    assert_eq!(items[1].bytes.as_ptr(), ptr.wrapping_add(png.len() + 3));
+                    starts.push(ptr);
+                }
+                Op::SendDocument { document, .. } => middle.push(document.bytes.as_ptr()),
+                _ => {}
+            }
+        }
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0], starts[1]);
+        assert_eq!(middle, [starts[0].wrapping_add(png.len()); 2]);
+        // A three-byte slice alone pins the entire allocation.
+        let last = calls
+            .into_iter()
+            .find(|(_, op)| matches!(op, Op::SendDocument { .. }))
+            .unwrap();
+        offer(&mut slots, 1, 2, "full.bin", MAX_FILE_BYTES - 3);
+        assert_eq!(file_answers(&mut agent), [(2, FileOutcome::Busy)]);
+        drop(last);
+        offer(&mut slots, 1, 3, "full.bin", MAX_FILE_BYTES);
+        assert_eq!(file_answers(&mut agent), [(3, FileOutcome::Accepted)]);
     }
 
     #[tokio::test]
@@ -33469,7 +33570,7 @@ again"
                 size: s
             } if s == size
         ));
-        match op {
+        match &op {
             Op::SendPhoto {
                 chat: Chat::GROUP,
                 thread_id: Some(100),
@@ -33482,7 +33583,8 @@ again"
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!((slots.file_bytes, slots.queued_messages), (size, 1));
+        assert_eq!((reserved_bytes(&slots), slots.queued_messages), (size, 1));
+        drop(op);
         slots.on_done(Done::File {
             conn: 1,
             transfer_id: 1,
@@ -33491,7 +33593,7 @@ again"
             delivery: Some(Ok(Outcome::Sent(Message::default()))),
         });
         assert_eq!(file_answers(&mut agent), [(1, FileOutcome::Sent)]);
-        assert_eq!((slots.file_bytes, slots.queued_messages), (0, 0));
+        assert_eq!((reserved_bytes(&slots), slots.queued_messages), (0, 0));
         // Not a picture: a document; Telegram refuses it: failed.
         offer(&mut slots, 1, 2, "notes.txt", 5);
         send_bytes(&mut slots, 1, 2, b"hello");
@@ -33499,6 +33601,7 @@ again"
         assert!(
             matches!(op, Op::SendDocument { ref document, .. } if document.file_name == "notes.txt")
         );
+        drop(op);
         slots.on_done(Done::File {
             conn: 1,
             transfer_id: 2,
@@ -33515,9 +33618,13 @@ again"
         );
         // Too big for Telegram, too much waiting, a broken transfer.
         offer(&mut slots, 1, 3, "huge.bin", files::MAX_UPLOAD + 1);
-        slots.file_bytes = MAX_FILE_BYTES - 4;
+        let other = slots
+            .file_budget
+            .clone()
+            .try_acquire_many_owned((MAX_FILE_BYTES - 4) as u32)
+            .unwrap();
         offer(&mut slots, 1, 4, "a.bin", 5);
-        slots.file_bytes = 0;
+        drop(other);
         offer(&mut slots, 1, 5, "b.bin", 10);
         from_agent(
             &mut slots,
@@ -33537,7 +33644,7 @@ again"
                 (5, FileOutcome::Failed)
             ]
         );
-        assert_eq!(slots.file_bytes, 0);
+        assert_eq!(reserved_bytes(&slots), 0);
         // The session ends before the last chunk: nothing goes out.
         offer(&mut slots, 1, 6, "c.txt", files::CHUNK as u64 + 1);
         let bytes = vec![b'c'; files::CHUNK + 1];
@@ -33559,9 +33666,9 @@ again"
         slots.on_hook(&start(B, 12));
         offer(&mut slots, 2, 8, "x.txt", 3);
         assert_eq!(file_answers(&mut stranger), [(8, FileOutcome::Accepted)]);
-        assert_eq!(slots.file_bytes, 3);
+        assert_eq!(reserved_bytes(&slots), 3);
         slots.on_agent(AgentEvent::Disconnected { conn: 2 });
-        assert_eq!(slots.file_bytes, 0);
+        assert_eq!(reserved_bytes(&slots), 0);
         assert!(slots.uploads.is_empty());
     }
 
@@ -33627,12 +33734,12 @@ again"
         let bytes: Vec<u8> = files.iter().flat_map(|(_, bytes)| bytes.to_vec()).collect();
         send_bytes(&mut slots, 1, 1, &bytes);
         // Pictures first, as one photo album with the caption on its first.
-        let (job, op) = work.try_recv().expect("the photo album");
+        let (job, photos) = work.try_recv().expect("the photo album");
         let Work::Album { parts, size, .. } = job else {
             panic!("{job:?}");
         };
         assert_eq!((parts, size), (vec![0, 2], (png.len() + jpeg.len()) as u64));
-        match op {
+        match &photos {
             Op::SendAlbum {
                 chat: Chat::GROUP,
                 thread_id: Some(100),
@@ -33645,7 +33752,7 @@ again"
                 assert_eq!(items[0].caption.as_deref(), Some("two kinds"));
                 assert_eq!(items[1].caption, None);
                 assert_eq!(
-                    (items[0].bytes.as_slice(), items[1].bytes.as_slice()),
+                    (items[0].bytes.as_ref(), items[1].bytes.as_ref()),
                     (png, jpeg)
                 );
             }
@@ -33656,7 +33763,7 @@ again"
             panic!("{job:?}");
         };
         assert_eq!(parts, [1, 3]);
-        match op {
+        match &op {
             Op::SendAlbum {
                 items,
                 photos: false,
@@ -33665,15 +33772,16 @@ again"
                 let names: Vec<_> = items.iter().map(|item| item.file_name.as_str()).collect();
                 assert_eq!(names, ["notes.txt", "log.txt"]);
                 assert!(items.iter().all(|item| item.caption.is_none()));
-                assert_eq!(items[1].bytes, b"log");
+                assert_eq!(items[1].bytes.as_ref(), b"log");
             }
             other => panic!("{other:?}"),
         }
         assert!(work.try_recv().is_err(), "two messages");
         assert_eq!(
-            (slots.file_bytes, slots.queued_messages),
+            (reserved_bytes(&slots), slots.queued_messages),
             (bytes.len() as u64, 2)
         );
+        drop(photos);
         slots.on_done(Done::Album {
             conn: 1,
             transfer_id: 1,
@@ -33686,6 +33794,8 @@ again"
             album_answers(&mut agent).is_empty(),
             "one message still waits"
         );
+        assert_eq!(reserved_bytes(&slots), bytes.len() as u64);
+        drop(op);
         slots.on_done(Done::Album {
             conn: 1,
             transfer_id: 1,
@@ -33702,7 +33812,7 @@ again"
             album_answers(&mut agent),
             [(1, Sent, vec![Sent, Failed, Sent, Failed])]
         );
-        assert_eq!((slots.file_bytes, slots.queued_messages), (0, 0));
+        assert_eq!((reserved_bytes(&slots), slots.queued_messages), (0, 0));
         assert!(slots.albums.is_empty());
 
         // One of each kind and no caption: each goes alone, the photo named.
@@ -33714,12 +33824,14 @@ again"
                 if document.caption.as_deref() == Some("d.png")),
             "{op:?}"
         );
+        drop(op);
         let (_, op) = work.try_recv().unwrap();
         assert!(
             matches!(op, Op::SendDocument { ref document, .. }
                 if document.file_name == "c.txt" && document.caption.is_none()),
             "{op:?}"
         );
+        drop(op);
         for (parts, size) in [(vec![1], png.len() as u64), (vec![0], 1)] {
             slots.on_done(Done::Album {
                 conn: 1,
@@ -33775,7 +33887,7 @@ again"
                 (6, Failed, Vec::new())
             ]
         );
-        assert_eq!(slots.file_bytes, 0);
+        assert_eq!(reserved_bytes(&slots), 0);
     }
 
     /// TASK-059 review: an album counts every message it can take against
@@ -33806,7 +33918,7 @@ again"
         );
         assert!(work.try_recv().is_err(), "nothing sent");
         assert_eq!(
-            (slots.file_bytes, slots.queued_messages),
+            (reserved_bytes(&slots), slots.queued_messages),
             (0, MAX_QUEUED_MESSAGES - 1)
         );
         assert!(slots.albums.is_empty());
@@ -33853,7 +33965,7 @@ again"
         assert_eq!(file_answers(&mut second), [(3, FileOutcome::Accepted)]);
         assert_eq!(file_answers(&mut first), [(1, FileOutcome::Failed)]);
         assert!(!slots.uploads.contains_key(&1));
-        assert_eq!(slots.file_bytes, 1);
+        assert_eq!(reserved_bytes(&slots), 1);
     }
 
     #[tokio::test]
@@ -41657,7 +41769,7 @@ again"
         };
         let file = rich.file.as_ref().expect("today's document");
         assert_eq!(
-            (file.file_name.as_str(), file.bytes.as_slice()),
+            (file.file_name.as_str(), file.bytes.as_ref()),
             ("answer-aaaaaaaa.txt", long.as_bytes())
         );
         assert!(

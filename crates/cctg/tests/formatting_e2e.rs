@@ -165,7 +165,7 @@ async fn only_loud_sends_go_without_disable_notification() {
         thread_id: Some(5),
         document: Document {
             file_name: name.to_owned(),
-            bytes: b"body".to_vec(),
+            bytes: bytes::Bytes::from_static(b"body"),
             caption: None,
         },
         notify,
@@ -260,7 +260,7 @@ async fn every_request_goes_to_the_chat_its_op_names() {
         thread_id: Some(5),
         document: Document {
             file_name: "a.txt".to_owned(),
-            bytes: b"body".to_vec(),
+            bytes: bytes::Bytes::from_static(b"body"),
             caption: None,
         },
         notify: false,

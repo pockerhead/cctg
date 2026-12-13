@@ -10,6 +10,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use http_body_util::{BodyStream, Full, StreamBody};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
@@ -317,8 +320,57 @@ pub struct Sticker {
 #[derive(Debug, Clone)]
 pub struct Document {
     pub file_name: String,
-    pub bytes: Vec<u8>,
+    /// An immutable range of the original upload, shared by every destination
+    /// and attempt, including the HTTP body. Never materialize it as a Vec.
+    pub bytes: Bytes,
     pub caption: Option<String>,
+}
+
+// One process-wide 2 MiB share of the 8 MiB auxiliary budget, not one per
+// chat/client. Reserve 512 KiB per form before serialization. At most ten
+// 1024-character captions (<= 60 KiB JSON-escaped), ten 1 KiB names and
+// small fixed fields, with room for JSON growth, headers and transport
+// staging. The source files have their own reservation in Slots.
+const MULTIPART_BYTES: usize = 2 << 20;
+const FORM_BYTES: usize = 512 << 10;
+const FILE_FRAME: usize = 16 << 10;
+static FORMS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MULTIPART_BYTES / FORM_BYTES);
+
+fn reserve_form(items: &[Document]) -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    if items.len() > crate::wire::MAX_ALBUM
+        || items.iter().any(|item| {
+            item.file_name.len() > 1024
+                || item
+                    .caption
+                    .as_deref()
+                    .is_some_and(|s| s.chars().nth(1024).is_some())
+        })
+    {
+        return Err(ApiError::Telegram {
+            code: 0,
+            description: "multipart metadata too large".into(),
+        });
+    }
+    // No HTTP admission or additional queued task when every form is held.
+    FORMS
+        .try_acquire()
+        .map_err(|_| ApiError::Deferred(tokio::time::Instant::now() + Duration::from_millis(250)))
+}
+
+impl Document {
+    fn part(&self) -> reqwest::multipart::Part {
+        let bytes = self.bytes.clone();
+        let len = bytes.len();
+        // A single large frame may be flattened by a non-vectored HTTP/TLS
+        // writer. Hand it bounded slices lazily, preserving Content-Length.
+        let frames = stream::iter((0..len).step_by(FILE_FRAME)).flat_map(move |start| {
+            BodyStream::new(Full::new(bytes.slice(start..(start + FILE_FRAME).min(len))))
+        });
+        let body = reqwest::Body::wrap(StreamBody::new(frames));
+        reqwest::multipart::Part::stream_with_length(body, len as u64)
+            .file_name(self.file_name.clone())
+    }
 }
 
 /// How far back [`Floods`] counts.
@@ -717,6 +769,7 @@ impl BotApi {
         photos: bool,
         notify: bool,
     ) -> Result<Message, ApiError> {
+        let _form = reserve_form(items)?;
         let kind = if photos { "photo" } else { "document" };
         let mut media = Vec::with_capacity(items.len());
         let mut form =
@@ -728,9 +781,7 @@ impl BotApi {
                 entry["caption"] = json!(caption);
             }
             media.push(entry);
-            let part = reqwest::multipart::Part::bytes(item.bytes.clone())
-                .file_name(item.file_name.clone());
-            form = form.part(field, part);
+            form = form.part(field, item.part());
         }
         form = form.text("media", Value::Array(media).to_string());
         if !notify {
@@ -759,11 +810,10 @@ impl BotApi {
         notify: bool,
         reply_to: Option<i64>,
     ) -> Result<Message, ApiError> {
-        let part = reqwest::multipart::Part::bytes(document.bytes.clone())
-            .file_name(document.file_name.clone());
+        let _form = reserve_form(std::slice::from_ref(document))?;
         let mut form = reqwest::multipart::Form::new()
             .text("chat_id", self.id_of(place.chat).to_string())
-            .part(field.to_owned(), part);
+            .part(field.to_owned(), document.part());
         if !notify {
             form = form.text("disable_notification", "true");
         }
@@ -1553,6 +1603,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn multipart_file_frames_are_ranges_of_the_source_including_the_tail() {
+        use http_body_util::BodyExt;
+        let source = vec![0xff; FILE_FRAME * 3 + 50];
+        let start = source.as_ptr();
+        let bytes = Bytes::from(source);
+        let file = Document {
+            bytes: bytes.slice(17..),
+            file_name: "file.bin".into(),
+            caption: None,
+        };
+        assert_eq!(file.clone().bytes.as_ptr(), start.wrapping_add(17));
+        for field in ["document", "photo", "file0"] {
+            let form = reqwest::multipart::Form::new().part(field, file.part());
+            let mut request = test_api("http://127.0.0.1:9")
+                .http
+                .post("http://127.0.0.1:9")
+                .multipart(form)
+                .build()
+                .unwrap();
+            let body = request.body_mut().as_mut().unwrap();
+            let mut offset = 17;
+            while let Some(frame) = body.frame().await {
+                let frame = frame.unwrap().into_data().unwrap();
+                if frame.first() == Some(&0xff) {
+                    assert_eq!(frame.as_ptr(), start.wrapping_add(offset));
+                    assert!(frame.len() <= FILE_FRAME);
+                    offset += frame.len();
+                }
+            }
+            assert_eq!(offset, bytes.len());
+        }
+    }
+
     const MEDIA_GAP: Duration = Duration::from_millis(40);
 
     fn media_queue(
@@ -1636,7 +1720,7 @@ mod tests {
             thread_id: Some(100),
             document: Document {
                 file_name: "shot.png".into(),
-                bytes: b"\x89PNG\r\n\x1a\nbytes".to_vec(),
+                bytes: Bytes::from_static(b"\x89PNG\r\n\x1a\nbytes"),
                 caption: None,
             },
             notify: false,
@@ -1705,12 +1789,12 @@ mod tests {
         let items = vec![
             Document {
                 file_name: "a.png".into(),
-                bytes: b"\x89PNG\r\n\x1a\na".to_vec(),
+                bytes: Bytes::from_static(b"\x89PNG\r\n\x1a\na"),
                 caption: Some("two".into()),
             },
             Document {
                 file_name: "b.png".into(),
-                bytes: b"\x89PNG\r\n\x1a\nb".to_vec(),
+                bytes: Bytes::from_static(b"\x89PNG\r\n\x1a\nb"),
                 caption: None,
             },
         ];
