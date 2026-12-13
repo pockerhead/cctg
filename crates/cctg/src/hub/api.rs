@@ -15,7 +15,9 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 
 use super::chat::{Chat, Place};
-use super::config::{BotToken, ProxyUrl};
+use super::config::{BotToken, FloodScope, ProxyUrl};
+use super::flood::{Attempt, BotKey, Gate, Method, Queue};
+use super::scheduler::Limits;
 
 pub const TELEGRAM_API: &str = "https://api.telegram.org";
 
@@ -33,6 +35,9 @@ pub enum ApiError {
     Http(#[source] reqwest::Error),
     #[error("telegram flood control: retry after {0:?}")]
     RetryAfter(Duration),
+    /// No request started. Reconsider the job at this monotonic deadline.
+    #[error("telegram request deferred before dispatch")]
+    Deferred(tokio::time::Instant),
     #[error("telegram error {code}: {description}")]
     Telegram { code: i64, description: String },
     #[error("unexpected telegram response: {0}")]
@@ -363,12 +368,15 @@ fn forget_old(floods: &mut VecDeque<Instant>, now: Instant) {
 
 /// Bot API client of one bot; every call names its [`Chat`], which carries
 /// its id (TASK-061, TASK-069).
+#[derive(Clone)]
 pub struct BotApi {
+    pub(super) gate: Gate,
+    queue: Queue,
     http: reqwest::Client,
     /// `<api>/bot<token>`; never logged, see the manual `Debug`.
-    base: String,
+    base: Arc<str>,
     /// `<api>/file/bot<token>`, for downloads; never logged either.
-    file_base: String,
+    file_base: Arc<str>,
     /// The 429 answers of every call (TASK-074).
     floods: Floods,
 }
@@ -391,7 +399,36 @@ impl BotApi {
         token: &BotToken,
         proxy: Option<&ProxyUrl>,
     ) -> Result<Self, ApiError> {
+        Self::configured(
+            api_url,
+            token,
+            proxy,
+            FloodScope::Auto,
+            Limits::default(),
+            Limits::private(),
+        )
+    }
+
+    pub(super) fn configured(
+        api_url: &str,
+        token: &BotToken,
+        proxy: Option<&ProxyUrl>,
+        scope: FloodScope,
+        group: Limits,
+        private: Limits,
+    ) -> Result<Self, ApiError> {
+        // Config validates this prefix. It keys limits, not authentication.
+        let id = token
+            .expose()
+            .split_once(':')
+            .and_then(|(id, _)| id.parse().ok())
+            .ok_or_else(|| ApiError::Telegram {
+                code: 0,
+                description: "invalid bot identity".into(),
+            })?;
         let mut builder = reqwest::Client::builder()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(Duration::from_secs(10));
         if let Some(proxy) = proxy {
@@ -403,8 +440,10 @@ impl BotApi {
         let api_url = api_url.trim_end_matches('/');
         Ok(Self {
             http,
-            base: format!("{api_url}/bot{}", token.expose()),
-            file_base: format!("{api_url}/file/bot{}", token.expose()),
+            gate: Gate::new(BotKey(id), scope, group, private),
+            queue: Queue::default(),
+            base: format!("{api_url}/bot{}", token.expose()).into(),
+            file_base: format!("{api_url}/file/bot{}", token.expose()).into(),
             floods: Floods::default(),
         })
     }
@@ -414,16 +453,43 @@ impl BotApi {
         self.floods.clone()
     }
 
-    /// `result` as it is, a flood answer counted: `RetryAfter`, or a 429
-    /// that came without a JSON body (a proxy's page, a file download).
-    fn noted<T>(&self, result: Result<T, ApiError>) -> Result<T, ApiError> {
-        if matches!(
-            result,
-            Err(ApiError::RetryAfter(_) | ApiError::Telegram { code: 429, .. })
-        ) {
+    /// Share the client, bot identity and gate, but never a mutable request
+    /// context across concurrent calls.
+    pub(super) fn queued(&self, queue: Queue) -> Self {
+        Self {
+            queue,
+            ..self.clone()
+        }
+    }
+
+    fn noted<T>(&self, attempt: Attempt, result: Result<T, ApiError>) -> Result<T, ApiError> {
+        if let Err(ApiError::RetryAfter(wait)) = &result {
+            self.gate.pause(attempt, *wait);
             self.floods.note(Instant::now());
         }
         result
+    }
+
+    async fn start(
+        &self,
+        method: Method,
+        chat: Option<Chat>,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(Attempt, reqwest::Response), ApiError> {
+        let request = request.build().map_err(ApiError::http)?;
+        let attempt = self.gate.start(method, chat, self.queue)?;
+        let response = self.http.execute(request).await.map_err(ApiError::http)?;
+        Ok((attempt, response))
+    }
+
+    async fn post<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        chat: Option<Chat>,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, ApiError> {
+        let (attempt, response) = self.start(method, chat, request).await?;
+        self.noted(attempt, decode(response).await)
     }
 
     /// The Bot API `chat_id` of `chat`; only request bodies carry it.
@@ -435,24 +501,25 @@ impl BotApi {
     }
 
     pub async fn get_me(&self) -> Result<User, ApiError> {
-        self.call("getMe", json!({}), None).await
+        self.call(Method::GetMe, None, json!({}), None).await
     }
 
     pub async fn get_chat_member(&self, chat: Chat, user_id: i64) -> Result<ChatMember, ApiError> {
         let body = json!({ "chat_id": self.id_of(chat), "user_id": user_id });
-        self.call("getChatMember", body, None).await
+        self.call(Method::GetChatMember, Some(chat), body, None)
+            .await
     }
 
     /// `getChat` (TASK-069): a group's kind, title and topics.
     pub async fn get_chat(&self, chat: Chat) -> Result<ChatInfo, ApiError> {
         let body = json!({ "chat_id": self.id_of(chat) });
-        self.call("getChat", body, None).await
+        self.call(Method::GetChat, Some(chat), body, None).await
     }
 
     /// `leaveChat` (TASK-069): the bot leaves a group.
     pub async fn leave_chat(&self, chat: Chat) -> Result<bool, ApiError> {
         let body = json!({ "chat_id": self.id_of(chat) });
-        self.call("leaveChat", body, None).await
+        self.call(Method::LeaveChat, Some(chat), body, None).await
     }
 
     /// Long polling. Returns raw updates so that one malformed update cannot
@@ -463,7 +530,8 @@ impl BotApi {
         timeout: Duration,
     ) -> Result<Vec<Value>, ApiError> {
         self.call(
-            "getUpdates",
+            Method::GetUpdates,
+            None,
             updates_body(offset, timeout),
             Some(timeout + POLL_GRACE),
         )
@@ -499,7 +567,8 @@ impl BotApi {
         if let Some(markup) = reply_markup {
             body["reply_markup"] = markup.clone();
         }
-        self.call("sendMessage", body, None).await
+        self.call(Method::SendMessage, Some(place.chat), body, None)
+            .await
     }
 
     /// `sendRichMessage` (TASK-075): `markdown` as `rich_message.markdown`;
@@ -528,7 +597,8 @@ impl BotApi {
         if let Some(markup) = reply_markup {
             body["reply_markup"] = markup.clone();
         }
-        self.call("sendRichMessage", body, None).await
+        self.call(Method::SendRichMessage, Some(place.chat), body, None)
+            .await
     }
 
     /// `parse_mode`: as in [`Self::send_message`].
@@ -548,7 +618,7 @@ impl BotApi {
         if let Some(markup) = reply_markup {
             body["reply_markup"] = markup.clone();
         }
-        self.call::<IgnoredAny>("editMessageText", body, None)
+        self.call::<IgnoredAny>(Method::EditMessageText, Some(chat), body, None)
             .await
             .map(drop)
     }
@@ -570,7 +640,7 @@ impl BotApi {
         if let Some(markup) = reply_markup {
             body["reply_markup"] = markup.clone();
         }
-        self.call::<IgnoredAny>("editMessageText", body, None)
+        self.call::<IgnoredAny>(Method::EditMessageText, Some(chat), body, None)
             .await
             .map(drop)
     }
@@ -584,7 +654,7 @@ impl BotApi {
         reply_to: Option<i64>,
     ) -> Result<Message, ApiError> {
         self.send_file(
-            "sendDocument",
+            Method::SendDocument,
             "document",
             place,
             document,
@@ -601,7 +671,7 @@ impl BotApi {
         document: &Document,
         notify: bool,
     ) -> Result<Message, ApiError> {
-        self.send_file("sendPhoto", "photo", place, document, notify, None)
+        self.send_file(Method::SendPhoto, "photo", place, document, notify, None)
             .await
     }
 
@@ -638,22 +708,20 @@ impl BotApi {
         if let Some(thread_id) = place.thread {
             form = form.text("message_thread_id", thread_id.to_string());
         }
-        let response = self
+        let method = Method::SendMediaGroup;
+        let request = self
             .http
-            .post(format!("{}/sendMediaGroup", self.base))
+            .post(format!("{}/{}", self.base, method.name()))
             .multipart(form)
-            .timeout(DOCUMENT_TIMEOUT)
-            .send()
-            .await
-            .map_err(ApiError::http)?;
-        let messages: Vec<Message> = self.noted(decode(response).await)?;
+            .timeout(DOCUMENT_TIMEOUT);
+        let messages: Vec<Message> = self.post(method, Some(place.chat), request).await?;
         Ok(messages.into_iter().next().unwrap_or_default())
     }
 
     /// One multipart upload: the bytes as field `field` of `method`.
     async fn send_file(
         &self,
-        method: &str,
+        method: Method,
         field: &str,
         place: Place,
         document: &Document,
@@ -680,20 +748,17 @@ impl BotApi {
         if let Some(caption) = &document.caption {
             form = form.text("caption", caption.clone());
         }
-        let response = self
+        let request = self
             .http
-            .post(format!("{}/{method}", self.base))
+            .post(format!("{}/{}", self.base, method.name()))
             .multipart(form)
-            .timeout(DOCUMENT_TIMEOUT)
-            .send()
-            .await
-            .map_err(ApiError::http)?;
-        self.noted(decode(response).await)
+            .timeout(DOCUMENT_TIMEOUT);
+        self.post(method, Some(place.chat), request).await
     }
 
     /// `getFile`: where a file of a message can be downloaded.
     pub async fn get_file(&self, file_id: &str) -> Result<File, ApiError> {
-        self.call("getFile", json!({ "file_id": file_id }), None)
+        self.call(Method::GetFile, None, json!({ "file_id": file_id }), None)
             .await
     }
 
@@ -704,23 +769,34 @@ impl BotApi {
             code: 400,
             description: FILE_TOO_BIG.to_owned(),
         };
-        let mut response = self
+        let request = self
             .http
             .get(format!(
                 "{}/{}",
                 self.file_base,
                 file_path.trim_start_matches('/')
             ))
-            .timeout(DOCUMENT_TIMEOUT)
-            .send()
-            .await
-            .map_err(ApiError::http)?;
+            .timeout(DOCUMENT_TIMEOUT);
+        let (attempt, mut response) = self.start(Method::Download, None, request).await?;
         let status = response.status();
         if !status.is_success() {
-            return self.noted(Err(ApiError::Telegram {
-                code: i64::from(status.as_u16()),
-                description: "file download failed".to_owned(),
-            }));
+            // Bound even an error page returned by the file server.
+            let header = retry_header(&response);
+            let mut body = Vec::new();
+            while let Ok(Some(piece)) = response.chunk().await {
+                if body.len() + piece.len() > 16 * 1024 {
+                    break;
+                }
+                body.extend_from_slice(&piece);
+            }
+            let error = match parse_envelope::<IgnoredAny>(status.as_u16(), &body) {
+                Err(ApiError::RetryAfter(wait)) => ApiError::RetryAfter(wait.max(header)),
+                _ => ApiError::Telegram {
+                    code: i64::from(status.as_u16()),
+                    description: "file download failed".to_owned(),
+                },
+            };
+            return self.noted(attempt, Err(error));
         }
         if response
             .content_length()
@@ -751,7 +827,7 @@ impl BotApi {
             "message_id": message_id,
             "reaction": [{ "type": "emoji", "emoji": emoji }],
         });
-        self.call::<IgnoredAny>("setMessageReaction", body, None)
+        self.call::<IgnoredAny>(Method::SetMessageReaction, Some(chat), body, None)
             .await
             .map(drop)
     }
@@ -764,7 +840,7 @@ impl BotApi {
             "message_id": message_id,
             "disable_notification": true,
         });
-        self.call::<IgnoredAny>("pinChatMessage", body, None)
+        self.call::<IgnoredAny>(Method::PinChatMessage, Some(chat), body, None)
             .await
             .map(drop)
     }
@@ -773,14 +849,14 @@ impl BotApi {
     /// TASK-062).
     pub async fn unpin_chat_message(&self, chat: Chat, message_id: i64) -> Result<(), ApiError> {
         let body = json!({ "chat_id": self.id_of(chat), "message_id": message_id });
-        self.call::<IgnoredAny>("unpinChatMessage", body, None)
+        self.call::<IgnoredAny>(Method::UnpinChatMessage, Some(chat), body, None)
             .await
             .map(drop)
     }
 
     pub async fn delete_message(&self, chat: Chat, message_id: i64) -> Result<(), ApiError> {
         let body = json!({ "chat_id": self.id_of(chat), "message_id": message_id });
-        self.call::<IgnoredAny>("deleteMessage", body, None)
+        self.call::<IgnoredAny>(Method::DeleteMessage, Some(chat), body, None)
             .await
             .map(drop)
     }
@@ -794,7 +870,7 @@ impl BotApi {
         if let Some(text) = text {
             body["text"] = json!(text);
         }
-        self.call::<IgnoredAny>("answerCallbackQuery", body, None)
+        self.call::<IgnoredAny>(Method::AnswerCallbackQuery, None, body, None)
             .await
             .map(drop)
     }
@@ -809,7 +885,8 @@ impl BotApi {
         if let Some(icon) = icon_custom_emoji_id {
             body["icon_custom_emoji_id"] = json!(icon);
         }
-        self.call("createForumTopic", body, None).await
+        self.call(Method::CreateForumTopic, Some(chat), body, None)
+            .await
     }
 
     pub async fn edit_forum_topic(
@@ -826,7 +903,7 @@ impl BotApi {
         if let Some(icon) = icon_custom_emoji_id {
             body["icon_custom_emoji_id"] = json!(icon);
         }
-        self.call::<IgnoredAny>("editForumTopic", body, None)
+        self.call::<IgnoredAny>(Method::EditForumTopic, Some(chat), body, None)
             .await
             .map(drop)
     }
@@ -835,31 +912,31 @@ impl BotApi {
     /// bot needs `can_delete_messages`.
     pub async fn delete_forum_topic(&self, chat: Chat, thread_id: i64) -> Result<(), ApiError> {
         let body = json!({ "chat_id": self.id_of(chat), "message_thread_id": thread_id });
-        self.call::<IgnoredAny>("deleteForumTopic", body, None)
+        self.call::<IgnoredAny>(Method::DeleteForumTopic, Some(chat), body, None)
             .await
             .map(drop)
     }
 
     pub async fn get_forum_topic_icon_stickers(&self) -> Result<Vec<Sticker>, ApiError> {
-        self.call("getForumTopicIconStickers", json!({}), None)
+        self.call(Method::GetForumTopicIconStickers, None, json!({}), None)
             .await
     }
 
     async fn call<T: DeserializeOwned>(
         &self,
-        method: &str,
+        method: Method,
+        chat: Option<Chat>,
         body: Value,
         timeout: Option<Duration>,
     ) -> Result<T, ApiError> {
         let mut request = self
             .http
-            .post(format!("{}/{method}", self.base))
+            .post(format!("{}/{}", self.base, method.name()))
             .json(&body);
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }
-        let response = request.send().await.map_err(ApiError::http)?;
-        self.noted(decode(response).await)
+        self.post(method, chat, request).await
     }
 }
 
@@ -876,16 +953,38 @@ fn updates_body(offset: Option<i64>, timeout: Duration) -> Value {
     body
 }
 
+fn retry_header(response: &reqwest::Response) -> Duration {
+    response
+        .headers()
+        .get_all(reqwest::header::RETRY_AFTER)
+        .iter()
+        .filter_map(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+        .max()
+        .map(Duration::from_secs)
+        .unwrap_or_default()
+}
+
 async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, ApiError> {
-    let status = response.status();
-    let bytes = response.bytes().await.map_err(ApiError::http)?;
-    parse_envelope(status.as_u16(), &bytes)
+    let status = response.status().as_u16();
+    let header = retry_header(&response);
+    let bytes = match response.bytes().await {
+        Ok(body) => body,
+        Err(_) if status == 429 => {
+            return Err(ApiError::RetryAfter(header.max(FALLBACK_RETRY_AFTER)));
+        }
+        Err(error) => return Err(ApiError::http(error)),
+    };
+    match parse_envelope(status, &bytes) {
+        Err(ApiError::RetryAfter(wait)) => Err(ApiError::RetryAfter(wait.max(header))),
+        other => other,
+    }
 }
 
 /// Maps a Bot API response body to a result. Pure, so it is unit-tested.
 fn parse_envelope<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, ApiError> {
     let envelope: Envelope<T> = match serde_json::from_slice(body) {
         Ok(envelope) => envelope,
+        Err(_) if status == 429 => return Err(ApiError::RetryAfter(FALLBACK_RETRY_AFTER)),
         Err(error) if (200..300).contains(&status) => return Err(ApiError::Decode(error)),
         Err(_) => {
             return Err(ApiError::Telegram {
@@ -895,6 +994,15 @@ fn parse_envelope<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Ap
         }
     };
 
+    let code = envelope.error_code.unwrap_or(i64::from(status));
+    let retry_after = envelope.parameters.and_then(|p| p.retry_after);
+    if status == 429 || code == 429 || retry_after.is_some() {
+        let wait = retry_after
+            .map(Duration::from_secs)
+            .unwrap_or(FALLBACK_RETRY_AFTER)
+            .max(MIN_RETRY_AFTER);
+        return Err(ApiError::RetryAfter(wait));
+    }
     if envelope.ok {
         return envelope.result.ok_or_else(|| ApiError::Telegram {
             code: i64::from(status),
@@ -902,15 +1010,6 @@ fn parse_envelope<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Ap
         });
     }
 
-    let code = envelope.error_code.unwrap_or(i64::from(status));
-    let retry_after = envelope.parameters.and_then(|p| p.retry_after);
-    if code == 429 || retry_after.is_some() {
-        let wait = retry_after
-            .map(Duration::from_secs)
-            .unwrap_or(FALLBACK_RETRY_AFTER)
-            .max(MIN_RETRY_AFTER);
-        return Err(ApiError::RetryAfter(wait));
-    }
     Err(ApiError::Telegram {
         code,
         description: envelope
@@ -1253,17 +1352,25 @@ mod tests {
     fn only_flood_answers_are_counted() {
         let api = test_api("http://127.0.0.1:9");
         let floods = api.floods();
-        let _ = api.noted::<()>(Err(ApiError::RetryAfter(Duration::from_secs(3))));
-        let _ = api.noted::<()>(Err(ApiError::Telegram {
-            code: 429,
-            description: "non-JSON error response".into(),
-        }));
+        let mark = |chat| {
+            api.gate
+                .start(Method::GetChat, Some(chat), Queue::default())
+                .unwrap()
+        };
+        let _ = api.noted::<()>(
+            mark(Chat::GROUP),
+            Err(ApiError::RetryAfter(Duration::from_secs(3))),
+        );
+        let _ = api.noted::<()>(
+            mark(Chat::Group(GroupChat::of(-1002))),
+            parse_envelope(429, b"busy"),
+        );
         assert_eq!(floods.count(Instant::now()), 2);
-        let _ = api.noted::<()>(Err(ApiError::Telegram {
-            code: 400,
-            description: "Bad Request".into(),
-        }));
-        let _ = api.noted(Ok(()));
+        let _ = api.noted::<()>(
+            mark(Chat::Group(GroupChat::of(-1003))),
+            parse_envelope(400, b"busy"),
+        );
+        let _ = api.noted(mark(Chat::Group(GroupChat::of(-1004))), Ok(()));
         assert_eq!(floods.count(Instant::now()), 2);
     }
 
@@ -1329,6 +1436,18 @@ mod tests {
     type MediaAttempts = Arc<Mutex<Vec<(&'static str, Instant)>>>;
     struct MediaApi(BotApi, MediaAttempts);
     impl crate::hub::scheduler::Transport for MediaApi {
+        fn bot_api(&self) -> Option<&BotApi> {
+            Some(&self.0)
+        }
+
+        async fn execute_queued(
+            &self,
+            op: &crate::hub::scheduler::Op,
+            queue: Queue,
+        ) -> crate::hub::scheduler::Delivery {
+            Self(self.0.queued(queue), self.1.clone()).execute(op).await
+        }
+
         async fn execute(&self, op: &crate::hub::scheduler::Op) -> crate::hub::scheduler::Delivery {
             use crate::hub::scheduler::Op;
             let kind = match op {
@@ -1585,5 +1704,93 @@ mod tests {
             assert!(!text.contains(&secret), "token leaked: {text}");
             assert!(!text.contains("777:"), "bot id leaked: {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn physical_pause_from_download_fences_even_poll_and_checks() {
+        let answer = http_answer("429 Too Many Requests", "Retry-After: 33264\r\n", b"busy");
+        let (url, seen) = fake_server(vec![
+            answer,
+            http_answer("200 OK", "", br#"{"ok":true,"result":[]}"#),
+        ])
+        .await;
+        let api = test_api(&url);
+        let refused = api.download("test", 64).await;
+        assert!(
+            matches!(refused,Err(ApiError::RetryAfter(wait)) if wait == Duration::from_secs(33_264))
+        );
+        assert!(api.get_updates(None, Duration::ZERO).await.is_err());
+        assert!(api.get_chat(Chat::GROUP).await.is_err());
+        assert!(api.get_me().await.is_err());
+        assert!(api.answer_callback_query("q", None).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(api.floods().count(Instant::now()), 1);
+    }
+
+    #[tokio::test]
+    async fn physical_redirect_is_not_a_hidden_attempt() {
+        let (url, seen) = fake_server(vec![
+            http_answer("307 Temporary Redirect", "Location: /other\r\n", b""),
+            http_answer("200 OK", "", br#"{"ok":true,"result":{"id":1}}"#),
+        ])
+        .await;
+        assert!(test_api(&url).get_me().await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn physical_chat_flood_keeps_queries_and_other_chats_independent() {
+        use crate::hub::flood::Class;
+        let (url, seen) = fake_server(vec![
+            http_answer(
+                "400 Bad Request",
+                "",
+                br#"{"ok":false,"parameters":{"retry_after":33264}}"#,
+            ),
+            http_answer("200 OK", "", br#"{"ok":true,"result":true}"#),
+            http_answer(
+                "200 OK",
+                "",
+                br#"{"ok":true,"result":{"type":"supergroup"}}"#,
+            ),
+        ])
+        .await;
+        let api = test_api(&url);
+        assert!(
+            matches!(api.get_chat_member(Chat::GROUP, 1).await, Err(ApiError::RetryAfter(d)) if d.as_secs() == 33_264)
+        );
+        assert!(matches!(
+            api.leave_chat(Chat::GROUP).await,
+            Err(ApiError::Deferred(_))
+        ));
+        api.queued(Queue {
+            source: Class::Group,
+            depth: 3,
+        })
+        .answer_callback_query("q", None)
+        .await
+        .unwrap();
+        api.get_chat(Chat::Group(GroupChat::of(-1002)))
+            .await
+            .unwrap();
+        assert_eq!(
+            api.gate.count(Method::AnswerCallbackQuery, Class::Group),
+            (1, 3)
+        );
+        assert_eq!(api.gate.count(Method::LeaveChat, Class::Group).0, 0);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn physical_invalid_request_does_not_spend_an_interval() {
+        use crate::hub::flood::Class;
+        let api = test_api("not a url");
+        assert!(matches!(
+            api.get_chat(Chat::GROUP).await,
+            Err(ApiError::Http(_))
+        ));
+        assert_eq!(api.gate.count(Method::GetChat, Class::Group).0, 0);
+        let now = tokio::time::Instant::now();
+        assert_eq!(api.gate.ready(Some(Chat::GROUP), now).at, now);
     }
 }

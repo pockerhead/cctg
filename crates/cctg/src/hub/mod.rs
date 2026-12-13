@@ -9,6 +9,7 @@ pub mod console;
 pub mod devices;
 pub mod fetch;
 pub mod fleet;
+mod flood;
 pub mod front;
 pub mod frontws;
 pub mod groups;
@@ -427,10 +428,15 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         // Never the URL: it is the base of every request URL.
         warn!("{API_URL_VAR} is set: the hub talks to another Bot API server (test only)");
     }
-    let api = Arc::new(BotApi::with_api_url(
+    let group_limits = Limits::for_group(config.group_rate);
+    let private_limits = Limits::for_private(config.private_rate);
+    let api = Arc::new(BotApi::configured(
         &config.api_url,
         &config.token,
         config.proxy.as_ref(),
+        config.flood_scope,
+        group_limits,
+        private_limits,
     )?);
 
     // A network hiccup at start (seen live: a TLS handshake cut) must not
@@ -458,11 +464,15 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         warn!("the bot lacks can_delete_messages; forum service messages will stay visible");
     }
     // Its name for the group picker (TASK-069); not needed to start.
-    let title = match api.get_chat(Chat::Group(default_group)).await {
-        Ok(info) => info.title.as_deref().and_then(updates::group_title),
-        Err(_) => {
-            warn!("getChat of the CCTG_CHAT_ID group failed; it goes by a fixed name");
-            None
+    // The membership check consumed this group's first interval.
+    let title = loop {
+        match api.get_chat(Chat::Group(default_group)).await {
+            Err(ApiError::Deferred(at)) => tokio::time::sleep_until(at).await,
+            Ok(info) => break info.title.as_deref().and_then(updates::group_title),
+            Err(_) => {
+                warn!("getChat of the CCTG_CHAT_ID group failed; it goes by a fixed name");
+                break None;
+            }
         }
     };
     registry.join_group(default_group, title, true, can_delete);
@@ -513,11 +523,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
             "the bot has no topics in private chats (Threaded Mode in @BotFather); sessions show in the group only"
         );
     }
-    let outbox = Outbox::per_chat(
-        api.clone(),
-        Limits::for_group(config.group_rate),
-        Limits::for_private(config.private_rate),
-    );
+    let outbox = Outbox::per_chat(api.clone(), group_limits, private_limits);
     let owners = config
         .allowlist
         .first()

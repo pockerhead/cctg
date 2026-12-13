@@ -6,8 +6,8 @@
 //! [`Fetched`] back per job; the task never touches the registry. Downloads
 //! do not go through the scheduler: `getFile` and the file URL are reads,
 //! like `getUpdates`, not messages in the chat, so the group's message
-//! budget is not theirs; a flood wait, a network error or a 5xx is tried
-//! again ([`TRIES`]). Logs carry kinds and sizes, never names or bytes.
+//! budget is not theirs; a flood wait parks the job, while network errors
+//! and 5xx are retried up to [`TRIES`]. Logs never carry names or bytes.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -20,17 +20,16 @@ use tracing::{debug, info, warn};
 
 use super::api::{ApiError, BotApi, FILE_TOO_BIG};
 use super::buffer::Attachment;
+use super::flood::{Pending, Queue, retry_at};
 use super::registry::SlotId;
 use crate::files;
 use crate::wire::HubMsg;
 
-/// Downloads of one file: a flood wait, a network error or a Telegram 5xx
-/// is tried again; a refusal is final.
+/// Downloads of one file after network errors and Telegram 5xx. Floods
+/// park the whole job separately and do not exhaust these retries.
 const TRIES: u32 = 3;
 /// Wait before trying again after a network error or a 5xx.
 const RETRY_WAIT: Duration = Duration::from_secs(2);
-/// Longest flood wait honoured (the other slots' files wait meanwhile).
-const MAX_FLOOD_WAIT: Duration = Duration::from_secs(30);
 
 /// A downloaded file and its Telegram path (for a default name).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +40,13 @@ pub struct Download {
 
 /// Where files come from: `BotApi` in production, a fake in tests.
 pub trait Fetch: Send + Sync + 'static {
+    fn with_depth(&self, _depth: usize) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// The file `file_id`, at most `limit` bytes; a bigger one fails with
     /// an error for which [`ApiError::is_too_big`] holds.
     fn fetch(
@@ -51,6 +57,13 @@ pub trait Fetch: Send + Sync + 'static {
 }
 
 impl Fetch for BotApi {
+    fn with_depth(&self, depth: usize) -> Option<Self> {
+        Some(self.queued(Queue {
+            depth,
+            ..Default::default()
+        }))
+    }
+
     async fn fetch(&self, file_id: &str, limit: u64) -> Result<Download, ApiError> {
         let file = self.get_file(file_id).await?;
         if file.file_size.is_some_and(|size| size > limit) {
@@ -149,97 +162,93 @@ pub enum Fetched {
 /// gets each job's slot, transfer and outcome.
 pub async fn serve<F: Fetch>(
     fetch: Arc<F>,
-    mut jobs: mpsc::Receiver<Job>,
+    jobs: mpsc::Receiver<Job>,
     done: impl Fn(SlotId, u64, Fetched) + Send + 'static,
 ) {
-    while let Some(job) = jobs.recv().await {
+    let mut pending = Pending::new(jobs);
+    while let Some(job) = pending.next().await {
         let (slot, transfer_id) = (job.slot, job.transfer_id);
-        let outcome = hand(fetch.as_ref(), job).await;
-        done(slot, transfer_id, outcome);
+        let view = fetch.with_depth(1 + pending.depth());
+        match try_hand(view.as_ref().unwrap_or(&fetch), job).await {
+            Ok(outcome) => done(slot, transfer_id, outcome),
+            Err((job, at)) => pending.defer(at, job),
+        }
     }
 }
 
-async fn hand<F: Fetch>(fetch: &F, job: Job) -> Fetched {
-    // Nothing is downloaded or sent for an agent that is gone, or for a job
-    // whose session generation ended while it waited in the queue.
+async fn try_hand<F: Fetch>(fetch: &F, job: Job) -> Result<Fetched, (Job, tokio::time::Instant)> {
     if job.to_agent.is_closed() {
-        return Fetched::LinkClosed;
+        return Ok(Fetched::LinkClosed);
     }
     if job.cancel.load(Ordering::Relaxed) {
-        return Fetched::Cancelled;
+        return Ok(Fetched::Cancelled);
     }
-    // The job's parts move: a 50 MiB upload is sent from its one buffer,
-    // never from a copy of it (the hub's budget counts one).
-    let Job {
-        transfer_id,
-        source,
-        content,
-        meta,
-        to_agent,
-        cancel,
-        ..
-    } = job;
-    match source {
-        Source::Telegram { file } => {
-            let kind = file.kind;
-            let download = match download(fetch, &file.file_id, files::MAX_DOWNLOAD).await {
-                Ok(download) => download,
-                Err(error) if error.is_too_big() => {
+    // Keep ownership intact until a Telegram download can proceed. In
+    // particular, no completion reaches Slots for a deferred transfer.
+    if let Source::Telegram { file } = &job.source {
+        let kind = file.kind;
+        let download = match download(fetch, &file.file_id, files::MAX_DOWNLOAD).await {
+            Ok(download) => download,
+            Err(error) => {
+                if let Some(at) = retry_at(&error) {
+                    return Err((job, at));
+                }
+                if error.is_too_big() {
                     info!(
                         kind = kind.as_str(),
                         "file from the topic too big for a bot to download"
                     );
-                    return Fetched::TooBig;
+                    return Ok(Fetched::TooBig);
                 }
-                Err(error) => {
-                    warn!(%error, kind = kind.as_str(), "file from the topic not downloaded");
-                    return Fetched::Failed;
-                }
-            };
-            let name = file
-                .name
-                .clone()
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| files::default_name(kind, download.path.as_deref()));
-            send_file(
-                &to_agent,
-                transfer_id,
-                &content,
-                &meta,
-                name,
-                kind,
-                false,
-                download.bytes,
-                &cancel,
-            )
-            .await
-        }
-        Source::Bytes {
+                warn!(kind = kind.as_str(), "file from the topic not downloaded");
+                return Ok(Fetched::Failed);
+            }
+        };
+        let name = file
+            .name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| files::default_name(kind, download.path.as_deref()));
+        return Ok(send_file(
+            &job.to_agent,
+            job.transfer_id,
+            &job.content,
+            &job.meta,
             name,
-            bytes,
-            front,
-            // The hub's upload budget stays reserved until the send is over.
-            _permit,
-        } => {
-            let kind = if files::is_photo(&bytes) {
-                crate::wire::FileKind::Photo
-            } else {
-                crate::wire::FileKind::Document
-            };
-            send_file(
-                &to_agent,
-                transfer_id,
-                &content,
-                &meta,
-                name,
-                kind,
-                front,
-                bytes,
-                &cancel,
-            )
-            .await
-        }
+            kind,
+            false,
+            download.bytes,
+            &job.cancel,
+        )
+        .await);
     }
+    // The upload permit stays reserved through the last frame.
+    let Source::Bytes {
+        name,
+        bytes,
+        front,
+        _permit,
+    } = job.source
+    else {
+        unreachable!()
+    };
+    let kind = if files::is_photo(&bytes) {
+        crate::wire::FileKind::Photo
+    } else {
+        crate::wire::FileKind::Document
+    };
+    Ok(send_file(
+        &job.to_agent,
+        job.transfer_id,
+        &job.content,
+        &job.meta,
+        name,
+        kind,
+        front,
+        bytes,
+        &job.cancel,
+    )
+    .await)
 }
 
 /// `FileStart` and the ordered chunks of one file into the agent's queue,
@@ -297,7 +306,6 @@ pub(super) async fn download<F: Fetch>(
             Err(error) => error,
         };
         let wait = match &error {
-            ApiError::RetryAfter(after) => (*after).min(MAX_FLOOD_WAIT),
             ApiError::Http(_) => RETRY_WAIT,
             ApiError::Telegram { code, .. } if *code >= 500 => RETRY_WAIT,
             _ => return Err(error),
@@ -317,6 +325,18 @@ mod tests {
 
     use super::*;
     use crate::wire::FileKind;
+
+    async fn hand<F: Fetch>(fetch: &F, mut job: Job) -> Fetched {
+        loop {
+            match try_hand(fetch, job).await {
+                Ok(done) => return done,
+                Err((original, at)) => {
+                    job = original;
+                    tokio::time::sleep_until(at).await;
+                }
+            }
+        }
+    }
 
     /// Serves one file by id, counts downloads.
     struct OneFile {
@@ -579,5 +599,50 @@ mod tests {
             },
         };
         assert_eq!(hand(&down, job("f", link())).await, Fetched::Failed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn physical_pause_defers_the_original_job_without_stalling_another() {
+        struct Once(Mutex<Vec<(String, tokio::time::Instant)>>);
+        impl Fetch for Once {
+            async fn fetch(&self, id: &str, _: u64) -> Result<Download, ApiError> {
+                let mut calls = self.0.lock().unwrap();
+                calls.push((id.into(), tokio::time::Instant::now()));
+                if calls.len() == 1 {
+                    return Err(ApiError::RetryAfter(Duration::from_secs(33_264)));
+                }
+                Ok(Download {
+                    bytes: vec![1],
+                    path: None,
+                })
+            }
+        }
+        let fetch = Arc::new(Once(Mutex::new(Vec::new())));
+        let (tx, rx) = mpsc::channel(4);
+        let (link, _live) = mpsc::channel(64);
+        let (done, mut completed) = mpsc::unbounded_channel();
+        for (i, id) in ["slow", "ready"].into_iter().enumerate() {
+            let mut j = job(id, link.clone());
+            j.transfer_id = i as u64;
+            tx.send(j).await.unwrap();
+        }
+        drop(tx);
+        serve(fetch.clone(), rx, move |_, id, outcome| {
+            done.send((id, outcome)).unwrap()
+        })
+        .await;
+        let calls = fetch.0.lock().unwrap();
+        assert_eq!(
+            calls.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["slow", "ready", "slow"]
+        );
+        assert_eq!(calls[1].1, calls[0].1);
+        assert!(calls[2].1 - calls[0].1 >= Duration::from_secs(33_264));
+        for id in [1, 0] {
+            assert_eq!(
+                completed.try_recv().unwrap(),
+                (id, Fetched::Handed { size: 1 })
+            );
+        }
     }
 }

@@ -256,6 +256,14 @@ pub fn picker(slot: u32, rows: &[PickRow]) -> (String, Value) {
 /// fake in tests. The calls go around the scheduler: they are reads (and a
 /// leave), not messages in a chat.
 pub trait GroupLookup: Send + Sync + 'static {
+    /// A request-local view of the same transport, for queue accounting.
+    fn with_depth(&self, _depth: usize) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// The bot's `ChatMember` in `group`.
     fn member(&self, group: GroupChat)
     -> impl Future<Output = Result<ChatMember, ApiError>> + Send;
@@ -278,6 +286,16 @@ impl BotLookup {
 }
 
 impl GroupLookup for BotLookup {
+    fn with_depth(&self, depth: usize) -> Option<Self> {
+        Some(Self::new(
+            Arc::new(self.api.queued(super::flood::Queue {
+                depth,
+                ..Default::default()
+            })),
+            self.bot_id,
+        ))
+    }
+
     async fn member(&self, group: GroupChat) -> Result<ChatMember, ApiError> {
         self.api
             .get_chat_member(Chat::Group(group), self.bot_id)

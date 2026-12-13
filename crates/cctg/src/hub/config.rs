@@ -16,6 +16,14 @@ use crate::wire::{Secret, SecretError};
 pub const TOKEN_VAR: &str = "CCTG_BOT_TOKEN";
 pub const CHAT_VAR: &str = "CCTG_CHAT_ID";
 pub const PRIVATE_RATE_VAR: &str = "CCTG_PRIVATE_REQUESTS_PER_MINUTE";
+pub const FLOOD_SCOPE_VAR: &str = "CCTG_TELEGRAM_429_SCOPE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloodScope {
+    Auto,
+    Bot,
+}
+
 pub const GROUP_RATE_VAR: &str = "CCTG_GROUP_REQUESTS_PER_MINUTE";
 pub const ALLOWLIST_VAR: &str = "CCTG_ALLOWED_USER_IDS";
 /// Optional: hub state directory (the saved `getUpdates` offset); defaults to `.cctg`.
@@ -93,6 +101,8 @@ pub enum ConfigError {
     GroupRate,
     #[error("{PRIVATE_RATE_VAR} must be an integer from 1 to 19")]
     PrivateRate,
+    #[error("{FLOOD_SCOPE_VAR} must be auto or bot")]
+    FloodScope,
     #[error("{ALLOWLIST_VAR} entry #{0} is not a numeric Telegram user id")]
     AllowlistEntry(usize),
     #[error("{ALLOWLIST_VAR} is empty; list the Telegram user ids allowed to talk to the hub")]
@@ -271,6 +281,7 @@ pub struct Config {
     pub chat_id: i64,
     pub group_rate: GroupRate,
     pub private_rate: GroupRate,
+    pub flood_scope: FloodScope,
     pub allowlist: Allowlist,
     pub state_dir: PathBuf,
     /// `None` when `CCTG_HUB_SECRET` is unset; `cctg hub` refuses to start
@@ -401,6 +412,11 @@ impl Config {
         };
         let group_rate = rate(GROUP_RATE_VAR, ConfigError::GroupRate)?;
         let private_rate = rate(PRIVATE_RATE_VAR, ConfigError::PrivateRate)?;
+        let flood_scope = match optional(FLOOD_SCOPE_VAR).as_deref() {
+            None | Some("auto") => FloodScope::Auto,
+            Some("bot") => FloodScope::Bot,
+            _ => return Err(ConfigError::FloodScope),
+        };
         let allowlist = required(ALLOWLIST_VAR).map_err(|_| ConfigError::AllowlistEmpty)?;
         let allowlist = allowlist
             .split(',')
@@ -472,6 +488,7 @@ impl Config {
             chat_id,
             group_rate,
             private_rate,
+            flood_scope,
             allowlist,
             state_dir,
             hub_secret,
@@ -1336,5 +1353,33 @@ mod tests {
             assert!(error.to_string().contains(SECRET_VAR));
             assert!(!error.to_string().contains(value));
         }
+    }
+
+    #[test]
+    fn physical_scope_rejects_unknown_policy() {
+        for (value, expected) in [
+            (None, FloodScope::Auto),
+            (Some("auto"), FloodScope::Auto),
+            (Some("bot"), FloodScope::Bot),
+        ] {
+            let config = Config::from_vars(|name| match name {
+                TOKEN_VAR => Some(TOKEN.into()),
+                CHAT_VAR => Some("-1001".into()),
+                ALLOWLIST_VAR => Some("1".into()),
+                FLOOD_SCOPE_VAR => value.map(str::to_owned),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(config.flood_scope, expected);
+        }
+        assert!(
+            Config::from_vars(vars(&[
+                (TOKEN_VAR, TOKEN),
+                (CHAT_VAR, "-1001"),
+                (ALLOWLIST_VAR, "1"),
+                ("CCTG_TELEGRAM_429_SCOPE", "group")
+            ]))
+            .is_err()
+        );
     }
 }

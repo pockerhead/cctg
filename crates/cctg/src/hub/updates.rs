@@ -899,12 +899,17 @@ pub async fn poll_until<S: UpdateSource>(
                 }
                 wait
             }
-            Err(ApiError::RetryAfter(wait)) => {
-                warn!(?wait, "getUpdates hit flood control");
-                Some(wait)
-            }
             Err(error) => {
-                warn!(%error, ?backoff, "getUpdates failed");
+                if let Some(at) = super::flood::retry_at(&error) {
+                    // The gate rechecks wider/extended pauses at the next start.
+                    tokio::select! {
+                        biased;
+                        () = &mut stop => return,
+                        () = tokio::time::sleep_until(at) => {}
+                    }
+                    continue;
+                }
+                warn!(?backoff, "getUpdates failed");
                 let wait = backoff;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 Some(wait)

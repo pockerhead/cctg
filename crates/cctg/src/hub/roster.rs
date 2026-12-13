@@ -499,7 +499,7 @@ pub async fn serve(
                         query_id: press.query_id,
                         text: Some(OWNERS_ONLY.to_owned()),
                     };
-                    submit(&outbox, answer).await;
+                    submit_from(&outbox, answer, press.chat).await;
                 }
                 Some(Input::Press(press)) => on_press(&outbox, &devices, press).await,
             },
@@ -801,12 +801,13 @@ async fn on_press(outbox: &Outbox, devices: &Devices, input: CallbackInput) {
             }
         }
     };
-    submit(
+    submit_from(
         outbox,
         Op::AnswerCallback {
             query_id: input.query_id,
             text: answer.map(str::to_owned),
         },
+        input.chat,
     )
     .await;
     if let Some(message) = pressed {
@@ -823,7 +824,15 @@ async fn on_press(outbox: &Outbox, devices: &Devices, input: CallbackInput) {
 }
 
 async fn submit(outbox: &Outbox, op: Op) {
-    match outbox.submit_as(op, Priority::Direct, None).await.await {
+    submit_from(outbox, op, None).await;
+}
+
+async fn submit_from(outbox: &Outbox, op: Op, source: Option<Chat>) {
+    match outbox
+        .submit_from(op, Priority::Direct, None, source.into())
+        .await
+        .await
+    {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => warn!(%error, "device list message not delivered"),
         Err(_) => warn!("device list message dropped: the scheduler stopped"),

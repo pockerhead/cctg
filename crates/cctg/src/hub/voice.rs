@@ -265,19 +265,33 @@ pub struct Job {
 pub async fn serve<F: Fetch, H: Hear>(
     fetch: Arc<F>,
     hear: Arc<H>,
-    mut jobs: mpsc::Receiver<Job>,
+    jobs: mpsc::Receiver<Job>,
     done: impl Fn(Job, Heard) + Send + 'static,
 ) {
     hear.warm().await;
-    while let Some(job) = jobs.recv().await {
+    let mut pending = super::flood::Pending::new(jobs);
+    while let Some(job) = pending.next().await {
         let heard = if job.until <= Instant::now() {
             Heard::Failed
         } else {
-            match fetch::download(fetch.as_ref(), &job.file_id, MAX_VOICE_BYTES).await {
+            let view = fetch.with_depth(1 + pending.depth());
+            match fetch::download(
+                view.as_ref().unwrap_or(&fetch),
+                &job.file_id,
+                MAX_VOICE_BYTES,
+            )
+            .await
+            {
                 Ok(download) => hear.hear(download.bytes).await,
                 Err(error) if error.is_too_big() => Heard::TooLong,
                 Err(error) => {
-                    warn!(%error, "voice message not downloaded for recognition");
+                    if let Some(at) = super::flood::retry_at(&error) {
+                        // Recognition has its own existing deadline. Expiry
+                        // leaves the original voice file for normal delivery.
+                        pending.defer(at.min(job.until), job);
+                        continue;
+                    }
+                    warn!("voice message not downloaded for recognition");
                     Heard::Failed
                 }
             }
@@ -439,5 +453,59 @@ mod tests {
             ]
         );
         assert_eq!(*files.calls.lock().unwrap(), ["раз", "big", "gone", "два"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn physical_voice_pause_preserves_identity_and_existing_expiry() {
+        struct Once(Mutex<Vec<String>>);
+        impl Fetch for Once {
+            async fn fetch(&self, id: &str, _: u64) -> Result<Download, ApiError> {
+                let mut calls = self.0.lock().unwrap();
+                calls.push(id.into());
+                if calls.len() <= 2 {
+                    return Err(ApiError::RetryAfter(Duration::from_secs(33_264)));
+                }
+                Ok(Download {
+                    bytes: id.as_bytes().to_vec(),
+                    path: None,
+                })
+            }
+        }
+        let files = Arc::new(Once(Mutex::new(Vec::new())));
+        let (tx, rx) = mpsc::channel(4);
+        let (done, mut results) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        for (id, file, seconds) in [(1, "held", 34_000), (2, "expires", 30), (3, "ready", 60)] {
+            tx.send(Job {
+                slot: SlotId(1),
+                message: MessageKey::new(Chat::GROUP, id),
+                file_id: file.into(),
+                until: start + Duration::from_secs(seconds),
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        serve(files.clone(), Arc::new(Echo), rx, move |job, heard| {
+            done.send((job.message.id, heard, Instant::now() - start))
+                .unwrap()
+        })
+        .await;
+        assert_eq!(
+            results.try_recv().unwrap(),
+            (3, Heard::Text("ready".into()), Duration::ZERO)
+        );
+        assert_eq!(
+            results.try_recv().unwrap(),
+            (2, Heard::Failed, Duration::from_secs(30))
+        );
+        assert_eq!(
+            results.try_recv().unwrap(),
+            (1, Heard::Text("held".into()), Duration::from_secs(33_264))
+        );
+        assert_eq!(
+            *files.0.lock().unwrap(),
+            ["held", "expires", "ready", "held"]
+        );
     }
 }

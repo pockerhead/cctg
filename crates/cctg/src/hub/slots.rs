@@ -1263,32 +1263,73 @@ enum GroupAnswer {
 /// A job of the group lookup task (TASK-069).
 #[derive(Debug)]
 enum LookupJob {
+    Refresh(GroupChat, Option<ChatInfo>),
     Connect(ConnectInput),
     Leave(GroupChat),
 }
 
-/// Runs the lookups one at a time: first the startup checks of `refresh`,
-/// then the jobs until the actor drops the sender.
+/// Keep one HTTP call in flight, not one sleeping group. In particular
+/// remember the successful getChat across the gap before getChatMember.
 async fn serve_lookups<L: GroupLookup>(
     lookup: Arc<L>,
     refresh: Vec<GroupChat>,
-    mut jobs: mpsc::Receiver<LookupJob>,
+    jobs: mpsc::Receiver<LookupJob>,
     done: mpsc::UnboundedSender<Done>,
 ) {
-    for chat in refresh {
-        let checked = match lookup.info(chat).await {
-            Ok(info) => lookup.member(chat).await.map(|member| (info, member)),
-            Err(error) => Err(error),
+    use super::flood::{Pending, retry_at};
+    let mut pending = Pending::new(jobs);
+    let mut refresh = refresh.into_iter();
+    loop {
+        let job = if let Some(group) = refresh.next() {
+            LookupJob::Refresh(group, None)
+        } else if let Some(job) = pending.next().await {
+            job
+        } else {
+            return;
         };
-        let _ = done.send(Done::GroupChecked(GroupAnswer::Refresh { chat, checked }));
-    }
-    while let Some(job) = jobs.recv().await {
+        let view = lookup.with_depth(1 + pending.depth() + refresh.len());
+        let client = view.as_ref().unwrap_or(&lookup);
         let answer = match job {
+            LookupJob::Refresh(chat, info) => {
+                let info = match info {
+                    Some(info) => Ok(info),
+                    None => client.info(chat).await,
+                };
+                let checked = match info {
+                    Ok(info) => {
+                        let member = client.member(chat).await;
+                        if let Some(at) = member.as_ref().err().and_then(retry_at) {
+                            pending.defer(at, LookupJob::Refresh(chat, Some(info)));
+                            continue;
+                        }
+                        member.map(|member| (info, member))
+                    }
+                    Err(error) => {
+                        if let Some(at) = retry_at(&error) {
+                            pending.defer(at, LookupJob::Refresh(chat, None));
+                            continue;
+                        }
+                        Err(error)
+                    }
+                };
+                GroupAnswer::Refresh { chat, checked }
+            }
             LookupJob::Connect(input) => {
-                let member = lookup.member(input.chat).await;
+                let member = client.member(input.chat).await;
+                if let Some(at) = member.as_ref().err().and_then(retry_at) {
+                    pending.defer(at, LookupJob::Connect(input));
+                    continue;
+                }
                 GroupAnswer::Connect { input, member }
             }
-            LookupJob::Leave(chat) => GroupAnswer::Left(lookup.leave(chat).await),
+            LookupJob::Leave(chat) => {
+                let left = client.leave(chat).await;
+                if let Some(at) = left.as_ref().err().and_then(retry_at) {
+                    pending.defer(at, LookupJob::Leave(chat));
+                    continue;
+                }
+                GroupAnswer::Left(left)
+            }
         };
         let _ = done.send(Done::GroupChecked(answer));
     }
@@ -1831,6 +1872,7 @@ enum Work {
         version: u64,
     },
     Callback,
+    Query(super::flood::Class),
     Resume {
         slot: SlotId,
         number: u64,
@@ -1904,6 +1946,7 @@ impl Work {
             | Self::Content
             | Self::Heard { .. }
             | Self::Callback
+            | Self::Query(_)
             | Self::Resume { .. }
             | Self::Block(_)
             | Self::Reaction
@@ -10288,13 +10331,14 @@ impl Slots {
     /// Answers every button press at once; the final edit follows when the
     /// prompt ends.
     fn on_callback(&mut self, input: CallbackInput) {
+        let source = input.chat.into();
         // A menu press counts only in its private chat (TASK-073).
         if self.options.menu
             && let Some(press) = input.data.as_deref().and_then(menu::parse_callback)
         {
             let answer = self.press_menu(&input, press);
             self.hand_off(
-                Work::Callback,
+                Work::Query(source),
                 Op::AnswerCallback {
                     query_id: input.query_id,
                     text: (!answer.is_empty()).then_some(answer),
@@ -10317,7 +10361,7 @@ impl Slots {
         };
         if let Some(answer) = answer {
             self.hand_off(
-                Work::Callback,
+                Work::Query(source),
                 Op::AnswerCallback {
                     query_id: input.query_id,
                     text: Some(answer.to_owned()),
@@ -10331,7 +10375,7 @@ impl Slots {
         let input = self.press_as_primary(input);
         let answer = self.press(&input);
         self.hand_off(
-            Work::Callback,
+            Work::Query(source),
             Op::AnswerCallback {
                 query_id: input.query_id,
                 text: answer.map(str::to_owned),
@@ -16445,7 +16489,10 @@ impl Slots {
         let deleted = match &delivery {
             Some(Ok(_)) => Some(true),
             Some(delivery) if topic_gone(delivery) => Some(true),
-            None | Some(Err(ApiError::Http(_) | ApiError::RetryAfter(_))) => None,
+            None
+            | Some(Err(ApiError::Http(_) | ApiError::RetryAfter(_) | ApiError::Deferred(_))) => {
+                None
+            }
             Some(Err(ApiError::Telegram { code, .. })) if *code >= 500 || *code == 429 => None,
             Some(Err(ApiError::Telegram { code, .. })) => {
                 warn!(code, "cannot delete a topic of a cleaned slot");
@@ -18767,7 +18814,11 @@ async fn dispatch_loop(
             _ => None,
         };
         let priority = work.priority(&op);
-        let answer = outbox.submit_as(op, priority, status).await;
+        let source = match work {
+            Work::Query(class) => class,
+            _ => super::flood::Class::None,
+        };
+        let answer = outbox.submit_from(op, priority, status, source).await;
         let done = done.clone();
         tokio::spawn(async move {
             let delivery = answer.await.ok();
@@ -18821,7 +18872,7 @@ async fn dispatch_loop(
                     version,
                     delivery,
                 },
-                Work::Callback | Work::Dismiss => Done::Callback(delivery),
+                Work::Callback | Work::Query(_) | Work::Dismiss => Done::Callback(delivery),
                 Work::Resume { slot, number, chat } => Done::Resume {
                     slot,
                     number,
@@ -43357,6 +43408,48 @@ again"
             self.0.lock().unwrap().push("leave".into());
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn physical_lookup_pause_keeps_the_successful_stage_and_releases_the_worker() {
+        #[derive(Default)]
+        struct Slow(Mutex<Vec<GroupChat>>);
+        impl GroupLookup for Slow {
+            async fn member(&self, chat: GroupChat) -> Result<ChatMember, ApiError> {
+                let mut calls = self.0.lock().unwrap();
+                calls.push(chat);
+                if calls.len() == 2 {
+                    return Err(ApiError::RetryAfter(Duration::from_secs(33_264)));
+                }
+                Ok(admin(true, true))
+            }
+            async fn info(&self, chat: GroupChat) -> Result<ChatInfo, ApiError> {
+                self.0.lock().unwrap().push(chat);
+                Ok(ChatInfo {
+                    kind: "supergroup".into(),
+                    title: None,
+                    is_forum: true,
+                })
+            }
+            async fn leave(&self, _: GroupChat) -> Result<(), ApiError> {
+                unreachable!()
+            }
+        }
+        let lookup = Arc::new(Slow::default());
+        let (jobs, rx) = mpsc::channel(2);
+        let (done, mut results) = mpsc::unbounded_channel();
+        let [a, b] = [B_ID, C_ID].map(GroupChat::of);
+        drop(jobs);
+        let start = Instant::now();
+        let worker = tokio::spawn(serve_lookups(lookup.clone(), vec![a, b], rx, done));
+        for (expected, seconds) in [(b, 0), (a, 33_264)] {
+            assert!(
+                matches!(results.recv().await, Some(Done::GroupChecked(GroupAnswer::Refresh{chat, checked:Ok(_)})) if chat == expected)
+            );
+            assert_eq!(Instant::now() - start, Duration::from_secs(seconds));
+        }
+        worker.await.unwrap();
+        assert_eq!(*lookup.0.lock().unwrap(), [a, a, b, b, a]);
     }
 
     /// (TASK-069) At start the known groups but the default one and those
