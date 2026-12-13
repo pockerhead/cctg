@@ -15,13 +15,16 @@ mod fleet;
 mod join;
 mod link;
 mod tree;
+mod unread;
+
+pub use unread::{ReadWindow, Unread};
 
 pub use cctg_front::{fleet as protocol_fleet, item, proto};
 pub use client::{
     Client, ClientConfig, Command, Echo, EchoState, LinkFailure, OpKind, OpState, OpView, Phase,
     Status,
 };
-pub use feeds::{Feed, FeedKey, Feeds, ProjectedRows};
+pub use feeds::{Feed, FeedKey, Feeds, Preview, ProjectedRows};
 pub use fleet::Fleet;
 pub use join::{
     JoinError, JoinLink, LinkError, Saved, Target, TcpTarget, check_ws, host_of, is_loopback_addr,

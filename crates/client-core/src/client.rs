@@ -1,14 +1,14 @@
 use std::collections::VecDeque;
 
 use crate::proto::{
-    self, ActionOutcome, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_FILES, CAP_FLEET, CAP_INTERRUPT,
-    CAP_ITEMS, CAP_LIMIT_WINDOWS, ClientInfo, ErrorCode, FrameError, FrontMsg, HubFrontMsg,
-    QuestionReply, ReadError,
+    self, ActionOutcome, AnswerId, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_FILES, CAP_FLEET,
+    CAP_INTERRUPT, CAP_ITEMS, CAP_LIMIT_WINDOWS, CAP_UNREAD, ClientInfo, ErrorCode, FrameError,
+    FrontMsg, HubFrontMsg, QuestionReply, ReadError,
 };
 use crate::protocol_fleet::{Behavior, Event, InteractionKey, Resync};
 use crate::{
-    Down, Endpoint, FeedKey, Feeds, Fleet, Host, JoinError, JoinLink, LinkError, LinkEvent, Saved,
-    Store, Target, Transport, check_ws, tree,
+    Down, Endpoint, FeedKey, Feeds, Fleet, Host, JoinError, JoinLink, LinkError, LinkEvent,
+    ReadWindow, Saved, Store, Target, Transport, Unread, check_ws, tree,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -257,6 +257,7 @@ pub struct Client<T, S> {
     status: Status,
     fleet: Fleet,
     feeds: Feeds,
+    unread: Unread,
     outbox: VecDeque<PendingOp>,
     upload: Option<Upload>,
     echoes: VecDeque<Echo>,
@@ -297,6 +298,7 @@ impl<T: Transport, S: Store> Client<T, S> {
             enrollment: None,
             fleet: Fleet::default(),
             feeds: Feeds::default(),
+            unread: Unread::default(),
             outbox: VecDeque::new(),
             upload: None,
             echoes: VecDeque::new(),
@@ -324,6 +326,69 @@ impl<T: Transport, S: Store> Client<T, S> {
     pub fn feeds(&self) -> &Feeds {
         &self.feeds
     }
+    pub fn unread(&self) -> &Unread {
+        &self.unread
+    }
+
+    /// Resolve an explicit jump to an exact answer, loading at most one
+    /// page if absent. `Feeds::preview` distinguishes loading and failure
+    /// from a target already available in the ordinary window.
+    pub fn jump_unread(&mut self, key: &FeedKey) -> Option<AnswerId> {
+        let root = self.fleet.sessions.get(&key.session)?;
+        let topic = self.unread.fresh(root.slot, &key.session)?;
+        if key.agent.is_some() || self.feeds.get(key)?.removed || topic.count == 0 {
+            return None;
+        }
+        let first = topic.first?;
+        self.feeds.jump(key, topic.generation, first);
+        self.pump();
+        self.rev += 1;
+        Some(first)
+    }
+
+    pub fn cancel_preview(&mut self) {
+        if self.feeds.cancel_preview() {
+            self.rev += 1;
+        }
+    }
+
+    /// Capture with the displayed rows. A delayed layout callback from a
+    /// previous window, link or private replacement cannot acknowledge them.
+    pub fn read_window(&self, key: &FeedKey) -> Option<ReadWindow> {
+        let root = self.fleet.sessions.get(&key.session)?;
+        let topic = self.unread.fresh(root.slot, &key.session)?;
+        let feed = self.feeds.window(key)?;
+        if key.agent.is_some() || feed.removed || feed.missing || topic.count == 0 {
+            return None;
+        }
+        Some(self.unread.window(feed))
+    }
+
+    /// One actual visibility sample. Never queued, replayed or optimistically
+    /// applied; only the owner's next replacement can change the count.
+    pub fn viewed(&mut self, key: &FeedKey, window: ReadWindow, ids: &[AnswerId]) {
+        if self.read_window(key) != Some(window) {
+            return;
+        }
+        if let Some(root) = self.fleet.sessions.get(&key.session)
+            && let Some(feed) = self.feeds.window(key)
+        {
+            let frames = self
+                .unread
+                .viewed(feed, root.slot, &key.session, window, ids);
+            self.send_many(frames);
+        }
+    }
+
+    fn reset_unread(&mut self, key: &FeedKey) {
+        if self.unread.supported()
+            && key.agent.is_none()
+            && let Some(root) = self.fleet.sessions.get(&key.session)
+        {
+            self.unread.reset(root.slot, &key.session);
+        }
+    }
+
     pub fn tree(&self) -> Vec<Host> {
         tree::tree(&self.fleet)
     }
@@ -370,6 +435,27 @@ impl<T: Transport, S: Store> Client<T, S> {
             .filter(|echo| echo.session == session)
             .cloned()
             .collect()
+    }
+
+    /// Dismiss or recover exactly one refused submit. The UI checks for a
+    /// conflicting draft before taking it. This never dispatches an action
+    /// and never consumes a timeout that could still be confirmed.
+    pub fn take_failed_echo(&mut self, session: &str, token: &str) -> Option<Echo> {
+        let at = self.echoes.iter().position(|echo| {
+            echo.session == session
+                && echo.echo == token
+                && matches!(echo.state, EchoState::Failed(_))
+        })?;
+        let echo = self.echoes.remove(at)?;
+        if self
+            .echo_spared
+            .as_ref()
+            .is_some_and(|(s, t)| s == session && t == token)
+        {
+            self.echo_spared = None;
+        }
+        self.rev += 1;
+        Some(echo)
     }
 
     pub fn next_wake(&self) -> Option<u64> {
@@ -745,11 +831,17 @@ impl<T: Transport, S: Store> Client<T, S> {
                     &serde_json::json!({"type":"hello", "secret":saved.secret()}),
                 ));
                 self.send(&FrontMsg::AttachFrontend {
-                    since: self.fleet.cursor(),
+                    // A disconnect between Resync and Snapshot left no
+                    // resumable fleet. An empty replay cannot repair it.
+                    since: self
+                        .fleet
+                        .cursor()
+                        .filter(|_| !self.fleet.awaiting_snapshot),
                     caps: [
                         CAP_FLEET,
                         CAP_DEVICES,
                         CAP_ITEMS,
+                        CAP_UNREAD,
                         CAP_LIMIT_WINDOWS,
                         CAP_FILES,
                     ]
@@ -892,6 +984,10 @@ impl<T: Transport, S: Store> Client<T, S> {
                 frontend_id,
                 display_name,
             } if matches!(self.phase, Phase::Attaching) => {
+                self.unread.attach(proto::supports_unread(&caps));
+                if !self.unread.supported() {
+                    self.feeds.forget_bindings();
+                }
                 self.phase = Phase::Attached { caps };
                 self.status.frontend_id = frontend_id;
                 self.status.display_name = display_name;
@@ -924,8 +1020,16 @@ impl<T: Transport, S: Store> Client<T, S> {
                     self.send(&frame);
                 }
             }
+            HubFrontMsg::Unread {
+                cursor,
+                revision,
+                topics,
+            } if matches!(self.phase, Phase::Attached { .. }) && self.unread.supported() => {
+                self.unread.receive(&self.fleet, cursor, revision, topics);
+            }
             HubFrontMsg::Snapshot { snapshot, devices } => {
                 let previous = self.fleet.snapshot(snapshot, devices);
+                self.unread.reconcile(&self.fleet);
                 let frames = self.feeds.reconcile_snapshot(&previous, &self.fleet);
                 self.send_many(frames);
             }
@@ -940,6 +1044,7 @@ impl<T: Transport, S: Store> Client<T, S> {
                 if !self.fleet.apply(seq, event) {
                     return false;
                 }
+                self.unread.reconcile(&self.fleet);
                 if let Some(visible) = &visible {
                     let removed = if removes_session { id.as_deref() } else { None };
                     let frames = self.feeds.reconcile(&self.fleet, visible, false, removed);
@@ -951,6 +1056,8 @@ impl<T: Transport, S: Store> Client<T, S> {
             }
             HubFrontMsg::Resync { reason } => {
                 self.fleet.awaiting_snapshot = true;
+                self.feeds.cancel_preview();
+                self.unread.suspend();
                 if reason == Resync::Restarted {
                     // The hub's dedup book died with its epoch: unacked
                     // actions show as unknown and are never re-sent.
@@ -990,12 +1097,29 @@ impl<T: Transport, S: Store> Client<T, S> {
             } => self.needs_link(LinkFailure::Bye(reason)),
             HubFrontMsg::Bye { reason } => self.wait(now, LinkFailure::Bye(reason)),
             HubFrontMsg::Items { req, page } => {
+                if page.reset
+                    && let Some(key) = self.feeds.read_key(req).cloned()
+                {
+                    self.reset_unread(&key);
+                }
                 let (frames, confirmed) = self.feeds.read(req, page, &self.fleet);
                 self.send_many(frames);
                 self.confirm_echoes(&confirmed);
             }
             HubFrontMsg::ItemsFailed { req, why } => self.feeds.failed(req, why, wake),
             HubFrontMsg::Live { session, page } => {
+                if page.reset {
+                    let key = FeedKey {
+                        session: session.clone(),
+                        agent: None,
+                    };
+                    if self.feeds.get(&key).is_some_and(|feed| feed.watching) {
+                        if self.feeds.preview(&key).is_some() {
+                            self.feeds.invalidate_preview();
+                        }
+                        self.reset_unread(&key);
+                    }
+                }
                 let confirmed = self.feeds.live(session, page);
                 self.confirm_echoes(&confirmed);
             }
@@ -1039,6 +1163,8 @@ impl<T: Transport, S: Store> Client<T, S> {
     fn pump(&mut self) {
         if matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_ITEMS))
         {
+            let frames = self.feeds.bind(&self.fleet, &self.unread);
+            self.send_many(frames);
             let frames = self.feeds.pump(&self.fleet);
             self.send_many(frames);
         }
@@ -1047,6 +1173,7 @@ impl<T: Transport, S: Store> Client<T, S> {
     fn stop(&mut self) {
         self.transport.close();
         self.feeds.disconnected();
+        self.unread.suspend();
         // The hub aborted the link's upload assembly with the link; its
         // bytes are dead weight from here on (TASK-112).
         self.upload = None;
@@ -1054,6 +1181,8 @@ impl<T: Transport, S: Store> Client<T, S> {
 
     fn needs_link(&mut self, why: LinkFailure) {
         self.stop();
+        self.unread.attach(false);
+        self.feeds.forget_bindings();
         self.phase = Phase::NeedsLink { why };
     }
 
@@ -1078,9 +1207,7 @@ impl<T: Transport, S: Store> Client<T, S> {
             Target::Ws { url } => {
                 if let Err(err) = check_ws(url) {
                     self.status.link_error = Some(err);
-                    self.phase = Phase::NeedsLink {
-                        why: LinkFailure::Rejected,
-                    };
+                    self.needs_link(LinkFailure::Rejected);
                     return;
                 }
                 Endpoint::Ws { url }
@@ -1096,6 +1223,7 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.enrollment = None;
         self.fleet = Fleet::default();
         self.feeds = self.feeds.empty_account();
+        self.unread.attach(false);
         self.outbox.clear();
         self.upload = None;
         self.echoes.clear();

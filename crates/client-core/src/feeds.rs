@@ -5,9 +5,9 @@ use std::{
 };
 
 use crate::{
-    Detail, Fleet, Row, RowId,
+    Detail, Fleet, Row, RowId, Unread,
     item::{Item, ItemBody, ItemPage, PageAt},
-    proto::{FrontMsg, ReadError},
+    proto::{AnswerId, FrontMsg, ReadError},
     protocol_fleet::ChildKind,
 };
 
@@ -28,6 +28,7 @@ enum Work {
     Older,
     Follow,
     Watch,
+    Preview,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,8 +48,22 @@ pub struct ProjectedRows {
 
 type RowsCache = RefCell<[Option<(u64, ProjectedRows)>; 2]>;
 
+#[derive(Default, PartialEq, Eq)]
+enum Binding {
+    // Items may arrive before the first private replacement on this link.
+    #[default]
+    Unbound,
+    // A cached window from a link with no generation proof.
+    Unverified,
+    File {
+        epoch: u64,
+        generation: u64,
+    },
+}
+
 #[derive(Default)]
 pub struct Feed {
+    binding: Binding,
     pub items: BTreeMap<(u64, u32), Item>,
     pub low: u64,
     pub high: u64,
@@ -124,6 +139,22 @@ impl Feed {
         };
         cache[index] = Some((self.rev, projection.clone()));
         projection
+    }
+
+    /// Brief and Full use the same answer classification; neither a
+    /// service row nor an unfinished marker is an answer address.
+    pub(crate) fn answers(&self) -> impl Iterator<Item = AnswerId> + use<> {
+        let projection = self.projected_rows(Detail::Brief);
+        (0..projection.rows.len()).filter_map(move |i| {
+            match (&projection.rows[i], projection.ids[i]) {
+                (Row::Answer { text, .. }, RowId::Item { offset, index })
+                    if !text.trim().is_empty() =>
+                {
+                    Some(AnswerId { offset, index })
+                }
+                _ => None,
+            }
+        })
     }
 
     fn clear(&mut self, generation: u64) {
@@ -269,8 +300,25 @@ struct Read {
     fleet_rev: u64,
 }
 
+/// A single, explicitly requested page. It never becomes a continuation
+/// of the regular transcript or owns a watch, retry timer or LRU entry.
+pub enum Preview {
+    Loading,
+    Ready(Box<Feed>),
+    Failed(ReadError),
+}
+
+struct Jump {
+    key: FeedKey,
+    generation: u64,
+    first: AnswerId,
+    req: Option<u64>,
+    state: Preview,
+}
+
 #[derive(Default)]
 pub struct Feeds {
+    jump: Option<Jump>,
     entries: BTreeMap<FeedKey, Feed>,
     lru: VecDeque<FeedKey>,
     reads: BTreeMap<u64, Option<Read>>,
@@ -294,7 +342,123 @@ impl Feeds {
         self.get(key).map(|feed| feed.rows(detail))
     }
 
+    pub fn preview(&self, key: &FeedKey) -> Option<&Preview> {
+        self.jump
+            .as_ref()
+            .filter(|jump| jump.key == *key)
+            .map(|jump| &jump.state)
+    }
+
+    /// The displayed source for row projection and visibility samples. Use
+    /// `get` instead for the ordinary tail, its position and pagination.
+    pub fn window(&self, key: &FeedKey) -> Option<&Feed> {
+        match self.preview(key) {
+            None => self.get(key),
+            Some(Preview::Ready(page)) => Some(page),
+            Some(Preview::Loading | Preview::Failed(_)) => None,
+        }
+    }
+
+    pub(crate) fn cancel_preview(&mut self) -> bool {
+        self.invalidate_preview();
+        self.jump.take().is_some()
+    }
+
+    pub(crate) fn jump(&mut self, key: &FeedKey, generation: u64, first: AnswerId) {
+        if self.jump.as_ref().is_some_and(|jump| {
+            jump.key == *key
+                && jump.generation == generation
+                && match &jump.state {
+                    Preview::Loading => jump.first == first,
+                    Preview::Ready(feed) => feed.answers().any(|id| id == first),
+                    Preview::Failed(_) => false,
+                }
+        }) {
+            return;
+        }
+        self.cancel_preview();
+        if self
+            .get(key)
+            .is_some_and(|feed| feed.answers().any(|id| id == first))
+        {
+            return;
+        }
+        self.jump = Some(Jump {
+            key: key.clone(),
+            generation,
+            first,
+            req: None,
+            state: Preview::Loading,
+        });
+    }
+
+    fn reconcile_jump(&mut self, fleet: &Fleet, unread: &Unread) {
+        let Some(jump) = &mut self.jump else { return };
+        let topic = fleet
+            .sessions
+            .get(&jump.key.session)
+            .and_then(|root| unread.topic(root.slot, &jump.key.session));
+        let Some(topic) = topic else {
+            self.cancel_preview();
+            return;
+        };
+        if topic.generation != jump.generation
+            || matches!(jump.state, Preview::Loading)
+                && (unread.fresh(topic.slot, &topic.session).is_none()
+                    || topic.first != Some(jump.first))
+        {
+            // Do not silently fall through to a different visible answer
+            // underneath the jump. Wait for explicit retry or return.
+            self.invalidate_preview();
+        }
+    }
+
+    pub(crate) fn invalidate_preview(&mut self) {
+        let Some(jump) = &mut self.jump else { return };
+        if let Some(req) = jump.req.take()
+            && let Some(read) = self.reads.get_mut(&req)
+        {
+            *read = None;
+        }
+        jump.state = Preview::Failed(ReadError::Unknown);
+    }
+
+    fn preview_page(&mut self, req: u64, page: ItemPage) {
+        let Some(jump) = self.jump.as_mut().filter(|j| j.req == Some(req)) else {
+            return;
+        };
+        jump.req = None;
+        if page.reset
+            || page.missing
+            || page.from != jump.first.offset
+            || page.to <= page.from
+            || page
+                .items
+                .iter()
+                .any(|item| !(page.from..page.to).contains(&item.offset))
+        {
+            jump.state = Preview::Failed(ReadError::Unavailable);
+            return;
+        }
+        let mut feed = Box::new(Feed {
+            generation: new_generation(&mut self.next_generation),
+            low: page.from,
+            high: page.to,
+            loaded: true,
+            ..Feed::default()
+        });
+        feed.insert(page.items);
+        jump.state = if feed.answers().any(|id| id == jump.first) {
+            Preview::Ready(feed)
+        } else {
+            Preview::Failed(ReadError::Unknown)
+        };
+    }
+
     pub(crate) fn open(&mut self, key: FeedKey) -> Option<FrontMsg> {
+        if self.jump.as_ref().is_some_and(|jump| jump.key != key) {
+            self.cancel_preview();
+        }
         self.lru.retain(|entry| *entry != key);
         let evicted = if self.lru.len() == MAX_FEEDS {
             self.lru.pop_front().and_then(|old| self.close(&old))
@@ -314,6 +478,9 @@ impl Feeds {
     }
 
     pub(crate) fn close(&mut self, key: &FeedKey) -> Option<FrontMsg> {
+        if self.preview(key).is_some() {
+            self.cancel_preview();
+        }
         self.lru.retain(|entry| entry != key);
         let feed = self.entries.remove(key)?;
         self.retire(&feed);
@@ -453,7 +620,76 @@ impl Feeds {
         }
     }
 
+    pub(crate) fn read_key(&self, req: u64) -> Option<&FeedKey> {
+        self.reads.get(&req)?.as_ref().map(|read| &read.key)
+    }
+
+    pub(crate) fn forget_bindings(&mut self) {
+        for feed in self.entries.values_mut() {
+            feed.binding = Binding::Unverified;
+        }
+    }
+
+    /// Only a previously opened window can need a reload. Never create a
+    /// feed, touch the LRU, or advance a cursor merely to count answers.
+    pub(crate) fn bind(&mut self, fleet: &Fleet, unread: &Unread) -> Vec<FrontMsg> {
+        let mut frames = Vec::new();
+        self.reconcile_jump(fleet, unread);
+        let Some(cursor) = fleet.cursor().filter(|_| unread.supported()) else {
+            return frames;
+        };
+        for (key, feed) in &mut self.entries {
+            if key.agent.is_some() {
+                continue;
+            }
+            let topic = fleet
+                .sessions
+                .get(&key.session)
+                .and_then(|root| unread.topic(root.slot, &key.session));
+            let Some(topic) = topic.filter(|_| !feed.removed) else {
+                if matches!(feed.binding, Binding::File { .. }) {
+                    feed.binding = Binding::Unverified;
+                }
+                continue;
+            };
+            // A new read started during catch-up must remember the last
+            // known file. Do not reload from a stale estimate, though.
+            if !unread.synced() && feed.binding != Binding::Unbound {
+                continue;
+            }
+            let binding = Binding::File {
+                epoch: cursor.epoch,
+                generation: topic.generation,
+            };
+            if feed.binding != Binding::Unbound && feed.binding != binding {
+                if feed.watching {
+                    frames.push(FrontMsg::Unwatch {
+                        session: key.session.clone(),
+                    });
+                    feed.watching = false;
+                }
+                if let Some(req) = feed.pending.take()
+                    && let Some(read) = self.reads.get_mut(&req)
+                {
+                    *read = None;
+                }
+                feed.clear(new_generation(&mut self.next_generation));
+                feed.missing = false;
+                feed.queued.clear();
+                feed.queue(Work::Initial);
+            }
+            feed.binding = binding;
+        }
+        frames
+    }
+
     pub(crate) fn disconnected(&mut self) {
+        self.cancel_preview();
+        for feed in self.entries.values_mut() {
+            if feed.binding == Binding::Unbound && feed.loaded {
+                feed.binding = Binding::Unverified;
+            }
+        }
         for Read { key, work, .. } in std::mem::take(&mut self.reads).into_values().flatten() {
             if let Some(feed) = self.entries.get_mut(&key) {
                 feed.pending = None;
@@ -531,7 +767,7 @@ impl Feeds {
                 Work::Initial => PageAt::Before { to: None },
                 Work::Older => PageAt::Before { to: Some(feed.low) },
                 Work::Follow => PageAt::From { from: feed.high },
-                Work::Watch => continue,
+                Work::Watch | Work::Preview => continue,
             };
             self.next_req += 1;
             let req = self.next_req;
@@ -551,6 +787,31 @@ impl Feeds {
                 at,
             });
         }
+        if self.reads.len() < MAX_READS
+            && let Some(jump) = &mut self.jump
+            && matches!(jump.state, Preview::Loading)
+            && jump.req.is_none()
+        {
+            self.next_req += 1;
+            let req = self.next_req;
+            jump.req = Some(req);
+            self.reads.insert(
+                req,
+                Some(Read {
+                    key: jump.key.clone(),
+                    work: Work::Preview,
+                    fleet_rev: 0,
+                }),
+            );
+            frames.push(FrontMsg::ReadItems {
+                req,
+                session: jump.key.session.clone(),
+                agent: None,
+                at: PageAt::From {
+                    from: jump.first.offset,
+                },
+            });
+        }
         frames
     }
 
@@ -567,6 +828,13 @@ impl Feeds {
         let Some(Read { key, work, .. }) = self.reads.remove(&req).flatten() else {
             return (Vec::new(), Vec::new());
         };
+        if work == Work::Preview {
+            self.preview_page(req, page);
+            return (Vec::new(), Vec::new());
+        }
+        if page.reset && self.preview(&key).is_some() {
+            self.invalidate_preview();
+        }
         let Some(feed) = self.entries.get_mut(&key) else {
             return (Vec::new(), Vec::new());
         };
@@ -608,7 +876,7 @@ impl Feeds {
                     feed.queue(Work::Follow);
                 }
             }
-            Work::Watch => return (Vec::new(), Vec::new()),
+            Work::Watch | Work::Preview => return (Vec::new(), Vec::new()),
         }
         feed.missing = page.missing;
         feed.success(work);
@@ -668,13 +936,20 @@ impl Feeds {
         why: ReadError,
         wake: impl FnOnce(u32, ReadError) -> Option<u64>,
     ) {
-        if let Some(Read {
+        let Some(Read {
             key,
             work,
             fleet_rev,
         }) = self.reads.remove(&req).flatten()
-            && let Some(feed) = self.entries.get_mut(&key)
-        {
+        else {
+            return;
+        };
+        if work == Work::Preview {
+            if let Some(jump) = self.jump.as_mut().filter(|j| j.req == Some(req)) {
+                jump.req = None;
+                jump.state = Preview::Failed(why);
+            }
+        } else if let Some(feed) = self.entries.get_mut(&key) {
             feed.pending = None;
             fail(feed, work, why, fleet_rev, wake);
         }
