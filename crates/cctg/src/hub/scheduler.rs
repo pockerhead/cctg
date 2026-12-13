@@ -2299,19 +2299,25 @@ mod tests {
         }
     }
 
-    /// Answers 429 (`retry_after` 30 s) to the first request into `flooded`
-    /// and records when each request of each chat went (TASK-063).
+    /// Refuse exactly the first matching attempt. A chatless 429 is the
+    /// wider-pause case, not evidence about the scope of a chat's 429.
     struct ChatFlood {
         start: Instant,
-        flooded: Mutex<Option<Chat>>,
+        refusal: Mutex<Option<(Option<Chat>, Duration)>>,
+        refused: tokio::sync::Notify,
         calls: Mutex<Vec<(Option<Chat>, Duration)>>,
     }
 
     impl ChatFlood {
         fn new(flooded: Chat) -> Arc<Self> {
+            Self::once(Some(flooded), Duration::from_secs(30))
+        }
+
+        fn once(target: Option<Chat>, wait: Duration) -> Arc<Self> {
             Arc::new(Self {
                 start: Instant::now(),
-                flooded: Mutex::new(Some(flooded)),
+                refusal: Mutex::new(Some((target, wait))),
+                refused: tokio::sync::Notify::new(),
                 calls: Mutex::new(Vec::new()),
             })
         }
@@ -2333,10 +2339,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((chat, Instant::now() - self.start));
-            let mut flooded = self.flooded.lock().unwrap();
-            if chat.is_some() && *flooded == chat {
-                *flooded = None;
-                return Err(ApiError::RetryAfter(Duration::from_secs(30)));
+            let mut refusal = self.refusal.lock().unwrap();
+            if let Some((_, wait)) = refusal.take_if(|(target, _)| *target == chat) {
+                self.refused.notify_one();
+                return Err(ApiError::RetryAfter(wait));
             }
             Ok(match op {
                 Op::AnswerCallback { .. } => Outcome::Done,
@@ -2387,6 +2393,71 @@ mod tests {
             assert_eq!(flooded_at.len(), 2, "sent again after the pause");
             assert!(flooded_at[1] >= Duration::from_secs(30), "{flooded_at:?}");
         }
+    }
+
+    const LONG_PAUSE: Duration = Duration::from_secs(33_264);
+
+    /// TASK-127: drive UTC from the same paused clock as the attempt trace;
+    /// time::advance does not advance SystemTime::now(). No disk state here.
+    #[tokio::test(start_paused = true)]
+    async fn long_chat_pause_leaves_other_physical_chats_ready() {
+        use crate::hub::chat::PrivateChat;
+        let chats = [
+            Chat::Private(PrivateChat::of_user(7)),
+            Chat::Private(PrivateChat::of_user(8)),
+            Chat::GROUP,
+        ];
+        for blocked in chats {
+            let fake = ChatFlood::once(Some(blocked), LONG_PAUSE);
+            let epoch = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            let utc = || epoch + fake.start.elapsed();
+            let outbox = Outbox::per_chat(fake.clone(), Limits::default(), Limits::private());
+            let mut pending = outbox.submit(send_in(blocked, "first")).await;
+            tokio::time::timeout(Duration::from_secs(1), fake.refused.notified())
+                .await
+                .unwrap();
+            assert_eq!(fake.at(Some(blocked)), [Duration::ZERO]);
+            let deadline = utc() + LONG_PAUSE;
+            let mut sibling = send_in(blocked, "other topic");
+            if let Op::Send { thread_id, .. } = &mut sibling {
+                *thread_id = Some(8);
+            }
+            let later = outbox.submit(sibling).await;
+            for other in chats.into_iter().filter(|chat| *chat != blocked) {
+                let sent = outbox.submit(send_in(other, "ready")).await;
+                assert!(matches!(sent.await, Ok(Ok(Outcome::Sent(_)))));
+                assert_eq!(fake.at(Some(other)), [Duration::ZERO]);
+            }
+            tokio::time::advance(Duration::from_secs(17_004)).await;
+            assert_eq!(deadline.duration_since(utc()).unwrap().as_secs(), 16_260);
+            assert!(matches!(
+                pending.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(fake.at(Some(blocked)), [Duration::ZERO]);
+            for answer in [pending, later] {
+                assert!(matches!(answer.await, Ok(Ok(Outcome::Sent(_)))));
+            }
+            let attempts = fake.at(Some(blocked));
+            assert_eq!(attempts.len(), 3);
+            assert!(attempts[1..].iter().all(|at| epoch + *at >= deadline));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chatless_429_holds_the_callback_lane_until_expiry() {
+        let fake = ChatFlood::once(None, LONG_PAUSE);
+        let outbox = Outbox::per_chat(fake.clone(), Limits::default(), Limits::private());
+        let answer = outbox
+            .submit(Op::AnswerCallback {
+                query_id: "q".into(),
+                text: None,
+            })
+            .await;
+        assert!(matches!(answer.await, Ok(Ok(Outcome::Done))));
+        let attempts = fake.at(None);
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[1] - attempts[0] >= LONG_PAUSE);
     }
 
     /// TASK-063 on TASK-068: a 429 pauses and slows only its own chat. The

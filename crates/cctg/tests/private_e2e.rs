@@ -58,6 +58,8 @@ fn known_groups() -> KnownGroups {
 }
 
 mod common;
+#[path = "private_e2e/delivery_isolation.rs"]
+mod delivery_isolation;
 
 const SECRET: &str = "e2e-secret-0123456789abcdef";
 const HOST: &str = "e2ebox";
@@ -119,6 +121,9 @@ struct Fake {
     /// Every call into this chat gets a 429 until the test clears it
     /// (TASK-069).
     flood: Mutex<Option<Chat>>,
+    /// When armed, the probe's sends must first succeed over loopback HTTP.
+    wire: std::sync::OnceLock<cctg::hub::api::BotApi>,
+    wire_wait: std::sync::OnceLock<(Chat, Duration)>,
     /// `getChatMember` of a group says the bot may not manage topics
     /// (TASK-069).
     no_rights: AtomicBool,
@@ -194,6 +199,17 @@ impl Transport for Fake {
         let Some(chat) = op.chat() else {
             return Ok(Outcome::Done);
         };
+        if let Some(api) = self.wire.get()
+            && matches!(op, Op::Send { text, .. } if text.starts_with(delivery_isolation::MARK))
+        {
+            // Errors go straight to the scheduler. On success the chat
+            // model below assigns the id, just like for all its other sends.
+            let result = api.execute(op).await;
+            if let Err(ApiError::RetryAfter(wait)) = &result {
+                let _ = self.wire_wait.set((chat, *wait));
+            }
+            result?;
+        }
         if *self.flood.lock().unwrap() == Some(chat) {
             return Err(ApiError::RetryAfter(Duration::from_secs(5)));
         }

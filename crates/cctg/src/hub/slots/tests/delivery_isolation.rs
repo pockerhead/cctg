@@ -1,0 +1,435 @@
+//! TASK-127: drive Slots by hand, but keep its real dispatch_loop, per-chat
+//! schedulers and completion channel. Never infer delivery from hand_off.
+
+use super::*;
+use tokio::sync::Notify;
+
+struct DispatchProbe {
+    fake: Fake,
+    hold: Chat,
+    release: Notify,
+    entered: AtomicBool,
+}
+
+impl Transport for DispatchProbe {
+    async fn execute(&self, op: &Op) -> Delivery {
+        // Record even the request that hasn't received an answer. Don't
+        // hold the fake's mutex while waiting for the test to answer it.
+        if op.chat() == Some(self.hold) && !self.entered.swap(true, Ordering::SeqCst) {
+            self.fake.ops.lock().unwrap().push(op.clone());
+            self.release.notified().await;
+            return self.fake.answer(op).await;
+        }
+        self.fake.execute(op).await
+    }
+}
+
+struct Bench {
+    slots: Slots,
+    transport: Arc<DispatchProbe>,
+    posted: Vec<(Place, i64)>,
+}
+
+impl Bench {
+    fn new(dir: &TempDir, hold: Chat) -> Self {
+        let transport = Arc::new(DispatchProbe {
+            fake: Fake {
+                stream_ids: true,
+                ..Fake::default()
+            },
+            hold,
+            release: Notify::new(),
+            entered: AtomicBool::new(false),
+        });
+        let outbox = Outbox::per_chat(transport.clone(), FAST.into(), FAST.into());
+        let store = RegistryStore::open(dir.path()).unwrap();
+        let options = Options {
+            owners: private_only_options().owners,
+            ..stream_options()
+        };
+        let mut slots = Slots::new(Registry::default(), store, outbox, options);
+        slots.on_hook(&start_with(A, 10, "synthetic", "startup"));
+        slots.on_hook(&start(B, 11));
+        let registry = &mut slots.registry;
+        registry.join_group(GroupChat::of(B_ID), None, true, true);
+        for place in [private_700(), group_topic(), b_200()] {
+            Self::published(registry, SlotId(0), place);
+        }
+        // Same folder, second ordinal, never published.
+        registry.topic_created(SlotId(1), private_owner(), 701, "b", None);
+        assert_eq!(registry.place(SlotId(0)), Some(private_700()));
+        assert_eq!(registry.mirrors(SlotId(0)), [group_topic(), b_200()]);
+        assert_eq!(
+            registry.place(SlotId(1)),
+            Some(Place::topic(private_owner(), 701))
+        );
+        assert!(registry.mirrors(SlotId(1)).is_empty());
+        Self {
+            slots,
+            transport,
+            posted: Vec::new(),
+        }
+    }
+
+    fn published(registry: &mut Registry, slot: SlotId, place: Place) {
+        if !place.chat.is_private() {
+            registry.share(slot, place.chat, "already shared".into());
+        }
+        registry.topic_created(slot, place.chat, place.thread.unwrap(), "ready", None);
+        registry.slots[slot.0]
+            .view_mut(place.chat)
+            .unwrap()
+            .pending_separator = None;
+    }
+
+    fn calls(&self) -> Vec<Op> {
+        self.transport.fake.ops.lock().unwrap().clone()
+    }
+
+    fn sends(&self, text: &str) -> Vec<Place> {
+        self.calls()
+            .iter()
+            .filter_map(|op| match op {
+                Op::Send { text: got, .. } if got == text => op.posts(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // No periodic pump in this harness. Advance past scheduler debounce on
+    // paused time and feed back every actual completion, including edits.
+    async fn settle(&mut self) {
+        let mut rx = self.slots.done_rx.take().unwrap();
+        while let Ok(done) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            let done = done.expect("dispatch stopped");
+            match &done {
+                Done::Posted {
+                    place,
+                    message_id: Some(id),
+                } => self.posted.push((*place, *id)),
+                Done::Twin {
+                    place: Some(place),
+                    delivery: Some(Ok(Outcome::Sent(message))),
+                    ..
+                } => {
+                    self.posted.push((*place, message.message_id));
+                }
+                _ => {}
+            }
+            self.slots.on_done(done);
+        }
+        self.slots.done_rx = Some(rx);
+    }
+}
+
+/// Fill through normal admission, not by writing the counters. The only
+/// physical request so far is B's first private post.
+async fn full_private(dir: &TempDir) -> Bench {
+    let mut b = Bench::new(dir, private_owner());
+    for i in 0..MAX_QUEUED_MESSAGES {
+        b.slots.on_hook(&stop(B, Some(&format!("control {i}"))));
+    }
+    b.settle().await;
+    assert_eq!(b.slots.queued_messages, MAX_QUEUED_MESSAGES);
+    assert_eq!(b.calls().len(), 1);
+    assert_eq!(b.sends("control 0"), [Place::topic(private_owner(), 701)]);
+    assert!(b.posted.is_empty());
+    b
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_private_queue_still_allows_interactive_forum_prompts() {
+    let dir = TempDir::new("delivery-full");
+    let mut b = full_private(&dir).await;
+    let _agent = connect_typing(&mut b.slots, 1);
+    b.slots.on_agent(permission(1, "abcde", "test"));
+    b.slots.send_prompts();
+    b.settle().await;
+    for place in [group_topic(), b_200()] {
+        assert!(b.calls().iter().any(|op| op.posts() == Some(place)
+            && matches!(
+                op,
+                Op::Send {
+                    permission: true,
+                    reply_markup: Some(_),
+                    ..
+                }
+            )));
+        assert!(b.posted.iter().any(|&(p, _)| p == place));
+    }
+    assert_eq!(b.calls().len(), 3);
+    b.transport.release.notify_one();
+    b.settle().await;
+    assert_eq!(b.slots.queued_messages, 0);
+    let controls: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter_map(|op| match op {
+            Op::Send {
+                text,
+                permission: false,
+                ..
+            } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        controls,
+        (0..MAX_QUEUED_MESSAGES)
+            .map(|i| format!("control {i}"))
+            .collect::<Vec<_>>()
+    );
+}
+
+async fn status_refresh(hold: Chat) {
+    let dir = TempDir::new("delivery-status");
+    let mut b = Bench::new(&dir, hold);
+    let _agent = connect_typing(&mut b.slots, 1);
+    b.slots.options.status_every = Some(Duration::from_secs(1));
+    b.slots.pump_status();
+    b.settle().await;
+    let first = b
+        .calls()
+        .into_iter()
+        .find_map(|op| match op {
+            Op::Send {
+                chat: Chat::GROUP,
+                text,
+                reply_markup: Some(_),
+                permission: false,
+                thread_id: Some(100),
+                ..
+            } => Some(text),
+            _ => None,
+        })
+        .expect("first forum status");
+    let &(_, id) = b.posted.iter().find(|(p, _)| *p == group_topic()).unwrap();
+    assert!(b.transport.entered.load(Ordering::SeqCst));
+    b.slots
+        .on_hook(&hook(A, HookEvent::UserPromptSubmit { prompt_id: None }));
+    let next = b.slots.status_view(SlotId(0), A, Instant::now()).0;
+    assert_ne!(first, next);
+    b.slots.pump_status();
+    b.settle().await;
+    assert!(b.calls().iter().any(|op| matches!(op,
+        Op::Edit { chat: Chat::GROUP, message_id, text, .. } if *message_id == id && text == &next)),
+        "the delivered forum status must refresh before release");
+    b.transport.release.notify_one();
+    b.settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_status_and_refresh_reach_the_main_forum_while_another_forum_waits() {
+    status_refresh(group_b()).await;
+}
+
+/// A read is answered only if the actor asks for it. The same source can
+/// run with a held primary or a held mirror; no synthetic read completions
+/// past a barrier. One initial rolling send, or a separator before any read.
+#[derive(Clone, Copy)]
+enum Barrier {
+    Rolling,
+    Separator,
+    Waiting,
+}
+
+async fn stream_progress(held: Place, barrier: Barrier) {
+    use crate::wire::StreamItem;
+    let dir = TempDir::new("delivery-stream");
+    let mut b = Bench::new(&dir, held.chat);
+    let mut agent = connect_typing(&mut b.slots, 1);
+    b.slots.conns.get_mut(&1).unwrap().reads = true;
+    let mut lines = Vec::new();
+    match barrier {
+        Barrier::Rolling => {
+            b.slots.options.status_every = Some(Duration::from_secs(60));
+            for (end, text) in [(1, "opening"), (2, "continuation")] {
+                lines.push(StreamLine {
+                    end,
+                    items: vec![StreamItem::Note { text: text.into() }],
+                });
+            }
+        }
+        Barrier::Separator => {
+            for place in [private_700(), group_topic(), b_200()] {
+                let slot = SlotId(0);
+                b.slots.registry.slots[0]
+                    .view_mut(place.chat)
+                    .unwrap()
+                    .pending_separator = Some("separator".into());
+                let job = b.slots.registry.separator_job(slot, place.chat).unwrap();
+                let op = topic_op(&job);
+                b.slots.hand_off(Work::Topic(job), op);
+            }
+            b.settle().await;
+            assert_eq!(b.sends("separator").len(), 3);
+            assert!(b.posted.iter().any(|&(p, _)| p == group_topic()));
+            lines.extend(turn_lines("after separator", 1, 2));
+        }
+        Barrier::Waiting => {
+            for n in 0..stream::MAX_WAITING + 2 {
+                let from = 2 * n as u64;
+                lines.extend(turn_lines(&format!("turn {n}"), from + 1, from + 2));
+            }
+        }
+    }
+    for _ in 0..=lines.len() {
+        b.slots.pump_streams();
+        let Ok(HubMsg::TranscriptRead {
+            session_id,
+            from: Some(from),
+            ..
+        }) = agent.try_recv()
+        else {
+            break;
+        };
+        assert_eq!(session_id, A);
+        // Stay within the real agent's page limit. In particular Waiting
+        // must cross the cap via several actual read requests.
+        let rest: Vec<_> = lines
+            .iter()
+            .filter(|l| l.end > from)
+            .take(crate::tail::MAX_CHUNK_LINES)
+            .cloned()
+            .collect();
+        if rest.is_empty() {
+            break;
+        }
+        let more = rest.last().unwrap().end < lines.last().unwrap().end;
+        let mut chunk = stream_chunk(A, from, rest);
+        if let AgentEvent::Message {
+            msg: AgentMsg::TranscriptChunk { more: flag, .. },
+            ..
+        } = &mut chunk
+        {
+            *flag = more;
+        }
+        b.slots.on_agent(chunk);
+        b.settle().await;
+    }
+    assert!(b.transport.entered.load(Ordering::SeqCst));
+    assert_eq!(
+        b.calls()
+            .iter()
+            .filter(|op| op.chat() == Some(held.chat))
+            .count(),
+        1
+    );
+    let mut group = Vec::new();
+    for op in b.calls() {
+        if let Op::Stream {
+            chat: Chat::GROUP,
+            thread_id,
+            text,
+            ..
+        } = op
+        {
+            assert_eq!(thread_id, 100);
+            group.push(text);
+        }
+    }
+    match barrier {
+        Barrier::Rolling => {
+            assert_eq!(group.first().map(String::as_str), Some("opening"));
+            assert!(
+                group.iter().any(|s| s.contains("continuation")),
+                "rolling continuation missing"
+            );
+        }
+        Barrier::Separator => assert_eq!(group, ["> after separator"]),
+        Barrier::Waiting => {
+            let expected: Vec<_> = (0..stream::MAX_WAITING + 2)
+                .map(|n| format!("> turn {n}"))
+                .collect();
+            assert_eq!(group.join("\n").lines().count(), expected.len());
+            assert_eq!(group.join("\n"), expected.join("\n"));
+        }
+    }
+    b.transport.release.notify_one();
+    b.settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_secondary_forum_does_not_stop_the_main_forum_stream() {
+    for barrier in [Barrier::Rolling, Barrier::Separator, Barrier::Waiting] {
+        stream_progress(b_200(), barrier).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn parallel_topics_and_an_unshared_second_dm_keep_their_own_addresses() {
+    let dir = TempDir::new("delivery-parallel");
+    let mut b = Bench::new(&dir, private_owner());
+    let parallel = [Place::topic(Chat::GROUP, 101), Place::topic(group_b(), 201)];
+    for place in parallel {
+        Bench::published(&mut b.slots.registry, SlotId(1), place);
+    }
+    // Seed one more owner before its session starts. Intentionally reuse
+    // the first private thread number in a different physical chat.
+    let second = PrivateChat::of_user(8);
+    b.slots.options.owners.as_mut().unwrap().first = second;
+    b.slots.on_hook(&start(C, 12));
+    let control = Place::topic(Chat::Private(second), 700);
+    Bench::published(&mut b.slots.registry, SlotId(2), control);
+    assert!(b.slots.registry.mirrors(SlotId(2)).is_empty());
+    b.slots.on_hook(&stop(A, Some("first")));
+    b.settle().await;
+    assert!(b.transport.entered.load(Ordering::SeqCst));
+    b.slots.on_hook(&stop(B, Some("parallel")));
+    b.slots.on_hook(&stop(C, Some("unshared")));
+    b.settle().await;
+    let attempts = b.sends("parallel");
+    assert_eq!(attempts.len(), 2);
+    for place in parallel {
+        assert!(attempts.contains(&place));
+        assert!(b.posted.iter().any(|&(p, _)| p == place));
+    }
+    assert_eq!(b.sends("unshared"), [control]);
+    assert!(b.posted.iter().any(|&(p, _)| p == control));
+    b.transport.release.notify_one();
+    b.settle().await;
+    assert_eq!(b.sends("unshared"), [control]);
+    assert_eq!(
+        b.sends("parallel").last(),
+        Some(&Place::topic(private_owner(), 701))
+    );
+    assert_eq!(b.posted.len(), 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_published_copies_land_while_one_request_is_open() {
+    for held in [private_700(), group_topic(), b_200()] {
+        let dir = TempDir::new("delivery-open");
+        let mut b = Bench::new(&dir, held.chat);
+        b.slots.on_hook(&stop(A, Some("shared")));
+        b.settle().await;
+        assert!(b.transport.entered.load(Ordering::SeqCst));
+        let expected = [private_700(), group_topic(), b_200()];
+        let attempts = b.sends("shared");
+        assert_eq!(attempts.len(), expected.len());
+        assert_eq!(b.posted.len(), 2);
+        for place in expected {
+            assert!(attempts.contains(&place));
+            assert_eq!(
+                b.posted.iter().any(|&(p, id)| p == place && id != 0),
+                place != held
+            );
+        }
+        b.slots.on_hook(&stop(B, Some("private control")));
+        b.settle().await;
+        assert_eq!(
+            b.sends("private control").len(),
+            usize::from(!held.chat.is_private())
+        );
+        b.transport.release.notify_one();
+        b.settle().await;
+        assert_eq!(
+            b.sends("private control"),
+            [Place::topic(private_owner(), 701)]
+        );
+        assert_eq!(b.sends("shared"), attempts);
+        assert_eq!(b.posted.len(), 4);
+        assert_eq!(b.slots.queued_messages, 0);
+        assert!(b.slots.twin_posts.values().all(|count| *count == 0));
+    }
+}

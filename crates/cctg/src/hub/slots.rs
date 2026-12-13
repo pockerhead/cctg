@@ -18852,6 +18852,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 
 #[cfg(test)]
 mod tests {
+    mod delivery_isolation;
     mod unread_actor;
 
     use std::collections::HashSet;
