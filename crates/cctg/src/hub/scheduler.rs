@@ -788,7 +788,7 @@ fn is_bad_markup(error: &ApiError) -> bool {
 /// without the method) or a 400. The list of `RICH_MESSAGE_*` refusals is not
 /// closed, so any 400 falls back but an error of the target itself: HTML
 /// would get the same one, and the slots read those as they are.
-fn is_rich_refusal(error: &ApiError) -> bool {
+pub(super) fn is_rich_refusal(error: &ApiError) -> bool {
     const TARGET: [&str; 8] = [
         "message is not modified",
         "message to edit not found",
@@ -1250,15 +1250,53 @@ impl Drop for Permit {
 
 /// One-way fence. Re-publishing the same thread cannot revive old work.
 #[derive(Clone, Default)]
-pub(super) struct Fence(Arc<std::sync::atomic::AtomicBool>);
+pub(super) struct Fence {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    // Only admitted answers distinguish a cancelled queued operation from
+    // a lost completion after the physical attempt began.
+    attempted: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+tokio::task_local! {
+    // A Transport may wrap BotApi. Scope the fence to this single future,
+    // including the async fsync inside Gate::admit, never to the worker.
+    pub(super) static ATTEMPT_FENCE: Fence;
+}
 
 impl Fence {
+    // The actor journals every physical answer part, including rich fallback.
+    pub(super) fn answer() -> Self {
+        Self {
+            attempted: Some(Default::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn tracked(&self) -> bool {
+        self.attempted.is_some()
+    }
+
+    pub(super) fn mark_attempt(&self, started: bool) {
+        if let Some(flag) = &self.attempted {
+            flag.store(started, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(super) fn cancelled_unsent(&self) -> bool {
+        self.cancelled()
+            && self
+                .attempted
+                .as_ref()
+                .is_some_and(|flag| !flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     pub(super) fn cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(super) fn cancel(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2241,6 +2279,7 @@ impl<T: Transport> Scheduler<T> {
                     },
                 }
             };
+            let request = ATTEMPT_FENCE.scope(job.reply.fence.clone(), request);
             tokio::pin!(request);
             loop {
                 tokio::select! {
@@ -2262,9 +2301,23 @@ impl<T: Transport> Scheduler<T> {
         if !matches!(&result, Err(ApiError::Http(error)) if error.is_builder()) {
             self.debit_class(&job.op, lane, started);
         }
+        if matches!(
+            &result,
+            Err(ApiError::RetryAfter(_)
+                | ApiError::Telegram {
+                    code: 400..=499,
+                    ..
+                })
+        ) {
+            job.reply.fence.mark_attempt(false);
+        }
         if job.reply.fence.cancelled() && result.is_err() {
             // No fallback, retry or topic invalidation for a withdrawn
-            // view. The Gate already recorded any Telegram pause.
+            // view. The Gate already recorded any Telegram pause. A real
+            // error after transmission must not look like queue cancellation.
+            if job.reply.fence.tracked() {
+                job.reply.send(result);
+            }
             return;
         }
         if matches!(&result, Err(ApiError::Telegram { code: 400, description }) if description.to_ascii_lowercase().contains("message to be replied not found"))
@@ -2307,6 +2360,11 @@ impl<T: Transport> Scheduler<T> {
             return;
         }
         if matches!(&result, Err(error) if is_rich_refusal(error)) && drop_rich(&mut job.op) {
+            if job.reply.fence.tracked() {
+                // No invisible Rich::before jobs for a journalled answer.
+                job.reply.send(result);
+                return;
+            }
             // Once: the next pass lays it out as today's messages.
             warn!("telegram did not take a rich message; sending it as today's messages");
             match &job.op {

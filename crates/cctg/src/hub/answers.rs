@@ -234,6 +234,8 @@ pub enum Outcome {
     Confirmed,
     /// Positive evidence that Telegram did not accept the part.
     NotSent,
+    /// A definitive rich refusal, before any HTML part went out.
+    Fallback(u8),
     Unknown,
 }
 
@@ -242,27 +244,25 @@ struct Body {
     _lease: Lease,
 }
 
-/// A single hand-off to the existing turn pipeline, not a second sender.
-/// Until independent dispatch each view gets one logical bundle (possibly
-/// several Telegram operations). A crash cannot safely replay any of them.
-pub struct StopBundle {
-    pub parts: Vec<Part>,
-    body: Arc<Body>,
-}
-
-impl StopBundle {
-    pub fn text(&self) -> &str {
-        &self.body.text
-    }
-}
-
 pub struct Dispatch {
     pub part: Part,
     body: Arc<Body>,
     _dispatch: Lease,
 }
 
+struct FileBody(Arc<Body>);
+
+impl AsRef<[u8]> for FileBody {
+    fn as_ref(&self) -> &[u8] {
+        self.0.text.as_bytes()
+    }
+}
+
 impl Dispatch {
+    pub fn file(&self) -> bytes::Bytes {
+        bytes::Bytes::from_owner(FileBody(self.body.clone()))
+    }
+
     pub fn text(&self) -> &str {
         &self.body.text
     }
@@ -369,44 +369,9 @@ impl Store {
         retention: Retention,
         targets: &[Target],
     ) -> Result<Ack, Error> {
-        let result = self.insert(&mut permit, binding, text, retention, targets, false);
+        let result = self.insert(&mut permit, binding, text, retention, targets);
         permit.result = result;
         result
-    }
-
-    /// Neither hook nor agent supplies clearance to write arbitrary assistant text.
-    /// Reserve RAM and commit the dedup key and in-flight markers in the SAME
-    /// write: there is no fallible second start between acceptance and handoff.
-    pub fn admit_handoff(
-        &mut self,
-        mut permit: Permit,
-        binding: Binding,
-        text: String,
-        targets: &[Target],
-    ) -> Result<Option<StopBundle>, Error> {
-        if permit.key.is_reply() != binding.conn.is_some() || targets.iter().any(|t| t.parts != 1) {
-            return Err(Error::Invalid);
-        }
-        let result = self.insert(&mut permit, binding, text, Retention::Memory, targets, true);
-        permit.result = result;
-        if result? == Ack::Duplicate {
-            return Ok(None);
-        }
-        let entry = self.entries.last().expect("inserted answer");
-        Ok(Some(StopBundle {
-            body: entry.memory.clone().expect("RAM-only answer"),
-            parts: entry
-                .pending
-                .copies
-                .iter()
-                .map(|copy| Part {
-                    key: permit.key,
-                    target: copy.target,
-                    index: 0,
-                    attempt: copy.attempt,
-                })
-                .collect(),
-        }))
     }
 
     fn insert(
@@ -416,7 +381,6 @@ impl Store {
         text: String,
         retention: Retention,
         targets: &[Target],
-        handoff: bool,
     ) -> Result<Ack, Error> {
         permit.check(&self.pool, binding, text.capacity())?;
         if text.trim().is_empty() {
@@ -445,12 +409,8 @@ impl Store {
                 .map(|&target| CopyState {
                     target,
                     confirmed: 0,
-                    state: if handoff {
-                        State::InFlight
-                    } else {
-                        State::Ready
-                    },
-                    attempt: u64::from(handoff),
+                    state: State::Ready,
+                    attempt: 0,
                 })
                 .collect(),
         };
@@ -582,6 +542,14 @@ impl Store {
                 }
             }
             Outcome::NotSent => State::Ready,
+            Outcome::Fallback(parts) => {
+                if !copy.target.rich || copy.confirmed != 0 || parts == 0 {
+                    return Err(Error::Invalid);
+                }
+                copy.target.rich = false;
+                copy.target.parts = parts;
+                State::Ready
+            }
             Outcome::Unknown => State::Unknown,
         };
         self.replace(i, pending, &self.read_body(i)?)

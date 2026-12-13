@@ -405,7 +405,13 @@ impl Gate {
     ) -> Result<Attempt, ApiError> {
         let mut state = self.state();
         let now = Instant::now();
-        if expires.is_some_and(|end| now >= end) {
+        // The view may have been withdrawn while its chat-gap reservation
+        // was on disk. Check before both debit and HTTP, including retries.
+        if super::scheduler::ATTEMPT_FENCE
+            .try_with(|f| f.cancelled())
+            .unwrap_or(false)
+            || expires.is_some_and(|end| now >= end)
+        {
             return Err(ApiError::Deferred(now + REVISIT));
         }
         let ready = state.ready(self.bot, chat, now, check);
@@ -454,6 +460,7 @@ impl Gate {
             .or_default();
         count.attempts = count.attempts.saturating_add(1);
         count.depth = attempt.depth;
+        let _ = super::scheduler::ATTEMPT_FENCE.try_with(|f| f.mark_attempt(true));
         Ok(attempt)
     }
 

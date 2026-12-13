@@ -1,12 +1,13 @@
-//! Stop and Reply acceptance is separate from delivery. One bounded writer, one result
-//! per event. Until independent dispatch lands, observe the existing turn
-//! pipeline's primary and twin completions; never submit a second copy.
+//! One blocking writer for admission and per-destination transitions. The
+//! actor owns routing and ordering, never a second copy of the input text.
+mod parts;
 use super::*;
 use crate::hub::answers::{
-    self, Binding, Key, Part, StopBundle, Store, Target,
-    pool::{Admission, Lane, Lease, Permit, Pool},
+    self, Ack, Binding, Key, Part, Store, Target,
+    pool::{Admission, Permit, Pool},
 };
 use crate::hub::ingress::{HookInput, StopAck};
+use parts::Copy;
 
 use crate::hub::ingress::replies::{Grant, Port, ReplyAck, ReplyInput, Request};
 
@@ -20,16 +21,23 @@ struct Proposal {
     source: Source,
     binding: Binding,
     place: Place,
-    count: usize,
-    leases: Vec<Lease>,
+    key: Key,
 }
 
 enum Write {
     Admit(Box<Proposal>, Permit, String, Vec<Target>),
-    Finish(Vec<(Part, answers::Outcome)>),
+    Start(Key, Target),
+    Finish(Part, answers::Outcome),
+    Cancel(Key, Target),
 }
 
-pub(super) struct Written(Box<Proposal>, Result<Option<StopBundle>, answers::Error>);
+enum Report {
+    Admitted(Box<Proposal>, Result<Ack, answers::Error>),
+    Started(Key, Target, Result<answers::Dispatch, answers::Error>),
+    Finished(Part, answers::Outcome, Result<(), answers::Error>),
+}
+
+pub(super) struct Written(Box<Report>);
 
 impl std::fmt::Debug for Written {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -39,104 +47,41 @@ impl std::fmt::Debug for Written {
 
 fn writer(mut store: Store, mut rx: mpsc::Receiver<Write>, done: mpsc::UnboundedSender<Done>) {
     while let Some(write) = rx.blocking_recv() {
-        match write {
+        let report = match write {
             Write::Admit(proposal, permit, text, targets) => {
-                let result = store.admit_handoff(permit, proposal.binding, text, &targets);
-                let _ = done.send(Done::StopWritten(Written(proposal, result)));
+                // No producer clears arbitrary assistant text for disk.
+                let result = store.admit(
+                    permit,
+                    proposal.binding,
+                    text,
+                    answers::Retention::Memory,
+                    &targets,
+                );
+                Report::Admitted(proposal, result)
             }
-            Write::Finish(outcomes) => {
-                for (part, outcome) in outcomes {
-                    if store.finish(part, outcome).is_err() {
-                        warn!("cannot persist answer completion; answer remains fenced");
-                        break;
-                    }
+            Write::Start(key, target) => Report::Started(key, target, store.start(key, target)),
+            Write::Finish(part, outcome) => {
+                Report::Finished(part, outcome, store.finish(part, outcome))
+            }
+            Write::Cancel(key, target) => {
+                if store.cancel(key, target).is_err() {
+                    warn!("cannot persist withdrawal; answer remains fenced");
                 }
+                continue;
             }
-        }
+        };
+        let _ = done.send(Done::StopWritten(Written(Box::new(report))));
     }
-}
-
-struct Receipt {
-    parts: Vec<Part>,
-    // Each legacy operation is either the primary dispatch or a mirror id.
-    pending: HashMap<(bool, u64), Place>,
-    confirmed: HashMap<Place, usize>,
-    expected: usize,
-    _leases: Vec<Lease>,
 }
 
 pub(super) struct Stops {
     pool: Pool,
     writes: mpsc::Sender<Write>,
     pub(super) worker: JoinHandle<()>,
-    receipts: HashMap<Key, Receipt>,
-    sending: Option<Key>,
+    copies: VecDeque<Copy>,
     writing: usize,
     grants: HashMap<u64, (Binding, Instant, Port)>,
     topics: Vec<(Binding, Chat, Instant, HookInput)>,
-}
-
-impl Stops {
-    pub(super) fn allows(&self, place: Place) -> bool {
-        self.sending.is_none_or(|key| {
-            self.receipts
-                .get(&key)
-                .is_some_and(|r| r.parts.iter().any(|p| p.target.place == place))
-        })
-    }
-
-    pub(super) fn track(&mut self, twin: bool, id: u64, place: Place) {
-        if let Some(receipt) = self.sending.and_then(|key| self.receipts.get_mut(&key)) {
-            receipt.pending.insert((twin, id), place);
-        }
-    }
-
-    pub(super) fn answered(&mut self, twin: bool, id: u64, sent: bool) {
-        let Some((&key, receipt)) = self
-            .receipts
-            .iter_mut()
-            .find(|(_, r)| r.pending.contains_key(&(twin, id)))
-        else {
-            return;
-        };
-        let place = receipt.pending.remove(&(twin, id)).expect("tracked send");
-        if sent {
-            *receipt.confirmed.entry(place).or_default() += 1;
-        }
-        self.settle(key);
-    }
-
-    fn settle(&mut self, key: Key) {
-        if !self
-            .receipts
-            .get(&key)
-            .is_some_and(|r| r.pending.is_empty())
-        {
-            return;
-        }
-        let receipt = self.receipts.remove(&key).expect("settled receipt");
-        let outcomes = receipt
-            .parts
-            .into_iter()
-            .map(|part| {
-                let confirmed =
-                    receipt.confirmed.get(&part.target.place) == Some(&receipt.expected);
-                (
-                    part,
-                    if confirmed {
-                        answers::Outcome::Confirmed
-                    } else {
-                        answers::Outcome::Unknown
-                    },
-                )
-            })
-            .collect();
-        // At most one command per held answer. The RAM cap is half the
-        // channel bound; producers cannot consume the completion reserve.
-        if self.writes.try_send(Write::Finish(outcomes)).is_err() {
-            warn!("Answer writer unavailable; answer remains fenced");
-        }
-    }
 }
 
 impl Slots {
@@ -149,8 +94,7 @@ impl Slots {
             pool: pool.clone(),
             writes,
             worker,
-            receipts: HashMap::new(),
-            sending: None,
+            copies: VecDeque::new(),
             writing: 0,
             grants: HashMap::new(),
             topics: Vec::new(),
@@ -259,41 +203,22 @@ impl Slots {
         let origin = prompt_id
             .as_deref()
             .and_then(|id| self.origins.get(session)?.peek(id));
-        let targets: Vec<_> = std::iter::once(place)
-            .chain(
-                self.primary_mirrors(place)
-                    .into_iter()
-                    .filter(|_| !new_topic),
-            )
-            .map(|at| Target {
-                place: at,
-                generation: 0,
-                parts: 1,
-                rich: self.rich_in(at),
-                reply_to: origin.filter(|o| o.place == at).map(|o| o.id),
-            })
-            .collect();
-        let count = text_ops(
-            place,
-            session,
-            text,
-            TextKind::Answer(origin),
-            self.rich_anywhere(place),
-        )
-        .len();
+        let targets = self.answer_targets(place, text, origin, new_topic);
         let text = std::mem::take(text);
         post.event = HookEvent::Stop {
             prompt_id: prompt_id.take(),
             last_assistant_message: None,
         };
+        let session_name = short(session).to_owned();
         let source = Source::Stop(Box::new(post), ack);
-        self.offer_answer(source, binding, permit, text, targets, count);
+        self.offer_answer(source, binding, permit, text, targets, session_name);
     }
 
     pub(super) fn reply_deadline(&self, deadline: Instant) -> Instant {
         let Some(stops) = &self.stops else {
             return deadline;
         };
+        let deadline = stops.retry_deadline(deadline);
         stops
             .grants
             .values()
@@ -391,31 +316,14 @@ impl Slots {
             }
         };
         self.finish_origin_read(session);
-        let targets = std::iter::once(place)
-            .chain(self.primary_mirrors(place))
-            .map(|at| Target {
-                place: at,
-                generation: 0,
-                parts: 1,
-                rich: self.rich_in(at),
-                reply_to: None,
-            })
-            .collect();
-        let count = text_ops(
-            place,
-            session,
-            &text,
-            TextKind::Reply(None),
-            self.rich_anywhere(place),
-        )
-        .len();
+        let targets = self.answer_targets(place, &text, None, false);
         self.offer_answer(
             Source::Reply(key, ack),
             binding,
             permit,
             text,
             targets,
-            count,
+            short(session).to_owned(),
         );
     }
 
@@ -426,157 +334,114 @@ impl Slots {
         permit: Permit,
         text: String,
         targets: Vec<Target>,
-        count: usize,
+        session_name: String,
     ) {
-        let Some(stops) = &self.stops else { return };
-        let place = targets[0].place;
-        // Reserve the legacy primary queue across the write; refuse the
-        // whole answer before committing if any reservation fails.
-        if count == 0 || self.queued_for(Some(place.chat)) + count > MAX_QUEUED_MESSAGES {
+        let Some(place) = targets.first().map(|t| t.place) else {
+            return;
+        };
+        // If no destination can take even the first part, refuse BEFORE
+        // committing. A single saturated queue never vetoes the other views.
+        if !targets.iter().any(|t| self.answer_room(t.place)) {
             return;
         }
-        let mut leases = Vec::new();
-        for target in &targets {
-            for _ in 0..count {
-                let Ok(lease) = stops.pool.charge(Lane::Delivery(target.place.chat), 256) else {
-                    return;
-                };
-                leases.push(lease);
-            }
-        }
-        let proposal = Box::new(Proposal {
-            source,
-            binding,
-            place,
-            count,
-            leases,
-        });
-        if stops
-            .writes
-            .try_send(Write::Admit(proposal, permit, text, targets))
-            .is_ok()
-        {
-            self.stops.as_mut().expect("enabled").writing += 1;
-            self.count_queued(Some(place.chat), count);
-        }
-    }
-
-    pub(super) fn stop_written(&mut self, Written(proposal, result): Written) {
-        self.stops.as_mut().expect("enabled").writing -= 1;
-        let Proposal {
-            source,
-            binding,
-            place,
-            count,
-            leases,
-        } = *proposal;
-        self.uncount_queued(Some(place.chat), count);
-        let bundle = match result {
-            Err(error) => {
-                warn!(?error, "answer admission refused");
-                return;
-            }
-            Ok(None) => {
-                if let Source::Stop(_, ack) = source {
-                    ack.complete(true);
-                }
-                return;
-            }
-            Ok(Some(bundle)) => bundle,
-        };
         let key = match &source {
             Source::Stop(post, _) => Key::stop(&post.event_id),
             Source::Reply(key, _) => *key,
         };
         let Some(stops) = &mut self.stops else { return };
-        let text = bundle.text();
-        stops.receipts.insert(
+        let proposal = Box::new(Proposal {
+            source,
+            binding,
+            place,
             key,
-            Receipt {
-                parts: bundle.parts.clone(),
-                pending: HashMap::new(),
-                confirmed: HashMap::new(),
-                expected: count,
-                _leases: leases,
-            },
-        );
+        });
+        let copies: Vec<_> = targets
+            .iter()
+            .map(|&target| Copy::held(key, target, binding.slot, &session_name))
+            .collect();
+        if stops
+            .writes
+            .try_send(Write::Admit(proposal, permit, text, targets))
+            .is_ok()
+        {
+            stops.writing += 1;
+            // Register before the writer answers: unshare can race the fsync.
+            stops.copies.extend(copies);
+        }
+    }
+
+    pub(super) fn stop_written(&mut self, Written(report): Written) {
+        let (proposal, result) = match *report {
+            Report::Admitted(proposal, result) => (proposal, result),
+            Report::Started(key, target, result) => {
+                return self.answer_started(key, target, result);
+            }
+            Report::Finished(part, outcome, result) => {
+                return self.answer_finished(part, outcome, result);
+            }
+        };
+        let stops = self.stops.as_mut().expect("enabled");
+        stops.writing -= 1;
+        let Proposal {
+            source,
+            binding,
+            place,
+            key,
+        } = *proposal;
+        if !matches!(result, Ok(Ack::Stored)) {
+            stops.copies.retain(|c| c.key != key || c.committed);
+            match result {
+                Ok(Ack::Duplicate) => {
+                    if let Source::Stop(_, ack) = source {
+                        ack.complete(true);
+                    }
+                }
+                Err(error) => warn!(?error, "answer admission refused"),
+                _ => unreachable!(),
+            }
+            return;
+        }
+        for copy in stops.copies.iter_mut().filter(|c| c.key == key) {
+            copy.committed = true;
+        }
         match source {
             Source::Stop(post, ack) => {
-                if self.stop_binding(&post.session_id) == Some(binding)
-                    && self.registry.place(binding.slot) == Some(place)
-                {
-                    // The post no longer carries a body: no second enqueue.
+                if self.stop_binding(&post.session_id) == Some(binding) {
                     self.on_hook(&post);
                     if let HookEvent::Stop { prompt_id, .. } = &post.event {
-                        self.on_turn_answer(
-                            &post.session_id,
-                            text,
-                            prompt_id.as_deref(),
-                            Some(key),
-                        );
+                        // Only the key traverses the origin/turn/separator holds.
+                        self.on_turn_answer(&post.session_id, "", prompt_id.as_deref(), Some(key));
                     }
                 } else {
-                    self.end_stop_send(Some(key));
+                    // A committed answer still belongs to the old slot, never
+                    // to whatever session or new publication is current now.
+                    self.release_answer(key, None, None);
                 }
                 ack.complete(true);
             }
             Source::Reply(_, ack) => {
-                // The old link may already be gone. A committed body belongs
-                // to that run, not to whichever agent subsequently connects.
-                let session = self
+                if let Some(session) = self
                     .registry
                     .slot(binding.slot)
-                    .and_then(|s| s.current_session.clone());
-                if let Some(session) = session
-                    && let Some(mut current) = self.stop_binding(&session)
-                    && {
+                    .and_then(|s| s.current_session.clone())
+                    && self.stop_binding(&session).is_some_and(|mut current| {
                         current.conn = binding.conn;
                         current == binding
-                    }
-                    && self.registry.place(binding.slot) == Some(place)
+                    })
+                    && self.behind_drain(binding.slot, Instant::now())
                 {
-                    let kind = TextKind::Reply(Some(key));
-                    if self.behind_drain(binding.slot, Instant::now()) {
-                        self.hold_after_separator(binding.slot, place, &session, text, kind);
-                    } else {
-                        self.send_text(place, &session, text, kind);
-                    }
+                    self.hold_after_separator(
+                        binding.slot,
+                        place,
+                        &session,
+                        "",
+                        TextKind::Reply(Some(key)),
+                    );
                 } else {
-                    self.end_stop_send(Some(key));
+                    self.release_answer(key, None, None);
                 }
                 ack.accepted();
             }
-        }
-    }
-
-    pub(super) fn begin_stop_send(&mut self, key: Option<Key>, place: Place, count: usize) -> bool {
-        let Some(key) = key else { return true };
-        let Some(stops) = &mut self.stops else {
-            return false;
-        };
-        let Some(receipt) = stops.receipts.get_mut(&key) else {
-            return false;
-        };
-        if !receipt.pending.is_empty() {
-            return false;
-        }
-        if receipt
-            .parts
-            .first()
-            .is_none_or(|p| p.target.place != place)
-        {
-            stops.settle(key);
-            return false;
-        }
-        receipt.expected = count;
-        stops.sending = Some(key);
-        true
-    }
-
-    pub(super) fn end_stop_send(&mut self, key: Option<Key>) {
-        if let (Some(key), Some(stops)) = (key, &mut self.stops) {
-            stops.sending = None;
-            stops.settle(key);
         }
     }
 }

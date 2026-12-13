@@ -20,6 +20,9 @@ pub(super) struct Dispatch {
     tx: mpsc::Sender<Request>,
     done: mpsc::UnboundedSender<Done>,
     active: HashMap<u64, Active>,
+    // The writer can take several round trips for one answer. A later
+    // separator or stream post must not slip between its parts.
+    barriers: tokio::sync::watch::Sender<HashMap<Place, u64>>,
     counts: HashMap<Option<Chat>, usize>,
     #[cfg(test)]
     pub(super) capture: Option<mpsc::UnboundedSender<(Work, Op)>>,
@@ -27,6 +30,7 @@ pub(super) struct Dispatch {
 
 struct Request {
     seq: u64,
+    order: u64,
     work: Work,
     op: Op,
     fence: Fence,
@@ -35,12 +39,14 @@ struct Request {
 impl Dispatch {
     pub(super) fn new(outbox: Outbox, done: mpsc::UnboundedSender<Done>) -> Self {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(dispatch_loop(outbox.clone(), rx, done.clone()));
+        let (barriers, order) = tokio::sync::watch::channel(HashMap::new());
+        tokio::spawn(dispatch_loop(outbox.clone(), rx, done.clone(), order));
         Self {
             outbox,
             tx,
             done,
             active: HashMap::new(),
+            barriers,
             counts: HashMap::new(),
             #[cfg(test)]
             capture: None,
@@ -53,15 +59,41 @@ impl Dispatch {
             && self.counts.get(&chat).copied().unwrap_or(0) < PER_CHAT - reserve
     }
 
+    pub(super) fn barrier(&self, place: Place, first: Option<u64>) {
+        self.barriers.send_modify(|map| match first {
+            Some(order) => {
+                map.insert(place, order);
+            }
+            None => {
+                map.remove(&place);
+            }
+        });
+    }
+
+    pub(super) fn push_answer(&mut self, seq: u64, order: u64, op: Op, fence: Fence) {
+        self.enqueue(seq, order, Work::Content, op.place(), op, fence);
+    }
+
     // Called only after checking room, on the one actor thread.
     pub(super) fn push(&mut self, seq: u64, work: Work, op: Op, place: Option<Place>) {
+        self.enqueue(seq, seq, work, place, op, Fence::default());
+    }
+
+    fn enqueue(
+        &mut self,
+        seq: u64,
+        order: u64,
+        work: Work,
+        place: Option<Place>,
+        op: Op,
+        fence: Fence,
+    ) {
         #[cfg(test)]
         if let Some(capture) = &self.capture {
             let _ = capture.send((work, op));
             return;
         }
         let chat = op.chat();
-        let fence = Fence::default();
         self.active.insert(
             seq,
             Active {
@@ -74,6 +106,7 @@ impl Dispatch {
         // Channel capacity is covered by active; only shutdown can fail.
         if let Err(error) = self.tx.try_send(Request {
             seq,
+            order,
             work,
             op,
             fence,
@@ -96,6 +129,15 @@ impl Dispatch {
             self.counts.remove(&active.chat);
         }
         true
+    }
+
+    pub(super) fn pause_answers(&self, chat: Chat) {
+        for active in self.active.values() {
+            if active.chat == Some(chat) && active.fence.tracked() {
+                active.fence.cancel();
+            }
+        }
+        self.outbox.invalidate();
     }
 
     pub(super) fn cancel(&self, chat: Chat, topic: Option<Place>) {
@@ -148,6 +190,7 @@ async fn dispatch_loop(
     outbox: Outbox,
     mut rx: mpsc::Receiver<Request>,
     done: mpsc::UnboundedSender<Done>,
+    mut barriers: tokio::sync::watch::Receiver<HashMap<Place, u64>>,
 ) {
     let mut capacity = outbox.capacity_changes();
     let mut waiting = VecDeque::<Request>::new();
@@ -160,6 +203,7 @@ async fn dispatch_loop(
                 None => open = false,
             },
             _ = capacity.changed(), if !waiting.is_empty() => {},
+            Ok(()) = barriers.changed(), if !waiting.is_empty() => {},
         }
         while let Ok(job) = rx.try_recv() {
             waiting.push_back(job);
@@ -170,6 +214,13 @@ async fn dispatch_loop(
             let chat = job.op.chat();
             if job.fence.cancelled() {
                 complete(&done, job.seq, job.work, job.op.posts(), chat, None);
+            } else if job.op.posts().is_some_and(|place| {
+                barriers
+                    .borrow()
+                    .get(&place)
+                    .is_some_and(|first| job.order > *first)
+            }) {
+                waiting.push_back(job);
             } else if !blocked.contains(&chat)
                 && let Some(permit) = outbox.try_reserve(chat)
             {

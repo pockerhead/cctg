@@ -7960,7 +7960,7 @@ impl Slots {
         }
         let origin = prompt.and_then(|id| self.origins.get_mut(session)?.take(id));
         if origin.is_none()
-            && !answer.trim().is_empty()
+            && (stop.is_some() || !answer.trim().is_empty())
             && self.stream_target(session).is_none()
             && let Some(prompt) = prompt
             && self.start_origin_read(session, prompt, answer, stop)
@@ -8112,7 +8112,7 @@ impl Slots {
     ) {
         // A streamed session's blank answer still takes its turn end.
         let streamed = self.stream_target(session).is_some();
-        if answer.trim().is_empty() && !streamed {
+        if stop.is_none() && answer.trim().is_empty() && !streamed {
             return;
         }
         let Some(slot) = self.current_slot(session) else {
@@ -8124,8 +8124,8 @@ impl Slots {
         };
         let ordinal = self.ordinal(slot);
         let Some(place) = self.registry.place(slot) else {
-            if stop.is_some() {
-                self.end_stop_send(stop);
+            if let Some(key) = stop {
+                self.release_answer(key, origin, None);
                 return;
             }
             if streamed
@@ -8180,7 +8180,7 @@ impl Slots {
             }
             return;
         }
-        if answer.trim().is_empty() {
+        if stop.is_none() && answer.trim().is_empty() {
             return;
         }
         if self.behind_drain(slot, Instant::now()) {
@@ -8216,7 +8216,7 @@ impl Slots {
             },
             None => held,
         };
-        if held.answer.trim().is_empty() {
+        if stop.is_none() && held.answer.trim().is_empty() {
             return;
         }
         if let Some(parts) = self.send_text(
@@ -8234,15 +8234,15 @@ impl Slots {
         if ops.is_empty() {
             return;
         }
-        if let Some(place) = ops[0].1.posts()
-            && !self.begin_stop_send(stop, place, ops.len())
-        {
-            // No dispatch means no future Done. Do not strand the barrier
-            // on a rewind or after a change of publication.
-            if let Some(live) = self.streams.get_mut(session) {
-                for (number, _) in ops {
-                    live.answered(number, true);
-                }
+        if let Some(key) = stop {
+            // Exactly one stream barrier, regardless of each view's layout.
+            let (number, op) = &ops[0];
+            if let Op::Send { origin, .. } = op {
+                self.release_answer(
+                    key,
+                    *origin,
+                    op.posts().map(|place| (session, *number, place)),
+                );
             }
             return;
         }
@@ -8258,7 +8258,6 @@ impl Slots {
                 op,
             );
         }
-        self.end_stop_send(stop);
         info!(session = short(session), parts, "turn answer queued");
     }
 
@@ -8546,8 +8545,14 @@ impl Slots {
         text: &str,
         kind: TextKind,
     ) {
-        let parts = text_ops(place, session, text, kind, self.rich_anywhere(place)).len();
-        if self.queued_for(Some(place.chat)) + parts > MAX_QUEUED_MESSAGES {
+        // The journal already holds an admitted body and its quota. The
+        // separator holds only the key, even when the primary queue is full.
+        let parts = if kind.stop().is_some() {
+            0
+        } else {
+            text_ops(place, session, text, kind, self.rich_anywhere(place)).len()
+        };
+        if parts != 0 && self.queued_for(Some(place.chat)) + parts > MAX_QUEUED_MESSAGES {
             if !self.overflow_warned {
                 self.overflow_warned = true;
                 warn!(
@@ -8590,7 +8595,9 @@ impl Slots {
             }
             self.uncount_queued(Some(held.chat), held.parts);
             if !current {
-                self.end_stop_send(held.kind.stop());
+                if let Some(key) = held.kind.stop() {
+                    self.release_answer(key, None, None);
+                }
                 debug!(
                     session = short(&held.session),
                     kind = held.kind.name(),
@@ -8599,7 +8606,9 @@ impl Slots {
                 continue;
             }
             let Some(place) = self.registry.place(held.slot) else {
-                self.end_stop_send(held.kind.stop());
+                if let Some(key) = held.kind.stop() {
+                    self.release_answer(key, None, None);
+                }
                 debug!(
                     session = short(&held.session),
                     "held text for a slot without a topic now; not sent"
@@ -9374,13 +9383,17 @@ impl Slots {
         text: &str,
         kind: TextKind,
     ) -> Option<usize> {
+        if let Some(key) = kind.stop() {
+            let origin = match kind {
+                TextKind::Admitted(origin, _) => origin,
+                _ => None,
+            };
+            self.release_answer(key, origin, None);
+            return Some(1);
+        }
         let ops = text_ops(place, session, text, kind, self.rich_anywhere(place));
         let parts = ops.len();
-        if !self.begin_stop_send(kind.stop(), place, parts) {
-            return None;
-        }
         let sent = self.queue_messages(|| Work::Content, false, ops);
-        self.end_stop_send(kind.stop());
         sent.then_some(parts)
     }
 
@@ -13950,9 +13963,6 @@ impl Slots {
             );
         }
         let mut twins = self.twin_calls(&work, &op);
-        if let Some(stops) = &self.stops {
-            twins.retain(|call| call.op.posts().is_none_or(|place| stops.allows(place)));
-        }
         if let Some(old) = again {
             let kept = self.mirror.kept_chats(old);
             twins.retain(|twin| twin.op.chat().is_none_or(|chat| !kept.contains(&chat)));
@@ -13982,9 +13992,6 @@ impl Slots {
         }
         let place = op.place();
         self.dispatch.push(seq, work, op, place);
-        if let (Some(stops), Some(place)) = (&mut self.stops, posts) {
-            stops.track(false, seq, place);
-        }
         if let Some(old) = again {
             self.mirror.carry(old, seq);
         }
@@ -14414,9 +14421,6 @@ impl Slots {
                 op => op.message().and_then(|key| self.mirror.place_of(key)),
             });
         self.dispatch.push(self.handed, work, call.op, place);
-        if let (Some(stops), Some(id), Some(place)) = (&mut self.stops, id, posts) {
-            stops.track(true, id, place);
-        }
         if let Some(place) = posts {
             *self.twin_posts.entry(place.chat).or_default() += 1;
             self.bottoms.entry(place).or_default().posting += 1;
@@ -14718,6 +14722,7 @@ impl Slots {
             ordinal = self.ordinal(slot),
             "forum topic is gone; creating a replacement"
         );
+        self.withdraw_answers(place.chat, Some(place));
         self.dispatch.cancel(place.chat, Some(place));
         self.registry.topic_invalid(slot, place.chat, thread_id);
     }
@@ -14732,6 +14737,7 @@ impl Slots {
         if !self.registry.closed.insert(private) {
             return;
         }
+        self.dispatch.pause_answers(chat);
         warn!("the bot may not write to a private chat; its views wait until its user writes");
         if self.closed_told.insert(private) {
             self.send_messages(vec![message_op(
@@ -15099,6 +15105,7 @@ impl Slots {
         // The topic said it is no longer updated: edits of the session's
         // blocks, prompts and Resume offers stay out of it (TASK-064).
         if let Some(topic) = topic {
+            self.withdraw_answers(topic.chat, Some(topic));
             self.dispatch.cancel(topic.chat, Some(topic));
             self.mirror.forget_topic(topic);
         }
@@ -15695,6 +15702,11 @@ impl Slots {
     ) {
         let ready = missing.is_empty();
         let change = self.registry.join_group(chat, title, ready, can_delete);
+        if ready {
+            self.restore_answers(Chat::Group(chat));
+        } else {
+            self.dispatch.pause_answers(Chat::Group(chat));
+        }
         self.publish_groups();
         let group = self.registry.group_number(chat);
         match change {
@@ -16176,6 +16188,8 @@ impl Slots {
         let member = self.registry.remove_member(key)?;
         let gone = member.chat;
         self.removed.insert(gone);
+        self.withdraw_answers(Chat::Private(gone), None);
+        self.dispatch.pause_answers(Chat::Private(gone));
         self.publish_members();
         self.remove_confirm.remove(&owner);
         self.remove_confirm.retain(|_, (armed, _)| *armed != key);
@@ -16696,6 +16710,8 @@ impl Slots {
                     ordinal = self.ordinal(slot),
                     "a cleaned topic came back but was deleted; creating a replacement"
                 );
+                self.withdraw_answers(place.chat, Some(place));
+                self.dispatch.cancel(place.chat, Some(place));
                 self.registry.topic_invalid(slot, place.chat, thread_id);
             }
             return;
@@ -17795,6 +17811,11 @@ impl Slots {
         match done {
             Done::Dispatched { seq, event } => {
                 if self.dispatch.finish(seq) {
+                    if let Done::Message { delivery, .. } = event.as_ref()
+                        && self.answer_result(seq, delivery.as_ref())
+                    {
+                        return;
+                    }
                     self.on_done(*event);
                 }
             }
@@ -17813,9 +17834,6 @@ impl Slots {
                 gone,
                 closed,
             } => {
-                if let Some(stops) = &mut self.stops {
-                    stops.answered(false, seq, matches!(landed, Landed::Message(_)));
-                }
                 let text = self.unlanded.remove(&seq);
                 let twinned = self.mirror.twinned(seq);
                 let slot = self.registry.slot_by_topic(place);
@@ -17860,13 +17878,6 @@ impl Slots {
                 turn,
                 delivery,
             } => {
-                if let (Some(stops), Some(id)) = (&mut self.stops, id) {
-                    stops.answered(
-                        true,
-                        id,
-                        matches!(&delivery, Some(Ok(Outcome::Sent(m))) if m.message_id != 0),
-                    );
-                }
                 self.on_twin_done(id, place, turn, delivery);
             }
             Done::Retire { retire, delivery } => self.on_retire_done(retire, delivery),
@@ -18237,6 +18248,9 @@ impl Slots {
                         ordinal = self.ordinal(slot),
                         "forum topic is gone; creating a replacement"
                     );
+                    self.withdraw_answers(chat, Some(Place::topic(chat, thread_id)));
+                    self.dispatch
+                        .cancel(chat, Some(Place::topic(chat, thread_id)));
                     self.registry.topic_invalid(slot, chat, thread_id);
                 } else {
                     if let Err(error) = &delivery {
@@ -18258,6 +18272,9 @@ impl Slots {
                         ordinal = self.ordinal(slot),
                         "forum topic is gone; creating a replacement"
                     );
+                    self.withdraw_answers(chat, Some(Place::topic(chat, thread_id)));
+                    self.dispatch
+                        .cancel(chat, Some(Place::topic(chat, thread_id)));
                     self.registry.topic_invalid(slot, chat, thread_id);
                 } else {
                     // Known limitation (TASK-011 QA O1): a separator that
@@ -18328,6 +18345,7 @@ impl Slots {
         self.send_question_edits();
         self.pump_origin_reads();
         self.pump_streams();
+        self.pump_answers();
         self.pump_pulses();
         self.pump_unread();
         self.pump_item_reads();
@@ -18375,6 +18393,14 @@ fn answer_ops(
     session: &str,
 ) -> Result<Vec<(u64, Op)>, Box<Held>> {
     held.prompt = None; // Freeze the snapshot also for rewinds.
+    if held.stop.is_some() {
+        // This is a barrier only. The actual body never enters Live or its
+        // rewind path. stream_answer consumes this marker, not the scheduler.
+        live.close_open();
+        let mut marker = message_op(held.place, String::new());
+        marker.set_origin(held.origin);
+        return Ok(vec![(live.sent_answer(held, &marker), marker)]);
+    }
     if held.answer.trim().is_empty() {
         live.answered_outside(&held);
         return Ok(Vec::new());
