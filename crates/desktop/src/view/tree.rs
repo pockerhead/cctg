@@ -1,6 +1,6 @@
 use super::{
     Layout, Tokens, button,
-    fleet::{self, Filter, Status},
+    fleet::{self, Count, Filter, Status},
 };
 use crate::{
     keys,
@@ -227,15 +227,47 @@ fn domain_sections(s: &State) -> Option<Vec<DomainSection<'_>>> {
     Some(sections)
 }
 
+/// Counts are visually bounded even with a stale suffix. Keep the full
+/// integer and freshness on the interactive parent's accessible name.
+fn with_count(parent: El, t: &Tokens, key: &str, count: Count, rail: bool) -> El {
+    let Some(value) = count.display(true) else {
+        return parent;
+    };
+    let mut badge = el()
+        .key(format!("{key}-unread"))
+        .min_w(18.)
+        .h(18.)
+        .px(4.)
+        .radius(9.)
+        .center()
+        .fill(t.accent)
+        .child(
+            text(value)
+                .font(rune::TextStyle::new(11., 600.))
+                .color(t.canvas),
+        );
+    if rail {
+        badge = badge.pin(Some(-5.), None, None, Some(-5.));
+    }
+    parent.child(badge)
+}
+
 /// A focusable domain header: a collapse glyph, the title and the slot
 /// count; a press collapses or expands the section.
-fn domain_header(t: &Tokens, key: &str, title: Option<&str>, slots: usize, collapsed: bool) -> El {
+fn domain_header(
+    t: &Tokens,
+    key: &str,
+    title: Option<&str>,
+    slots: usize,
+    collapsed: bool,
+    count: Count,
+) -> El {
     let label = title.unwrap_or("Личка");
     let toggle = key.to_owned();
-    row()
+    let header = row()
         .key(format!("domain-{key}"))
         .role("button")
-        .label(format!("{label}: {slots}"))
+        .label(count.label(&format!("{label}: {slots}")))
         .focusable(true)
         .focus_ring(2.0, -1.0, t.accent)
         .w_full()
@@ -249,6 +281,10 @@ fn domain_header(t: &Tokens, key: &str, title: Option<&str>, slots: usize, colla
         )
         .child(
             text(format!("{label} ({slots})"))
+                .shrink()
+                .min_w(0.)
+                .wrap_anywhere()
+                .max_lines(2)
                 .font(type_::MONO_CAPTION.mono())
                 .color(t.muted),
         )
@@ -259,7 +295,8 @@ fn domain_header(t: &Tokens, key: &str, title: Option<&str>, slots: usize, colla
                     s.collapsed_domains.insert(toggle);
                 }
             });
-        })
+        });
+    with_count(header, t, &format!("domain-{key}"), count, false)
 }
 
 /// The switcher's domains (TASK-113), deduplicated by key (identity is the
@@ -271,6 +308,11 @@ fn hub_switcher(s: &State) -> Option<Vec<(String, Option<String>)>> {
     if s.route != Route::Session || !fleet::normalized(&s.search.text).is_empty() {
         return None;
     }
+    let domains = domains(s);
+    (!domains.is_empty()).then_some(domains)
+}
+
+fn domains(s: &State) -> Vec<(String, Option<String>)> {
     let mut domains: Vec<(String, Option<String>)> = Vec::new();
     for card in fleet::cards(s) {
         if let Some(domain) = &card.slot.domain
@@ -280,7 +322,7 @@ fn hub_switcher(s: &State) -> Option<Vec<(String, Option<String>)>> {
         }
     }
     domains.sort_by(|a, b| (a.1.is_none(), &a.1, &a.0).cmp(&(b.1.is_none(), &b.1, &b.0)));
-    (!domains.is_empty()).then_some(domains)
+    domains
 }
 
 /// The mounted chips' keys (TASK-113), for the focus reconcile in
@@ -355,13 +397,21 @@ fn rail_hub_abbreviations() {
 /// abbreviation centered in a 44×44 box (radius 12), the accent border as
 /// the active marker (like the rail's Fleet button), and the domain's
 /// waiting-for-user count as a badge pinned top-right, hidden at 0.
-fn hub_square(t: &Tokens, key: &str, abbr: &str, label: &str, badge: usize, active: bool) -> El {
+fn hub_square(
+    t: &Tokens,
+    key: &str,
+    abbr: &str,
+    label: &str,
+    badge: usize,
+    active: bool,
+    unread: Count,
+) -> El {
     let select = key.to_owned();
     let pressed = select.clone();
     let mut square = el()
         .key(key)
         .role("tab")
-        .label(label)
+        .label(unread.label(label))
         .focusable(true)
         .focus_selected(active)
         .focus_ring(2.0, 1.0, t.accent)
@@ -400,7 +450,7 @@ fn hub_square(t: &Tokens, key: &str, abbr: &str, label: &str, badge: usize, acti
                 ),
         );
     }
-    square
+    with_count(square, t, key, unread, true)
 }
 
 /// The rail's hub switcher (TASK-116): «ВСЕ» first, then one square per
@@ -436,6 +486,7 @@ pub(super) fn hub_squares(s: &State, t: &Tokens) -> Option<El> {
             "Все хабы",
             waiting(None),
             s.sidebar_domain.is_none(),
+            s.totals.all,
         ));
     for (key, title) in &domains {
         let label = title.as_deref().unwrap_or("Личка");
@@ -446,6 +497,7 @@ pub(super) fn hub_squares(s: &State, t: &Tokens) -> Option<El> {
             label,
             waiting(Some(key)),
             s.sidebar_domain.as_deref() == Some(key.as_str()),
+            s.totals.domain(key),
         ));
     }
     Some(squares)
@@ -488,6 +540,102 @@ fn hub_chips(s: &State, t: &Tokens) -> Option<El> {
         ));
     }
     Some(chips)
+}
+
+/// The phone navigator reveals a section, never scopes Fleet or opens a topic.
+pub(super) fn mobile_toggle(s: &State, t: &Tokens) -> El {
+    let title = if s.hubs_open {
+        "Хабы ▴"
+    } else {
+        "Хабы ▾"
+    };
+    let toggle = super::shell::action("mobile-hubs", title, t, |s, tx| {
+        tx.instant();
+        s.hubs_open = !s.hubs_open;
+        tx.focus(
+            if s.hubs_open {
+                "mobile-all"
+            } else {
+                "mobile-hubs"
+            },
+            true,
+        );
+    })
+    .label(s.totals.all.label("Хабы"))
+    .gap(5.)
+    .px(6.);
+    with_count(toggle, t, "mobile-hubs", s.totals.all, false)
+}
+
+pub(super) fn mobile_domains(s: &State, t: &Tokens) -> El {
+    let mut list = col()
+        .key("mobile-list")
+        .w_full()
+        .gap(3.)
+        .pr(super::scroll_inset(s))
+        .max_h((s.height * 0.22).clamp(48., 200.))
+        .scroll(ScrollSpec::default());
+    let choices = std::iter::once((None, "Все".to_owned(), s.totals.all)).chain(
+        domains(s).into_iter().map(|(key, title)| {
+            let count = s.totals.domain(&key);
+            (Some(key), title.unwrap_or_else(|| "Личка".into()), count)
+        }),
+    );
+    for (domain, title, count) in choices {
+        let key = domain
+            .as_ref()
+            .map_or_else(|| "mobile-all".to_owned(), |k| format!("mobile-domain-{k}"));
+        let target = domain.clone();
+        let entry = row()
+            .key(&key)
+            .role("button")
+            .label(count.label(&title))
+            .focusable(true)
+            .focus_ring(2., -1., t.accent)
+            .w_full()
+            .min_h(34.)
+            .center_y()
+            .gap(6.)
+            .px(8.)
+            .radius(6.)
+            .fill(t.raised)
+            .child(
+                text(title)
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .max_lines(1)
+                    .wrap_anywhere()
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.),
+            )
+            .on_press_tx(move |s: &mut State, tx| navigate(s, tx, target.as_deref()))
+            .on_key(move |s: &mut State, ev, tx| {
+                if !keys::activate(ev, tx) {
+                    return false;
+                }
+                navigate(s, tx, domain.as_deref());
+                true
+            });
+        list = list.child(with_count(entry, t, &key, count, false));
+    }
+    list.scroll_bar(&s.kit)
+}
+
+fn navigate(s: &mut State, tx: &mut rune::Tx, domain: Option<&str>) {
+    s.hubs_open = false;
+    s.set_route(Route::Fleet, crate::state::Region::Tree, tx);
+    s.filter = Filter::All;
+    s.search.clear();
+    if let Some(key) = domain {
+        s.collapsed_domains.remove(key);
+        let header = format!("domain-{key}");
+        tx.focus(&header, true);
+        tx.scroll_into_view_in("tree-scroll", header);
+    } else {
+        tx.focus("mobile-hubs", true);
+        tx.scroll_to_instant("tree-scroll", 0., 0.);
+    }
 }
 
 /// Renders `entries` into `list` with the existing status sections
@@ -571,10 +719,11 @@ fn render_entries<'a>(
                         metadata.push(tool.line.clone());
                     }
                 }
+                let unread = s.totals.slots.get(&id).copied().unwrap_or_default();
                 let item = row()
-                    .key(key)
+                    .key(&key)
                     .role("treeitem")
-                    .label(&slot.title)
+                    .label(unread.label(&slot.title))
                     .focusable(true)
                     .focus_selected(active)
                     .focus_ring(2.0, -1.0, t.accent)
@@ -598,6 +747,7 @@ fn render_entries<'a>(
                     .child(
                         col()
                             .grow(1.0)
+                            .shrink()
                             .min_w(0.0)
                             .gap(3.0)
                             .child(
@@ -622,10 +772,12 @@ fn render_entries<'a>(
                             ),
                     )
                     .on_press_tx(move |s: &mut State, tx| keys::open_slot(s, id, tx));
-                let mut line = row()
-                    .w_full()
-                    .center_y()
-                    .child(item.grow(1.0).shrink().min_w(0.0));
+                let mut line = row().w_full().center_y().child(
+                    with_count(item, t, &key, unread, false)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                );
                 if !slot.children.is_empty() {
                     line = line.child(
                         button(
@@ -778,6 +930,7 @@ pub(super) fn tree(s: &State, t: &Tokens, columns: usize, priority: Option<El>) 
                     section.title.as_deref(),
                     section.slots,
                     collapsed,
+                    s.totals.domain(&section.key),
                 ));
                 if collapsed {
                     continue;

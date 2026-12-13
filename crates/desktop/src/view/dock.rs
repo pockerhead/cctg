@@ -206,6 +206,71 @@ fn composer(s: &State, t: &Tokens) -> El {
                 )),
         );
     }
+    let mut failures = s
+        .client
+        .echoes(&session)
+        .into_iter()
+        .rev()
+        .filter(|e| matches!(e.state, cctg_client_core::EchoState::Failed(_)));
+    if let Some(echo) = failures.next()
+        && let cctg_client_core::EchoState::Failed(notice) = echo.state
+    {
+        let count = 1 + failures.count();
+        let edit_session = session.clone();
+        let edit_token = echo.echo.clone();
+        let dismiss_session = session.clone();
+        let free = s.composer.text.is_empty() && s.staged.is_none();
+        let hint = if free {
+            ""
+        } else {
+            "Сначала освободите поле. "
+        };
+        let line = format!("Не отправлено ({count}). {hint}{notice}");
+        block = block.child(
+            row()
+                .key("delivery-error")
+                .label(&line)
+                .w_full()
+                .gap(4.)
+                .center_y()
+                .child(
+                    text(line)
+                        .font(type_::LABEL)
+                        .color(t.warning)
+                        .wrap_anywhere()
+                        .max_lines(3)
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.),
+                )
+                .child(press(
+                    "edit-failure",
+                    "Изменить",
+                    t,
+                    free,
+                    move |s, tx| {
+                        if s.composer_session().as_ref() == Some(&edit_session)
+                            && s.composer.text.is_empty()
+                            && s.staged.is_none()
+                            && let Some(failed) =
+                                s.client.take_failed_echo(&edit_session, &edit_token)
+                        {
+                            s.composer = rune::edit::TextEdit::new(failed.text);
+                            tx.focus(keys::COMPOSER, true);
+                        }
+                    },
+                ))
+                .child(
+                    press("dismiss-failure", "×", t, true, move |s, tx| {
+                        if s.composer_session().as_ref() == Some(&dismiss_session) {
+                            s.client.take_failed_echo(&dismiss_session, &echo.echo);
+                            tx.focus(keys::COMPOSER, true);
+                        }
+                    })
+                    .label("Скрыть ошибку доставки"),
+                ),
+        );
+    }
     block = block.child(row_el);
     if let Some(notice) = &s.attach_notice {
         block = block.child(
@@ -219,7 +284,13 @@ fn composer(s: &State, t: &Tokens) -> El {
     if let Some(op) = s.latest_op(|kind| match kind {
         OpKind::Submit { session: of, .. } | OpKind::File { session: of, .. } => of == &session,
         _ => false,
-    }) {
+    }) && !matches!(
+        (&op.kind, &op.state),
+        (
+            OpKind::Submit { .. },
+            OpState::Acked(ActionOutcome::Refused { .. })
+        )
+    ) {
         block = block.child(
             text(feedback(&op.state))
                 .font(type_::LABEL)

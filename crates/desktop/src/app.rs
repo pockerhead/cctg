@@ -37,8 +37,15 @@ pub fn spec() -> AppSpec<State> {
     }
 }
 
+/// Shared by the real host and synthetic headless runtimes.
+pub fn ui_app() -> App<State> {
+    App::new(spec())
+        .on_focus(State::window_focus)
+        .on_visibility(State::visibility)
+}
+
 pub fn app() -> App<State> {
-    let app = App::new(spec()).compositor(stage::Stage::default());
+    let app = ui_app().compositor(stage::Stage::default());
     let handle = app.handle();
     let app = app.init(move || {
         let state = State::new(
@@ -114,28 +121,26 @@ mod tests {
             ("mob-perm", "390x844", 390, 844, Some(2)),
         ] {
             WIRE.with(FakeTransport::drain);
-            let app = App::new(spec())
-                .compositor(stage::Stage::default())
-                .init(|| {
-                    let saved = Saved::from_redeemed(
-                        Target::Tcp(TcpTarget {
-                            agent: "127.0.0.1:1".into(),
-                            hook: "127.0.0.1:2".into(),
-                            pin: None,
-                        }),
-                        "decafbad".into(),
-                        format!("cctgf_decafbad_{}", "0".repeat(64)),
-                        "Synthetic".into(),
-                    )
-                    .unwrap();
-                    let mut prefs = Prefs::memory();
-                    prefs.set("detail", "full").unwrap();
-                    State::new(
-                        Box::new(WIRE.with(Clone::clone)),
-                        Box::new(MemStore::with_saved(saved)),
-                        prefs,
-                    )
-                });
+            let app = ui_app().compositor(stage::Stage::default()).init(|| {
+                let saved = Saved::from_redeemed(
+                    Target::Tcp(TcpTarget {
+                        agent: "127.0.0.1:1".into(),
+                        hook: "127.0.0.1:2".into(),
+                        pin: None,
+                    }),
+                    "decafbad".into(),
+                    format!("cctgf_decafbad_{}", "0".repeat(64)),
+                    "Synthetic".into(),
+                )
+                .unwrap();
+                let mut prefs = Prefs::memory();
+                prefs.set("detail", "full").unwrap();
+                State::new(
+                    Box::new(WIRE.with(Clone::clone)),
+                    Box::new(MemStore::with_saved(saved)),
+                    prefs,
+                )
+            });
             let handle = app.handle();
             let observed = Arc::new(AtomicBool::new(false));
             let ready = observed.clone();
@@ -278,7 +283,7 @@ mod tests {
 
     #[test]
     fn app_handle_delivers_from_worker() {
-        let app = App::new(spec()).init(|| {
+        let app = ui_app().init(|| {
             let saved = Saved::from_redeemed(
                 Target::Tcp(TcpTarget {
                     agent: "127.0.0.1:1".into(),

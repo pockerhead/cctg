@@ -12,10 +12,9 @@ use cctg_client_core::{
     },
     test_support::{FakeTransport, MemStore, Sent},
 };
-use cctg_desktop_ui::{spec, state::State};
+use cctg_desktop_ui::{state::State, ui_app};
 use rune::{
-    App, ClipboardContent, ClipboardImage, ElementInfo, Env, Key, KeyEvent, Mods, Runtime,
-    prefs::Prefs,
+    ClipboardContent, ClipboardImage, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs,
 };
 use serde_json::json;
 
@@ -39,7 +38,7 @@ fn runtime_with(
 ) -> (Ui, FakeTransport) {
     let wire = FakeTransport::default();
     let wire2 = wire.clone();
-    let mut rt = App::new(spec())
+    let mut rt = ui_app()
         .init(move || State::new(Box::new(wire2.clone()), Box::new(store.clone()), prefs()))
         .headless_runtime(size, Env::new(true, 1.0));
     settle(&mut rt);
@@ -1786,6 +1785,639 @@ fn composer_sends_a_prompt_and_shows_the_outcome() {
         },
     );
     assert!(has(&rt, "Сессия занята, попробуйте позже"));
+    click(&mut rt, "dismiss-failure");
+    assert!(!has(&rt, "Сессия занята, попробуйте позже"));
+    assert!(sent_frames(&wire).is_empty());
+}
+
+mod unread_ui {
+    use super::*;
+    use cctg_client_core::proto::{AnswerId, CAP_UNREAD, UnreadState, UnreadTopic};
+
+    fn setup(size: (f32, f32)) -> (Ui, FakeTransport) {
+        let (mut rt, wire) = runtime(size);
+        join_with(
+            &mut rt,
+            &wire,
+            &[CAP_FLEET, CAP_ITEMS, CAP_ACTIONS, CAP_UNREAD],
+        );
+        hub_fleet(&mut rt);
+        (rt, wire)
+    }
+
+    fn counts(rt: &mut Ui, revision: u64, first: u64, values: [u64; 5]) {
+        let topics = [1, 4, 5, 3, 2]
+            .into_iter()
+            .zip(values)
+            .map(|(slot, count)| {
+                let start = if slot == 1 { first } else { 0 };
+                UnreadTopic {
+                    slot,
+                    session: rt.state.client.fleet().slots[&slot]
+                        .current_session
+                        .clone()
+                        .unwrap(),
+                    generation: 7,
+                    count,
+                    first: (count > 0).then_some(AnswerId {
+                        offset: start,
+                        index: 0,
+                    }),
+                    last: (count > 0).then(|| AnswerId {
+                        offset: start.saturating_add(count - 1),
+                        index: 0,
+                    }),
+                    state: UnreadState::Fresh,
+                }
+            })
+            .collect();
+        frame(
+            rt,
+            HubFrontMsg::Unread {
+                cursor: Cursor { epoch: 1, seq: 11 },
+                revision,
+                topics,
+            },
+        );
+    }
+
+    fn viewed(wire: &FakeTransport) -> Vec<u64> {
+        wire.drain()
+            .into_iter()
+            .flat_map(|sent| {
+                if let Sent::Frame(bytes) = sent
+                    && let Ok(FrontMsg::Viewed {
+                        ids,
+                        generation,
+                        slot,
+                        session,
+                        ..
+                    }) = decode_up(&bytes)
+                {
+                    assert_eq!((generation, slot, session.as_str()), (7, 1, PARENT));
+                    return ids.into_iter().map(|id| id.offset).collect::<Vec<_>>();
+                }
+                vec![]
+            })
+            .collect()
+    }
+
+    fn number(rt: &Ui, key: &str) -> Option<String> {
+        let key = format!("{key}-unread");
+        elements(rt)
+            .into_iter()
+            .find(|e| e.text.is_some() && e.path.contains(&key))
+            .and_then(|e| e.text)
+    }
+
+    fn submit(rt: &mut Ui, wire: &FakeTransport, value: &str) -> (u64, String) {
+        rt.update(|_, tx| tx.focus("composer", true));
+        settle(rt);
+        rt.paste(value.to_owned());
+        settle(rt);
+        key(rt, Key::Enter);
+        let Some(FrontMsg::Submit {
+            op,
+            echo: Some(token),
+            text,
+            ..
+        }) = action_frame(wire)
+        else {
+            panic!("expected a submit")
+        };
+        assert_eq!(text, value);
+        (op, token)
+    }
+
+    #[test]
+    fn rejected_multiline_is_not_pinned_and_recovery_is_explicit() {
+        for size in [(1440., 900.), (390., 844.)] {
+            let (mut rt, wire) = setup(size);
+            counts(&mut rt, 1, 0, [0; 5]);
+            open(&mut rt, 1);
+            items(
+                &mut rt,
+                request(&wire, PARENT, None),
+                vec![answer(0, "Earlier".into())],
+                20,
+            );
+            let refused = format!("/sample\n{}end", "длинная строка\n".repeat(12));
+            let refuse = |rt: &mut Ui, op| {
+                frame(
+                    rt,
+                    HubFrontMsg::ActionAck {
+                        op,
+                        outcome: ActionOutcome::Refused {
+                            kind: RefusalKind::Busy,
+                            notice: "Команда отклонена".into(),
+                        },
+                    },
+                )
+            };
+            let (op, one) = submit(&mut rt, &wire, &refused);
+            refuse(&mut rt, op);
+            let (other, two) = submit(&mut rt, &wire, &refused);
+            refuse(&mut rt, other);
+            let (good, echo) = submit(&mut rt, &wire, "independent");
+            frame(
+                &mut rt,
+                HubFrontMsg::ActionAck {
+                    op: good,
+                    outcome: ActionOutcome::Accepted,
+                },
+            );
+            frame(
+                &mut rt,
+                HubFrontMsg::Live {
+                    session: PARENT.into(),
+                    page: ItemPage {
+                        from: 20,
+                        to: 40,
+                        items: vec![
+                            Item {
+                                body: ItemBody::UserMessage {
+                                    text: "independent".into(),
+                                    origin: Origin::Channel,
+                                    echo: Some(echo),
+                                },
+                                ..answer(20, String::new())
+                            },
+                            answer(21, "Success".into()),
+                        ],
+                        ..Default::default()
+                    },
+                },
+            );
+            assert!(fully_visible(&rt, "Success"));
+            assert!(
+                find(&rt, &format!("echo-{one}")).is_none(),
+                "old refusal still at tail"
+            );
+            assert!(find(&rt, &format!("echo-{two}")).is_none());
+            assert!(has(&rt, "Команда отклонена"));
+            assert_eq!(rt.state.client.unread().topic(1, PARENT).unwrap().count, 0);
+            for id in ["edit-failure", "dismiss-failure"] {
+                let e = find(&rt, id).unwrap();
+                assert_eq!(e.rect, e.visible);
+            }
+            open(&mut rt, 4);
+            assert!(!has(&rt, "Команда отклонена"));
+            open(&mut rt, 1);
+            rt.update(|_, tx| tx.focus("composer", true));
+            typed(&mut rt, "draft");
+            click(&mut rt, "edit-failure");
+            assert!(has(&rt, "draft"));
+            click(&mut rt, "dismiss-failure");
+            let echoes = rt.state.client.echoes(PARENT);
+            assert!(echoes.iter().any(|e| e.echo == one));
+            assert!(!echoes.iter().any(|e| e.echo == two));
+            rt.update(|_, tx| tx.focus("composer", true));
+            press(
+                &mut rt,
+                Key::Command('a'),
+                Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            );
+            key(&mut rt, Key::Backspace);
+            rt.update(|_, tx| tx.focus("edit-failure", true));
+            key(&mut rt, Key::Enter);
+            assert!(focused(&rt, "composer"));
+            assert!(!has(&rt, "Команда отклонена"));
+            refuse(&mut rt, op);
+            assert!(sent_frames(&wire).is_empty());
+            assert!(!has(&rt, "Команда отклонена"));
+            key(&mut rt, Key::Enter);
+            assert!(matches!(action_frame(&wire),Some(FrontMsg::Submit{text,..}) if text==refused));
+        }
+    }
+
+    fn frames(rt: &mut Ui) {
+        for _ in 0..35 {
+            rt.frame(DT);
+        }
+    }
+
+    fn visible(rt: &Ui, key: &str) -> ElementInfo {
+        let e = find(rt, key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            e.rect[2] > 0.
+                && e.rect[3] > 0.
+                && e.rect
+                    .iter()
+                    .zip(e.visible)
+                    .all(|(a, b)| (a - b).abs() <= 0.5),
+            "{key}: {:?} vs {:?}",
+            e.rect,
+            e.visible
+        );
+        e
+    }
+
+    #[test]
+    fn mobile_sections_open_without_selecting_a_topic() {
+        let (mut rt, wire) = setup((390., 844.));
+        rt.window_focus(true);
+        assert_eq!(number(&rt, "mobile-hubs").as_deref(), Some("?"));
+        counts(&mut rt, 1, 0, [2, 3, 7, 0, 1]);
+        assert_eq!(number(&rt, "mobile-hubs").as_deref(), Some("13"));
+        visible(&rt, "mobile-hubs-unread");
+        click(&mut rt, "domain-g1");
+        click(&mut rt, "filter-working");
+        rt.update(|_, tx| tx.focus("session-search", true));
+        typed(&mut rt, "not present");
+        click(&mut rt, "mobile-hubs");
+        assert!(has(&rt, "Нет совпадений"));
+        assert_eq!(number(&rt, "mobile-domain-g1").as_deref(), Some("5"));
+        assert_eq!(number(&rt, "mobile-domain-g2").as_deref(), Some("7"));
+        assert_eq!(number(&rt, "mobile-domain-private"), None);
+        visible(&rt, "mobile-domain-private");
+        click(&mut rt, "mobile-domain-g1");
+        frames(&mut rt);
+        assert!(focused(&rt, "domain-g1"));
+        assert!(find(&rt, "slot-1").is_some() && find(&rt, "slot-5").is_some());
+        assert!(rt.state.selected.is_none());
+        assert!(!wire.drain().iter().any(|s| matches!(s,Sent::Frame(b) if matches!(decode_up(b),Ok(FrontMsg::ReadItems{..}|FrontMsg::Watch{..}|FrontMsg::Viewed{..})))));
+        click(&mut rt, "slot-1");
+        let req = request(&wire, PARENT, None);
+        click(&mut rt, "mobile-hubs");
+        rt.update(|_, tx| tx.focus("conversation", true));
+        items(&mut rt, req, vec![answer(0, "New answer".into())], 1);
+        assert!(viewed(&wire).is_empty());
+        assert!(visible(&rt, "conversation").rect[3] > 100.);
+        visible(&rt, "mobile-domain-private");
+        click(&mut rt, "mobile-domain-private");
+        frames(&mut rt);
+        assert_eq!(
+            rt.state.route,
+            cctg_desktop_ui::state::Route::Fleet,
+            "{:?}",
+            elements(&rt)
+                .iter()
+                .filter(|e| e.focused)
+                .map(|e| &e.key)
+                .collect::<Vec<_>>()
+        );
+        visible(&rt, "domain-private");
+        assert!(find(&rt, "conversation").is_none());
+        assert_eq!(rt.state.selected, Some(1));
+        assert!(viewed(&wire).is_empty());
+        click(&mut rt, "mobile-hubs");
+        key(&mut rt, Key::Escape);
+        assert!(focused(&rt, "mobile-hubs"));
+        assert!(find(&rt, "mobile-list").is_none());
+    }
+
+    #[test]
+    fn large_counts_fit_both_corners_and_keep_full_names() {
+        let (mut rt, _wire) = setup((920., 440.));
+        let mut slot = rt.state.client.fleet().slots[&1].clone();
+        slot.domain.as_mut().unwrap().title = Some("Длинное имя без пробелов".repeat(16));
+        frame(
+            &mut rt,
+            HubFrontMsg::Event {
+                seq: 12,
+                event: Event::SlotUpsert(slot),
+            },
+        );
+        counts(&mut rt, 1, 0, [u64::MAX, 3, 7, 10000, 0]);
+        visible(&rt, "domain-g1-unread");
+        open(&mut rt, 1);
+        let all = visible(&rt, "hub-all-unread");
+        let wait = visible(&rt, "hub-all-badge");
+        assert!(wait.rect[1] + wait.rect[3] <= all.rect[1]);
+        assert!(all.rect[2] <= 44. && all.rect[0] >= 0.);
+        assert_eq!(number(&rt, "hub-all").as_deref(), Some("99+"));
+        assert!(
+            find(&rt, "hub-all")
+                .unwrap()
+                .label
+                .unwrap()
+                .contains(&(u128::from(u64::MAX) + 10010).to_string())
+        );
+        let slot = visible(&rt, "sidebar-slot-1-unread");
+        let expander = visible(&rt, "expand-1");
+        assert!(slot.rect[0] + slot.rect[2] <= expander.rect[0]);
+        assert!(
+            find(&rt, "sidebar-slot-1")
+                .unwrap()
+                .label
+                .unwrap()
+                .contains(&u64::MAX.to_string())
+        );
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("hub-scroll"));
+        frames(&mut rt);
+        visible(&rt, "hub-private-unread");
+        event(&mut rt, LinkEvent::Down { why: Down::Closed });
+        let stale = visible(&rt, "hub-private-unread");
+        assert!(stale.rect[2] <= 44.);
+        assert_eq!(number(&rt, "hub-private").as_deref(), Some("99+?"));
+        assert_eq!(badge(&rt, "hub-all").as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn late_counts_exclude_unmounted_and_overscan_then_jump_exactly() {
+        let (mut rt, wire) = setup((390., 844.));
+        open(&mut rt, 1);
+        items(
+            &mut rt,
+            request(&wire, PARENT, None),
+            (0..240).map(|i| answer(i, format!("Marker {i}"))).collect(),
+            240,
+        );
+        rt.update(|_, tx| tx.focus("conversation", true));
+        key(&mut rt, Key::Home);
+        frames(&mut rt);
+        assert!(text_element(&rt, "Marker 239").is_none());
+        let below = elements(&rt)
+            .iter()
+            .filter(|e| e.visible[3] == 0.)
+            .filter_map(|e| {
+                e.text
+                    .as_ref()?
+                    .strip_prefix("Marker ")?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .max()
+            .expect("mounted overscan");
+        rt.window_focus(true);
+        counts(&mut rt, 1, below, [240 - below, 0, 0, 0, 0]);
+        frames(&mut rt);
+        assert!(viewed(&wire).is_empty());
+        counts(&mut rt, 2, 210, [1, 0, 0, 0, 0]);
+        assert!(viewed(&wire).is_empty());
+        rt.update(|_, tx| tx.focus("jump-unread", true));
+        typed(&mut rt, " ");
+        frames(&mut rt);
+        assert!(fully_visible(&rt, "Marker 210"));
+        let separator = visible(&rt, "new-messages");
+        assert!(separator.path.contains(":210:0"));
+        assert_eq!(viewed(&wire), [210]);
+        click(&mut rt, "detail-full");
+        rt.set_viewport((920., 700.), 1.);
+        frames(&mut rt);
+        assert!(viewed(&wire).is_empty());
+    }
+
+    #[test]
+    fn preview_beyond_limit_survives_live_and_restores_the_original_feed() {
+        let (mut rt, wire) = setup((1440., 900.));
+        counts(&mut rt, 1, 0, [1, 0, 0, 0, 0]);
+        open(&mut rt, 1);
+        let req = request(&wire, PARENT, None);
+        frame(
+            &mut rt,
+            HubFrontMsg::Items {
+                req,
+                page: ItemPage {
+                    from: 1,
+                    to: 2049,
+                    more: true,
+                    items: (1..2049).map(|i| answer(i, format!("Main {i}"))).collect(),
+                    ..Default::default()
+                },
+            },
+        );
+        let key = rt.state.open.clone().unwrap();
+        let generation = rt.state.client.feeds().get(&key).unwrap().generation();
+        rt.window_focus(true);
+        click(&mut rt, "jump-unread");
+        assert!(find(&rt, "return-feed").is_some());
+        let req = request(&wire, PARENT, None);
+        frame(
+            &mut rt,
+            HubFrontMsg::Live {
+                session: PARENT.into(),
+                page: ItemPage {
+                    from: 2049,
+                    to: 2050,
+                    items: vec![answer(2049, "Newest main".into())],
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(viewed(&wire).is_empty());
+        items(&mut rt, req, vec![answer(0, "Only in preview".into())], 1);
+        frames(&mut rt);
+        assert!(fully_visible(&rt, "Only in preview"));
+        assert!(!has(&rt, "Newest main"));
+        assert!(!has(&rt, "Не удалось показать ответ"));
+        assert!(
+            find(&rt, "conversation").unwrap().focused,
+            "{:?}",
+            elements(&rt)
+                .iter()
+                .filter(|e| e.focused)
+                .map(|e| &e.key)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(viewed(&wire), [0]);
+        assert_eq!(
+            rt.state.client.feeds().get(&key).unwrap().generation(),
+            generation
+        );
+        click(&mut rt, "return-feed");
+        frames(&mut rt);
+        assert!(fully_visible(&rt, "Newest main"));
+        assert!(find(&rt, "return-feed").is_none());
+        assert!(viewed(&wire).is_empty());
+    }
+
+    #[test]
+    fn a_tall_answer_needs_its_middle_and_the_window_must_be_active() {
+        let (mut rt, wire) = setup((390., 844.));
+        counts(&mut rt, 1, 0, [1, 0, 0, 0, 0]);
+        open(&mut rt, 1);
+        items(
+            &mut rt,
+            request(&wire, PARENT, None),
+            vec![answer(0, tall_text())],
+            1,
+        );
+        rt.window_focus(true);
+        click(&mut rt, "jump-unread");
+        frames(&mut rt);
+        assert!(fully_visible(&rt, START_MARKER));
+        assert!(viewed(&wire).is_empty());
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("conversation"));
+        frames(&mut rt);
+        assert!(fully_visible(&rt, END_MARKER));
+        assert!(viewed(&wire).is_empty(), "missed middle");
+        key(&mut rt, Key::Home);
+        frames(&mut rt);
+        for _ in 0..30 {
+            if fully_visible(&rt, END_MARKER) {
+                break;
+            }
+            key(&mut rt, Key::PageDown);
+            settle(&mut rt);
+        }
+        assert!(fully_visible(&rt, END_MARKER));
+        assert_eq!(viewed(&wire), [0]);
+    }
+
+    #[test]
+    fn panel_and_child_are_not_the_root_and_pointer_returns_focus() {
+        let (mut rt, wire) = setup((920., 760.));
+        open(&mut rt, 1);
+        let req = request(&wire, PARENT, None);
+        click(&mut rt, "details-trigger");
+        rt.window_focus(true);
+        items(&mut rt, req, vec![answer(0, "Root".into())], 1);
+        counts(&mut rt, 1, 0, [1, 0, 0, 0, 0]);
+        frames(&mut rt);
+        assert!(viewed(&wire).is_empty());
+        click(&mut rt, "details-close");
+        click(&mut rt, "expand-1");
+        rt.update(|_, tx| tx.focus("sidebar-finished-1", true));
+        key(&mut rt, Key::Enter);
+        rt.update(|_, tx| tx.focus("sidebar-child-1-Subagent-a0000000000000002", true));
+        key(&mut rt, Key::Enter);
+        items(
+            &mut rt,
+            request(&wire, PARENT, Some(AGENT)),
+            vec![answer(0, "Child".into())],
+            1,
+        );
+        assert!(fully_visible(&rt, "Child"));
+        assert!(viewed(&wire).is_empty());
+        rt.window_focus(false);
+        click(&mut rt, "sidebar-slot-1");
+        rt.update(|_, tx| tx.focus("session-search", true));
+        settle(&mut rt);
+        rt.window_focus(true);
+        settle(&mut rt);
+        assert!(viewed(&wire).is_empty());
+        click(&mut rt, "conversation");
+        frames(&mut rt);
+        assert_eq!(viewed(&wire), [0]);
+    }
+
+    #[test]
+    fn same_size_replacement_waits_for_fresh_metadata_and_uses_the_new_id() {
+        let (mut rt, wire) = setup((390., 844.));
+        counts(&mut rt, 1, 0, [1, 0, 0, 0, 0]);
+        open(&mut rt, 1);
+        items(
+            &mut rt,
+            request(&wire, PARENT, None),
+            vec![answer(0, "Same body".into())],
+            1,
+        );
+        let first = text_element(&rt, "Same body").unwrap();
+        frame(
+            &mut rt,
+            HubFrontMsg::Live {
+                session: PARENT.into(),
+                page: ItemPage {
+                    reset: true,
+                    from: 1,
+                    to: 2,
+                    items: vec![answer(1, "Same body".into())],
+                    ..Default::default()
+                },
+            },
+        );
+        rt.update(|_, tx| tx.focus("composer", true));
+        rt.window_focus(true);
+        frames(&mut rt);
+        assert!(viewed(&wire).is_empty());
+        counts(&mut rt, 2, 1, [1, 0, 0, 0, 0]);
+        frames(&mut rt);
+        let next = text_element(&rt, "Same body").unwrap();
+        assert_eq!(first.rect[2..], next.rect[2..]);
+        assert_ne!(first.path, next.path);
+        assert_eq!(viewed(&wire), [1]);
+        assert!(visible(&rt, "new-messages").path.contains(":1:0"));
+    }
+
+    #[test]
+    fn changed_target_does_not_read_the_adjacent_preview_row() {
+        let (mut rt, wire) = setup((920., 760.));
+        counts(&mut rt, 1, 0, [2, 0, 0, 0, 0]);
+        open(&mut rt, 1);
+        let req = request(&wire, PARENT, None);
+        frame(
+            &mut rt,
+            HubFrontMsg::Items {
+                req,
+                page: ItemPage {
+                    from: 1,
+                    to: 2,
+                    items: vec![answer(1, "Adjacent".into())],
+                    ..Default::default()
+                },
+            },
+        );
+        rt.window_focus(true);
+        rt.update(|_, tx| tx.focus("jump-unread", true));
+        key(&mut rt, Key::Enter);
+        let req = request(&wire, PARENT, None);
+        counts(&mut rt, 2, 1, [1, 0, 0, 0, 0]);
+        items(&mut rt, req, vec![answer(0, "Late".into())], 1);
+        frames(&mut rt);
+        assert!(viewed(&wire).is_empty());
+        assert!(!has(&rt, "Adjacent") && !has(&rt, "Late"));
+        click(&mut rt, "return-feed");
+        frames(&mut rt);
+        assert!(fully_visible(&rt, "Adjacent"));
+        assert_eq!(viewed(&wire), [1]);
+    }
+
+    #[test]
+    fn unread_hubs_and_refocus() {
+        for size in [(1440., 900.), (920., 760.)] {
+            let (mut rt, wire) = setup(size);
+            counts(&mut rt, 1, 0, [2, 3, 7, 0, 1]);
+            assert_eq!(number(&rt, "slot-1").as_deref(), Some("2"));
+            assert_eq!(number(&rt, "slot-4").as_deref(), Some("3"));
+            assert_eq!(number(&rt, "domain-g1").as_deref(), Some("5"));
+            click(&mut rt, "domain-g1");
+            assert_eq!(number(&rt, "domain-g1").as_deref(), Some("5"));
+            assert!(find(&rt, "slot-1").is_none());
+            assert!(!wire.drain().iter().any(|s| matches!(s,Sent::Frame(b) if matches!(decode_up(b),Ok(FrontMsg::ReadItems{..}|FrontMsg::Watch{..}|FrontMsg::Viewed{..})))));
+            open(&mut rt, 1);
+            rt.update(|_, tx| tx.focus("conversation", true));
+            items(
+                &mut rt,
+                request(&wire, PARENT, None),
+                vec![answer(0, "First".into()), answer(1, "Second".into())],
+                2,
+            );
+            assert_eq!(number(&rt, "hub-all").as_deref(), Some("13"));
+            assert_eq!(number(&rt, "hub-g1").as_deref(), Some("5"));
+            assert_eq!(number(&rt, "hub-g2").as_deref(), Some("7"));
+            assert_eq!(number(&rt, "hub-private"), None);
+            assert!(viewed(&wire).is_empty(), "unknown window focus");
+            rt.window_focus(false);
+            settle(&mut rt);
+            assert!(viewed(&wire).is_empty());
+            rt.update(|_, tx| tx.focus("hub-g2", true));
+            settle(&mut rt);
+            rt.window_focus(true);
+            settle(&mut rt);
+            assert!(viewed(&wire).is_empty(), "rail only");
+            rt.window_focus(false);
+            rt.update(|_, tx| tx.focus("conversation", true));
+            settle(&mut rt);
+            assert!(viewed(&wire).is_empty());
+            rt.window_focus(true);
+            settle(&mut rt);
+            assert_eq!(viewed(&wire), [0, 1]);
+            settle(&mut rt);
+            assert!(viewed(&wire).is_empty(), "no frame repeats");
+            counts(&mut rt, 2, 0, [0, 3, 7, 0, 1]);
+            assert_eq!(number(&rt, "hub-g1").as_deref(), Some("3"));
+            assert_eq!(number(&rt, "hub-all").as_deref(), Some("11"));
+            assert!(has(&rt, "Новые сообщения"));
+            assert!(find(&rt, "jump-unread").is_none());
+            event(&mut rt, LinkEvent::Down { why: Down::Closed });
+            assert_eq!(number(&rt, "hub-g1").as_deref(), Some("3?"));
+            assert_eq!(number(&rt, "hub-g2").as_deref(), Some("7?"));
+        }
+    }
 }
 
 /// TASK-112 (item 9, D2): finished children sit under a collapsed
@@ -1817,7 +2449,9 @@ fn finished_children_live_under_a_collapsed_expander() {
 
 /// A pointer press in the middle of the element `key`.
 fn click(rt: &mut Ui, key: &str) {
-    let rect = find(rt, key).expect("the element").rect;
+    let rect = find(rt, key)
+        .unwrap_or_else(|| panic!("missing {key}"))
+        .rect;
     let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);

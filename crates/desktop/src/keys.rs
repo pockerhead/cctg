@@ -117,17 +117,17 @@ pub fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         "feed" => return focus(s, Region::Feed, tx),
         "requests" => return focus(s, Region::Dock, tx),
         "write" => {
-            s.set_route(Route::Session, Region::Dock);
+            s.set_route(Route::Session, Region::Dock, tx);
             return tx.focus(COMPOSER, true);
         }
         "join" => {
-            s.suspend_feed();
+            s.suspend_feed(tx);
             s.editing_join = true;
             s.form_error = None;
             return tx.focus(JOIN, true);
         }
         "forget" => {
-            s.suspend_feed();
+            s.suspend_feed(tx);
             s.confirm_forget = true;
             return tx.focus("cancel-forget", true);
         }
@@ -223,7 +223,7 @@ pub(crate) fn reconcile_requests(s: &mut State, tx: &mut Tx, prior: Option<(usiz
 }
 
 pub fn back(s: &mut State, tx: &mut Tx) {
-    s.set_route(Route::Fleet, Region::Tree);
+    s.set_route(Route::Fleet, Region::Tree, tx);
     focus(s, Region::Tree, tx);
 }
 
@@ -235,7 +235,7 @@ pub fn focus(s: &mut State, region: Region, tx: &mut Tx) {
             } else {
                 s.route
             };
-            s.set_route(route, region);
+            s.set_route(route, region, tx);
             let key = tree::entries(s)
                 .find(|e| s.tree_cursor.as_ref().is_some_and(|k| k == &e.key(s.route)))
                 .or_else(|| tree::entries(s).next())
@@ -244,13 +244,13 @@ pub fn focus(s: &mut State, region: Region, tx: &mut Tx) {
             tx.scroll_into_view(key);
         }
         Region::Feed if session_available(s) => {
-            s.set_route(Route::Session, region);
+            s.set_route(Route::Session, region, tx);
             tx.focus(FEED, true);
         }
         Region::Dock => {
             let first = fleet::dock_requests(s).next().map(dock_key);
             if let Some(key) = first {
-                s.set_route(Route::Session, region);
+                s.set_route(Route::Session, region, tx);
                 tx.focus(&key, true);
                 tx.scroll_into_view(key);
             }
@@ -308,6 +308,17 @@ pub(crate) fn reconcile_entries(s: &mut State, tx: &mut Tx, prior: Option<(usize
             };
             tx.focus(next, true);
         }
+    }
+    if let Some(key) = tx.focused().and_then(|k| k.strip_prefix("mobile-domain-"))
+        && !s
+            .tree
+            .iter()
+            .flat_map(|h| &h.folders)
+            .flat_map(|f| &f.slots)
+            .any(|slot| slot.domain.as_ref().is_some_and(|d| d.key == key))
+    {
+        s.hubs_open = false;
+        tx.focus("mobile-hubs", true);
     }
     if let Some((index, parent)) = prior
         && tx
@@ -370,6 +381,11 @@ pub fn global(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if s.hubs_open && is(ev, tx, "escape") {
+        s.hubs_open = false;
+        tx.focus("mobile-hubs", true);
+        return true;
     }
     if tx.focused() == Some(SEARCH) || tx.focused() == Some(COMPOSER) {
         s.g_pending = false;
@@ -488,7 +504,11 @@ pub fn feed(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             close_details(s, tx);
             return true;
         }
-        focus(s, Region::Tree, tx);
+        if s.preview().is_some() || s.jump_failed() {
+            s.return_to_feed(tx);
+        } else {
+            focus(s, Region::Tree, tx);
+        }
         return true;
     }
     if is(ev, tx, "home") {

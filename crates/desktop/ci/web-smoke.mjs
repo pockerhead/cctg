@@ -36,11 +36,31 @@ scenes.push(
     { ...mobileSession, name: 'mob-long-answer', long: { ...long, answer: true } },
     { ...mobileSession, name: 'mob-long-text', long: { ...fullText, answer: false }, reload: true },
     { ...mobileSession, name: 'mob-storage-denied', long: { ...fullText, answer: false }, denyStorage: true },
+    { name: 'mob-unread', width: 390, height: 844, slot: 2, unread: true,
+        title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок',
+        caps: ['fleet', 'items', 'actions', 'unread'] },
     // TASK-113: clipboard image paste. The only scene with the actions/files
     // caps, so the composer mounts; the mock peer paces one upload.
     { name: 'desk-paste', width: 1440, height: 900, slot: 2, title: '[atlas] indexer · Обновление индекса',
         request: 'Обновить индекс заметок', paste: true, caps: ['fleet', 'items', 'actions', 'files'] },
 );
+// Preserve the original wire cursor verbatim. Never round-trip a Rust u64
+// through Number, even though today's synthetic cursor is small.
+const grouped = snapshot.replace(/"current_session": "[^"]+"/g, field => {
+    const group = slots.slice(0, 2).some(slot => field.includes(slot.current_session));
+    return `${field}, "domain":${group ? '{"key":"a","title":"Atlas"}' : '{"key":"b","title":"Birch"}'}`;
+});
+const generation = '9007199254740997';
+function unreadFrame(read) {
+    const cursor = /"cursor":\s*(\{[^}]+\})/.exec(snapshot)[1];
+    const topics = slots.map(({slot, current_session}, i) => {
+        const count = [3, read ? 0 : 2, 4][i] ?? 0;
+        const bounds = count ? `,"first":{"offset":10,"index":0},"last":{"offset":20,"index":0}` : '';
+        return `{"slot":${slot},"session":"${current_session}","generation":${generation},"state":"fresh","count":${count}${bounds}}`;
+    });
+    return `{"v":1,"type":"unread","cursor":${cursor},"revision":${read ? 2 : 1},"topics":[${topics}]}`;
+}
+const rejected = '/sample\nвторая строка';
 const TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'text/javascript',
@@ -207,6 +227,7 @@ try {
             // The paste scene opens a second live root mid-scene (review A1);
             // the first feed stays watched in the LRU, so the switch is one
             // read_items + watch pair and the switch back is silent.
+            ...(scene.unread ? ['2:viewed', '2:submit', '2:submit'] : []),
             ...(scene.paste ? ['2:read_items', '2:watch', '2:file_start', '2:file_chunk'] : []),
         ];
         const session = scene.slot ? slots[scene.slot - 1].current_session : null;
@@ -217,7 +238,10 @@ try {
         const feedSessions = scene.paste ? [session, slots[0].current_session] : [session];
         let feed = -1;
         const feedSession = () => feedSessions[Math.min(feed, feedSessions.length - 1)];
-        const items = scene.long ? [...initialItems, longItem(scene.long)] : initialItems;
+        const items = scene.unread ? [agentText(10, 'Первый ответ', true)] :
+            scene.long ? [...initialItems, longItem(scene.long)] : initialItems;
+        let allowViewed = false;
+        let submitted = 0;
         const browser = await chromium.launch({ headless: true, args: run.args });
         const errors = [];
         const frames = [];
@@ -282,7 +306,33 @@ try {
                             socket.send(JSON.stringify({ v: 1, type: 'attached',
                                 caps: scene.caps ?? ['fleet', 'items'],
                                 frontend_id: frontendId, display_name: 'Fixture owner' }));
-                            socket.send(snapshot);
+                            if (scene.unread) {
+                                assert.ok(msg.caps.includes('unread'));
+                                socket.send(grouped);
+                                socket.send(unreadFrame(false));
+                            } else socket.send(snapshot);
+                        } else if (msg.type === 'viewed') {
+                            assert.ok(scene.unread && allowViewed, 'no receipts while in the background');
+                            assert.equal(msg.session, session);
+                            assert.equal(msg.slot, 2);
+                            assert.equal(/"generation":(\d+)/.exec(data)?.[1], generation);
+                            assert.deepEqual([...String(data).matchAll(/"offset":(\d+)/g)].map(m => m[1]), ['10', '20']);
+                            socket.send(unreadFrame(true));
+                        } else if (msg.type === 'submit') {
+                            assert.ok(scene.unread);
+                            const op = /"op":(\d+)/.exec(data)?.[1];
+                            assert.ok(op && msg.echo);
+                            assert.equal(msg.session, session);
+                            if (++submitted === 1) {
+                                assert.equal(msg.text, rejected);
+                                socket.send(`{"v":1,"type":"action_ack","op":${op},"outcome":{"refused":{"kind":"busy","notice":"Команда отклонена"}}}`);
+                            } else {
+                                assert.equal(msg.text, 'другой запрос');
+                                socket.send(`{"v":1,"type":"action_ack","op":${op},"outcome":"accepted"}`);
+                                const user = {offset: 40, index: 0, body: {type: 'user_message', origin: 'channel', text: msg.text, echo: msg.echo}};
+                                socket.send(JSON.stringify({v: 1, type: 'live', session,
+                                    page: {from: 40, to: 60, items: [user, agentText(50, 'Новый ответ', true)]}}));
+                            }
                         } else if (msg.type === 'read_items') {
                             feed += 1;
                             assert.equal(msg.session, feedSession());
@@ -365,7 +415,59 @@ try {
             };
             const shot = (suffix = '') => capture(page, resolve(shots, `${run.name}-${scene.name}${suffix}.png`), scene,
                 run.name === 'cpu' ? 'canvas[data-rune-cpu]' : 'canvas[data-rune-canvas]');
-            if (scene.slot) {
+            if (scene.unread) {
+                const button = name => mirror.getByRole('button', { name, exact: true });
+                await click(button('Хабы · Непрочитанные: 9'));
+                await button('Birch · Непрочитанные: 4').waitFor();
+                await shot('-hubs');
+                await click(button('Atlas · Непрочитанные: 5'));
+                await button('Atlas: 2 · Непрочитанные: 5').waitFor();
+                assert.deepEqual(frames, attachedFrames, 'hub navigation must not fetch transcripts');
+                // Controlled browser events, NOT a real tab switch: Chromium
+                // headless can leave every page in the foreground. Verify the
+                // native state before the override and after restoring it.
+                const active = () => page.evaluate(() => [document.hidden, document.hasFocus()]);
+                assert.deepEqual(await active(), [false, true]);
+                await page.evaluate(() => {
+                    Object.defineProperty(document, 'hasFocus', {configurable: true, value: () => false});
+                    window.dispatchEvent(new Event('blur'));
+                });
+                assert.deepEqual(await active(), [false, false]);
+                await click(mirror.getByRole('treeitem', {name: `${scene.title} · Непрочитанные: 2`, exact: true}));
+                await live.waitFor();
+                await mirror.getByText('Новые сообщения', {exact: true}).waitFor();
+                await shot('-unfocused');
+                assert.deepEqual(frames, sessionFrames);
+                await page.evaluate(() => {
+                    Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+                    delete document.hasFocus;
+                    window.dispatchEvent(new Event('focus'));
+                });
+                assert.deepEqual(await active(), [true, true]);
+                await shot('-hidden');
+                assert.deepEqual(frames, sessionFrames);
+                allowViewed = true;
+                await page.evaluate(() => {
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    delete document.hidden;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                });
+                assert.deepEqual(await active(), [false, true]);
+                await click(composer);
+                await button('Хабы · Непрочитанные: 7').waitFor();
+                await page.keyboard.insertText(rejected);
+                await page.keyboard.press('Enter');
+                await button('Изменить').waitFor();
+                await click(composer);
+                await page.keyboard.insertText('другой запрос');
+                await page.keyboard.press('Enter');
+                await mirror.getByText('Новый ответ', {exact: true}).waitFor();
+                assert.equal(await mirror.getByText(/\/sample/).count(), 0);
+                await shot('-refused');
+                await click(button('Изменить'));
+                await page.waitForFunction(value => document.activeElement?.value === value, rejected);
+                assert.equal(submitted, 2);
+            } else if (scene.slot) {
                 await selectSession();
                 await waitSession();
                 const start = scene.long && mirror.getByText(scene.long.start, { exact: true });

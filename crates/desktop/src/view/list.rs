@@ -1,7 +1,7 @@
 use super::{Layout, Tokens, button, tokens};
 use crate::{keys, state::State};
 use cctg_client_core::{
-    ChildBody, FeedKey, Phase, Row, child_body,
+    ChildBody, FeedKey, Phase, Preview, Row, child_body,
     item::{ItemBody, ToolKind},
     proto::{CAP_ITEMS, ReadError},
 };
@@ -203,8 +203,17 @@ fn message(s: &State, i: usize) -> El {
                         .max_lines(6),
                 ),
         ),
-        Row::Answer { text: value, .. } | Row::Text { text: value, .. } => card.child(
-            col()
+        Row::Answer { text: value, .. } | Row::Text { text: value, .. } => {
+            if s.separator(i) {
+                card = card.child(
+                    text("Новые сообщения")
+                        .key("new-messages")
+                        .w_full()
+                        .font(type_::LABEL)
+                        .color(t.accent),
+                );
+            }
+            let body = col()
                 .w_full()
                 .child(
                     el().key(keys::ANSWER_START)
@@ -220,8 +229,9 @@ fn message(s: &State, i: usize) -> El {
                         .h_full()
                         .max_h(ANSWER_EDGE)
                         .pin(Some(0.0), None, None, Some(0.0)),
-                ),
-        ),
+                );
+            card.child(s.measure_answer(i, body))
+        }
         Row::Prompt { text: value, .. } => card.padding(0.0).py(8.0).items_end().child(
             col()
                 .w_frac(0.88)
@@ -266,7 +276,7 @@ fn message(s: &State, i: usize) -> El {
                 tool_icon(*kind)
             };
             let title = format!("{glyph}  {}", line.trim_start_matches("• "));
-            card = if child.is_some() || !diffs.is_empty() {
+            card = if s.preview().is_none() && (child.is_some() || !diffs.is_empty()) {
                 let selected = key.clone();
                 card.child(button("tool-toggle", title, &t).tab_index(-1).on_press_tx(
                     move |s: &mut State, tx| {
@@ -370,7 +380,7 @@ fn delivered_prompt(s: &State, key: &cctg_client_core::FeedKey, i: usize) -> boo
     let Some(cctg_client_core::RowId::Item { offset, index }) = s.row_ids.get(i) else {
         return false;
     };
-    let Some(feed) = s.client.feeds().get(key) else {
+    let Some(feed) = s.client.feeds().window(key) else {
         return false;
     };
     let Some(item) = feed.items.get(&(*offset, *index)) else {
@@ -456,7 +466,28 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
         .focusable(true)
         .focus_ring(2.0, -2.0, t.accent)
         .on_key(keys::feed)
+        .on_any_press(|s: &mut State, _, p, tx| {
+            if p.x >= 0.
+                && p.y >= 0.
+                && p.x < p.w
+                && p.y < p.h
+                && !s.palette.is_open()
+                && !s.hubs_open
+                && !s.details_open
+                && !tx.focus_within(keys::FEED)
+            {
+                tx.focus(keys::FEED, false);
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_focus_within_change(|_: &mut State, _, tx| tx.wake_after(std::time::Duration::ZERO))
         .on_scroll_offset(move |p| scroll.set(Some(p)))
+        .drawn_rect_into(s.drawn_viewport())
+        .on_drawn_layout_tx(|_: &mut State, _, tx| {
+            tx.wake_after(std::time::Duration::ZERO);
+            tx.live_only();
+        })
         .on_layout_tx(move |s: &mut State, rect, tx| {
             if s.scroll.mount == mount {
                 s.viewport_measured(rect);
@@ -465,8 +496,12 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
             tx.live_only();
         });
     let old_hub = matches!(s.client.phase(), Phase::Attached { caps } if !caps.iter().any(|cap| cap == CAP_ITEMS));
-    let feed = s.open.as_ref().and_then(|key| s.client.feeds().get(key));
-    let caption = if old_hub {
+    let feed = s.open.as_ref().and_then(|key| s.client.feeds().window(key));
+    let caption = if let Some(Preview::Failed(why)) = s.preview() {
+        Some(read_error(*why))
+    } else if s.jump_failed() {
+        Some("Не удалось показать ответ. Перейдите ещё раз.")
+    } else if old_hub {
         Some("Hub без транскриптов, обновите его")
     } else if let Some(feed) = feed {
         if feed.removed {
@@ -485,7 +520,7 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
     } else {
         Some("Откройте сессию в дереве")
     };
-    if feed.is_some_and(|f| f.can_load_older()) {
+    if s.preview().is_none() && feed.is_some_and(|f| f.can_load_older()) {
         viewport = viewport.child(
             button("older", "Показать более ранние записи (Home)", t)
                 .tab_index(-1)
@@ -535,12 +570,19 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
     // submit is visible at once and a reader of the history keeps their
     // place. A delivered echo leaves the tail: its mark rides the mirrored
     // prompt row ([`delivered_prompt`]), the message is that row.
-    if let Some(key) = s.open.as_ref().filter(|key| key.agent.is_none()) {
+    if s.preview().is_none()
+        && let Some(key) = s.open.as_ref().filter(|key| key.agent.is_none())
+    {
         let echoes: Vec<_> = s
             .client
             .echoes(&key.session)
             .into_iter()
-            .filter(|echo| !matches!(echo.state, cctg_client_core::EchoState::Delivered))
+            .filter(|echo| {
+                !matches!(
+                    echo.state,
+                    cctg_client_core::EchoState::Delivered | cctg_client_core::EchoState::Failed(_)
+                )
+            })
             .collect();
         if !echoes.is_empty() {
             let mut column = col()
@@ -561,7 +603,7 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
             for echo in echoes {
                 column = column.child(echo_row(t, &echo));
             }
-            viewport = viewport.child(centre(column));
+            viewport = viewport.child(centre(column).key("echo-centre"));
         }
     }
     let viewport = viewport.scroll_bar(&s.kit);
@@ -572,6 +614,25 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
         .shrink()
         .min_h(0.0)
         .min_w(0.0);
+    if let Some(topic) = s.open_topic().filter(|t| t.first.is_some() && t.count > 0) {
+        feed_panel = feed_panel.child(
+            super::shell::action(
+                "jump-unread",
+                &format!("К первому непрочитанному · {}", topic.count),
+                t,
+                State::jump_unread,
+            )
+            .w_full(),
+        );
+    }
+    if s.preview().is_some() || s.jump_failed() {
+        feed_panel = feed_panel.child(super::shell::action(
+            "return-feed",
+            "К текущей ленте",
+            t,
+            State::return_to_feed,
+        ));
+    }
     if let Some(caption) = caption {
         feed_panel = feed_panel.child(
             text(caption)

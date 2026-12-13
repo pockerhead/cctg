@@ -148,6 +148,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.height = rect[3];
                 if layout != s.layout {
                     s.layout = layout;
+                    if layout != Layout::Narrow && s.hubs_open {
+                        s.hubs_open = false;
+                        tx.focus(
+                            if s.route == crate::state::Route::Session {
+                                crate::keys::FEED
+                            } else {
+                                crate::keys::SEARCH
+                            },
+                            true,
+                        );
+                    }
                     if layout == Layout::Narrow
                         && tx.focused().is_some_and(|key| key.starts_with("priority-"))
                     {

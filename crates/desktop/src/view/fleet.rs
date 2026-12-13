@@ -177,6 +177,91 @@ pub(crate) fn cards(s: &State) -> Vec<Card<'_>> {
     cards
 }
 
+/// Private totals use the whole authorized projection, not the filtered tree.
+#[derive(Default)]
+pub(crate) struct Totals {
+    pub all: Count,
+    pub domains: std::collections::HashMap<String, Count>,
+    pub slots: std::collections::HashMap<u32, Count>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Count {
+    pub value: u128,
+    pub incomplete: bool,
+}
+
+impl Count {
+    fn add(&mut self, other: Self) {
+        self.value += other.value;
+        self.incomplete |= other.incomplete;
+    }
+
+    pub fn display(self, compact: bool) -> Option<String> {
+        match (self.value, self.incomplete) {
+            (0, false) => None,
+            (0, true) => Some("?".into()),
+            (n, stale) => {
+                let digits = if compact && n > 99 {
+                    "99+".into()
+                } else {
+                    n.to_string()
+                };
+                Some(format!("{digits}{}", if stale { "?" } else { "" }))
+            }
+        }
+    }
+
+    pub fn label(self, title: &str) -> String {
+        match self.display(false) {
+            None => title.to_owned(),
+            Some(n) if self.incomplete => {
+                format!("{title} · Непрочитанные: {n} (данные неполные или устарели)")
+            }
+            Some(n) => format!("{title} · Непрочитанные: {n}"),
+        }
+    }
+}
+
+impl Totals {
+    pub fn collect(s: &State) -> Self {
+        let unread = s.client.unread();
+        let mut totals = Self::default();
+        if !unread.supported() {
+            return totals;
+        }
+        totals.all.incomplete = !unread.synced();
+        for card in cards(s) {
+            let slot = card.slot;
+            let domain = slot.domain.as_ref().map(|d| {
+                totals.domains.entry(d.key.clone()).or_insert(Count {
+                    incomplete: !unread.synced(),
+                    ..Default::default()
+                })
+            });
+            let Some(root) = root(s.client.fleet(), slot) else {
+                continue;
+            };
+            let count = Count {
+                value: unread
+                    .topic(slot.slot, &root.id)
+                    .map_or(0, |t| u128::from(t.count)),
+                incomplete: unread.fresh(slot.slot, &root.id).is_none(),
+            };
+            totals.slots.insert(slot.slot, count);
+            totals.all.add(count);
+            if let Some(domain) = domain {
+                domain.add(count);
+            }
+        }
+        totals
+    }
+
+    pub fn domain(&self, key: &str) -> Count {
+        self.domains.get(key).copied().unwrap_or_default()
+    }
+}
+
 pub(crate) fn normalized(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()

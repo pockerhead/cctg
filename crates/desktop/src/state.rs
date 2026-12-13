@@ -121,7 +121,13 @@ pub struct Staged {
     pub png: Vec<u8>,
 }
 
+mod reading;
+
 pub struct State {
+    window_focused: bool,
+    visit: reading::Visit,
+    pub(crate) totals: fleet::Totals,
+    pub(crate) hubs_open: bool,
     pub client: Client<Box<dyn Transport>, Box<dyn Store>>,
     pub detail: Detail,
     pub selected: Option<u32>,
@@ -191,6 +197,7 @@ pub struct State {
 
 #[derive(Default)]
 pub(crate) struct ScrollMemory {
+    reading: reading::Reading,
     pub pos: Rc<Cell<Option<ScrollPos>>>,
     pub mount: u64,
     pub viewport: Option<[f32; 4]>,
@@ -235,6 +242,10 @@ impl State {
         // One draw seeds the client's op ids (TASK-107) on native and wasm.
         let op_seed = xorshift(&mut rng);
         Self {
+            window_focused: false,
+            visit: Default::default(),
+            totals: Default::default(),
+            hubs_open: false,
             client: Client::new(
                 transport,
                 store,
@@ -378,6 +389,9 @@ impl State {
 
     pub fn command(&mut self, command: Command, tx: &mut Tx) {
         if matches!(command, Command::Forget | Command::Join { .. }) {
+            self.visit = Default::default();
+            self.hubs_open = false;
+            self.composer.clear();
             self.open = None;
             self.tree.clear();
             self.expanded.clear();
@@ -856,13 +870,16 @@ impl State {
     }
 
     pub(crate) fn open_feed(&mut self, slot: u32, key: Option<FeedKey>, tx: &mut Tx) {
-        self.set_route(Route::Session, Region::Feed);
+        self.set_route(Route::Session, Region::Feed, tx);
         if self.selected != Some(slot) || self.open != key {
             self.select(slot, key, None, tx);
         }
     }
 
     fn select(&mut self, slot: u32, key: Option<FeedKey>, position: Option<Position>, tx: &mut Tx) {
+        self.client.cancel_preview();
+        self.visit = Default::default();
+        self.hubs_open = false;
         self.selected = Some(slot);
         self.selected_root = self
             .slot(slot)
@@ -889,6 +906,8 @@ impl State {
             .viewport
             .is_some_and(|old| old[2..] != rect[2..])
             && self.scroll.pending.is_none()
+            && !self.revealing()
+            && self.preview().is_none()
         {
             self.scroll.pending = self
                 .scroll
@@ -900,7 +919,7 @@ impl State {
         self.scroll.viewport = Some(rect);
     }
 
-    pub(crate) fn suspend_feed(&mut self) {
+    pub(crate) fn suspend_feed(&mut self, tx: &mut Tx) {
         if self.route == Route::Session
             && self.scroll.pending.is_none()
             && let Some(position) = self.sample_position()
@@ -909,12 +928,18 @@ impl State {
             self.position = Some(position);
             self.save_view();
         }
+        if self.preview().is_some() {
+            self.client.cancel_preview();
+            self.refresh_rows(tx);
+        }
+        self.hubs_open = false;
+        self.visit = Default::default();
         self.reset_sampler(self.position.or(Some(Position::Tail)));
     }
 
-    pub(crate) fn set_route(&mut self, route: Route, region: Region) {
+    pub(crate) fn set_route(&mut self, route: Route, region: Region, tx: &mut Tx) {
         if self.route != route {
-            self.suspend_feed();
+            self.suspend_feed(tx);
             self.details_open = false;
             if let Some(key) = &mut self.tree_cursor {
                 let base = key.strip_prefix("sidebar-").unwrap_or(key.as_str());
@@ -927,6 +952,9 @@ impl State {
         }
         self.route = route;
         self.region = region;
+        if route == Route::Session {
+            self.sync_visit(tx);
+        }
     }
 
     fn reset_sampler(&mut self, position: Option<Position>) {
@@ -948,7 +976,9 @@ impl State {
     }
 
     pub(crate) fn older(&mut self, tx: &mut Tx) {
-        if let Some(key) = self.open.clone() {
+        if self.preview().is_none()
+            && let Some(key) = self.open.clone()
+        {
             self.command(Command::Older(key), tx);
         }
     }
@@ -964,7 +994,9 @@ impl State {
         if self.cold_restore.is_none() && self.selected.is_some() {
             self.save_view();
         }
-        self.scroll.pending = position.map(PendingRestore::new);
+        if self.preview().is_none() && !self.revealing() {
+            self.scroll.pending = position.map(PendingRestore::new);
+        }
         self.scroll.seen = None;
         self.refresh_rows(tx);
         tx.wake_after(Duration::ZERO);
@@ -982,6 +1014,9 @@ impl State {
     }
 
     pub(crate) fn activate_row(&mut self, index: usize, tx: &mut Tx) {
+        if self.preview().is_some() {
+            return;
+        }
         let Some(row) = self.rows.get(index) else {
             return;
         };
@@ -1022,15 +1057,24 @@ impl State {
     }
 
     fn refresh_rows(&mut self, tx: &mut Tx) {
+        self.totals = fleet::Totals::collect(self);
+        self.sync_visit(tx);
+        let preview = self.preview().is_some();
         let feed = self
             .open
             .as_ref()
-            .and_then(|key| self.client.feeds().get(key));
+            .and_then(|key| self.client.feeds().window(key));
         if let Some(feed) = feed {
             let projection = feed.projected_rows(self.detail);
             let generation = feed.generation();
-            let old = self.generation.replace(generation);
+            let old = if preview {
+                None
+            } else {
+                self.generation.replace(generation)
+            };
             if old.is_some_and(|old| old != generation) {
+                self.visit = Default::default();
+                self.sync_visit(tx);
                 self.position = None;
                 self.reset_sampler(Some(Position::Tail));
                 if tx.focused() == Some(keys::FEED) {
@@ -1039,10 +1083,13 @@ impl State {
                 self.save_view();
             }
             if !Arc::ptr_eq(&projection.rows, &self.rows) {
+                self.project(&projection);
                 let key = self.open.as_ref().expect("projected feed");
                 let session = row_key_segment(&key.session);
                 let agent = key.agent.as_deref().map(row_key_segment);
-                let scope = if let Some(agent) = agent {
+                let scope = if preview {
+                    format!("preview-{generation}:{session}")
+                } else if let Some(agent) = agent {
                     format!("msg-{generation}:{session}:agent:{agent}")
                 } else {
                     format!("msg-{generation}:{session}:root")
@@ -1074,6 +1121,9 @@ impl State {
     }
 
     fn sample_position(&self) -> Option<Position> {
+        if self.preview().is_some() || self.revealing() {
+            return None;
+        }
         let [_, top, _, height] = self.scroll.viewport?;
         let pos = self.scroll.pos.get()?;
         if height <= 0.0 || pos.viewport[1] <= 0.0 || self.scroll.visible.is_empty() {
@@ -1239,10 +1289,14 @@ pub(crate) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         s.refresh_rows(tx);
     }
     s.wake(tx);
-    if s.route == Route::Session
-        && !s.join_screen()
-        && !s.confirm_forget
-        && !s.restore_position(tx)
+    let session = s.route == Route::Session && !s.join_screen() && !s.confirm_forget;
+    let jumping = s.revealing();
+    let redraw = session && s.reveal(tx);
+    let restoring = session && !jumping && s.preview().is_none() && s.restore_position(tx);
+    s.sample_answers(t, jumping || restoring, tx);
+    if session
+        && !jumping
+        && !restoring
         && let Some(position) = s.sample_position()
     {
         if s.position == Some(position) {
@@ -1269,7 +1323,7 @@ pub(crate) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     s.scroll
         .rects
         .retain(|key, _| nearby.clone().any(|i| s.row_keys.get(i) == Some(key)));
-    s.client.rev() != rev
+    redraw || s.client.rev() != rev
 }
 
 fn link_error(error: LinkError) -> &'static str {

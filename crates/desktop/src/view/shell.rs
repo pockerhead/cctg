@@ -11,6 +11,7 @@ use rune_kit::{Combobox, Placement, ScrollBar};
 pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) -> El {
     let narrow = layout == Layout::Narrow;
     let wide = layout == Layout::Wide;
+    let mobile = narrow && s.client.unread().supported();
     let base = col().key("shell").w_full().h_full();
     if s.join_screen() || s.confirm_forget {
         return base
@@ -72,7 +73,14 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
             }
             bar = bar.child(menu.take().expect("commands"));
         }
-        content = content.child(bar).child(dashboard::dashboard(s, t, layout));
+        if mobile {
+            bar = bar.child(tree::mobile_toggle(s, t));
+        }
+        content = content.child(bar);
+        if mobile && s.hubs_open {
+            content = content.child(tree::mobile_domains(s, t));
+        }
+        content = content.child(dashboard::dashboard(s, t, layout));
         return base.child(columns.child(content));
     }
     if !narrow {
@@ -124,6 +132,9 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
     if !wide {
         modes = modes.child(action("details-trigger", "Детали", t, keys::open_details));
     }
+    if mobile {
+        modes = modes.child(tree::mobile_toggle(s, t));
+    }
     let heading = if narrow {
         col().w_full().child(header).child(
             modes
@@ -147,8 +158,11 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
         .min_h(0.0)
         .min_w(0.0)
         .fill(t.canvas.alpha(0.35))
-        .child(heading)
-        .child(list::conversation(s, t));
+        .child(heading);
+    if mobile && s.hubs_open {
+        center = center.child(tree::mobile_domains(s, t));
+    }
+    center = center.child(list::conversation(s, t));
     if let Some(activity) = detail::activity(s, t, narrow) {
         center = center.child(activity);
     }
@@ -174,7 +188,11 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
 }
 
 fn connection(s: &State, t: &Tokens) -> El {
-    text(detail::connection(s))
+    let mut connection = detail::connection(s);
+    if matches!(s.client.phase(), Phase::Attached { .. }) && !s.client.unread().supported() {
+        connection.push_str(" · Непрочитанные не поддерживаются");
+    }
+    text(connection)
         .key("connection")
         .font(type_::LABEL)
         .color(t.muted)
