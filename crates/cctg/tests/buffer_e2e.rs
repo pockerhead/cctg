@@ -196,6 +196,7 @@ async fn kept_messages_reach_the_resumed_session_over_tcp_once_in_order() {
         host: "box".into(),
         cwd: CWD.into(),
         claude_pid: Some(11),
+        reply_permits: false,
         verdict_ack: true,
         transcript_reads: false,
         console_keys: false,
@@ -230,6 +231,7 @@ async fn kept_messages_reach_the_resumed_session_over_tcp_once_in_order() {
             files: true,
             heartbeat: true,
             albums: true,
+            reply_permits: None,
             file_grant: true,
         }
     );
@@ -353,6 +355,7 @@ async fn a_burst_reaches_a_live_session_over_tcp_as_one_inbound() {
         host: "box".into(),
         cwd: CWD.into(),
         claude_pid: Some(10),
+        reply_permits: false,
         verdict_ack: true,
         transcript_reads: false,
         console_keys: false,

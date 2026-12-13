@@ -143,6 +143,9 @@ pub struct Register {
     /// hub then takes a verdict handed to their link as delivered.
     #[serde(default)]
     pub verdict_ack: bool,
+    /// Request a connection-bound reservation before sending reply text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_permits: bool,
     /// The agent answers `transcript_read` with `transcript_chunk` (TASK-016).
     /// Agents built before leave it out and are never asked.
     #[serde(default)]
@@ -282,6 +285,17 @@ pub enum AgentMsg {
     Register(Register),
     /// Text from the channel `reply` tool, for the session's topic.
     Reply {
+        text: String,
+    },
+    ReserveReply {
+        link: u64,
+        id: u64,
+        bytes: usize,
+    },
+    SubmitReply {
+        link: u64,
+        id: u64,
+        permit: u64,
         text: String,
     },
     PermissionRequest(PermissionRequest),
@@ -734,6 +748,8 @@ impl Kinds for AgentMsg {
         "hello",
         "register",
         "reply",
+        "reserve_reply",
+        "submit_reply",
         "permission_request",
         "permission_ack",
         "transcript_chunk",
@@ -793,6 +809,18 @@ pub enum HubMsg {
         /// its local cancel knowledge alone.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         file_grant: bool,
+        /// Fresh on every connection. Only present after bilateral opt-in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_permits: Option<u64>,
+    },
+    ReplyPermit {
+        id: u64,
+        permit: u64,
+    },
+    /// Accepted by the hub, not necessarily delivered to Telegram.
+    ReplyResult {
+        id: u64,
+        accepted: bool,
     },
     Rejected {
         reason: Rejection,
@@ -946,6 +974,8 @@ pub enum HubMsg {
 impl Kinds for HubMsg {
     const KINDS: &'static [&'static str] = &[
         "registered",
+        "reply_permit",
+        "reply_result",
         "rejected",
         "inbound",
         "permission_verdict",
@@ -1613,6 +1643,7 @@ mod tests {
                 host: "box".into(),
                 cwd: "C:\\work\\app".into(),
                 claude_pid: Some(4242),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: true,
                 console_keys: true,
@@ -1629,6 +1660,17 @@ mod tests {
             }),
             AgentMsg::Reply {
                 text: "multi\nline \u{2014} text".into(),
+            },
+            AgentMsg::ReserveReply {
+                link: 7,
+                id: 1,
+                bytes: 5,
+            },
+            AgentMsg::SubmitReply {
+                link: 7,
+                id: 1,
+                permit: u64::MAX,
+                text: "hello".into(),
             },
             AgentMsg::PermissionRequest(PermissionRequest {
                 request_id: "abcde".into(),
@@ -1807,13 +1849,23 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false,
             },
             HubMsg::Registered {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
+            },
+            HubMsg::ReplyPermit {
+                id: 1,
+                permit: u64::MAX,
+            },
+            HubMsg::ReplyResult {
+                id: 1,
+                accepted: false,
             },
             HubMsg::Ping,
             HubMsg::Bound {
@@ -2085,6 +2137,7 @@ mod tests {
                 host: "h".into(),
                 cwd: "/w".into(),
                 claude_pid: None,
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: false,
@@ -2252,6 +2305,7 @@ mod tests {
             decode::<AgentMsg>(line),
             Ok(AgentMsg::Register(Register {
                 front_files: false,
+                reply_permits: false,
                 verdict_ack: true,
                 ..
             }))
@@ -2317,6 +2371,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false,
             })
         );
@@ -2370,6 +2425,7 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false,
             })
         );
@@ -2394,6 +2450,7 @@ mod tests {
             host: "h".into(),
             cwd: "/w".into(),
             claude_pid: None,
+            reply_permits: false,
             verdict_ack: true,
             transcript_reads: true,
             console_keys: true,
@@ -2567,6 +2624,7 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false,
             })
         );
@@ -2575,6 +2633,7 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false,
             }),
             [
@@ -2588,6 +2647,7 @@ mod tests {
             files: true,
             heartbeat: false,
             albums: true,
+            reply_permits: None,
             file_grant: true,
         }))
         .unwrap();
@@ -2600,6 +2660,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false,
             })
         );

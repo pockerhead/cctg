@@ -246,6 +246,7 @@ impl Claude {
             host: "box".into(),
             cwd: r"C:\w\p".into(),
             claude_pid: Some(pid),
+            reply_permits: false,
             verdict_ack: true,
             transcript_reads: false,
             console_keys: false,
@@ -830,6 +831,7 @@ async fn files_go_both_ways_and_never_reach_the_logs() {
             files: true,
             heartbeat: true,
             albums: true,
+            reply_permits: None,
             file_grant: true,
         }
     );

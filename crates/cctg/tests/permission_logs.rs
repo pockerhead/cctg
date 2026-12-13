@@ -184,6 +184,7 @@ async fn permission_relay_logs_carry_no_request_and_no_user_id() {
                 host: "box".into(),
                 cwd: r"C:\w\p".into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: false,
                 console_keys: false,

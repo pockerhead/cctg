@@ -173,6 +173,7 @@ async fn command_logs_carry_no_paths() {
                 host: "box".into(),
                 cwd: r"C:\w\app".into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: false,

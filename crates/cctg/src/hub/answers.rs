@@ -374,17 +374,17 @@ impl Store {
         result
     }
 
-    /// The hook supplies no clearance to write arbitrary assistant text.
+    /// Neither hook nor agent supplies clearance to write arbitrary assistant text.
     /// Reserve RAM and commit the dedup key and in-flight markers in the SAME
     /// write: there is no fallible second start between acceptance and handoff.
-    pub fn admit_stop(
+    pub fn admit_handoff(
         &mut self,
         mut permit: Permit,
         binding: Binding,
         text: String,
         targets: &[Target],
     ) -> Result<Option<StopBundle>, Error> {
-        if permit.key.is_reply() || targets.iter().any(|t| t.parts != 1) {
+        if permit.key.is_reply() != binding.conn.is_some() || targets.iter().any(|t| t.parts != 1) {
             return Err(Error::Invalid);
         }
         let result = self.insert(&mut permit, binding, text, Retention::Memory, targets, true);
@@ -392,9 +392,9 @@ impl Store {
         if result? == Ack::Duplicate {
             return Ok(None);
         }
-        let entry = self.entries.last().expect("inserted Stop");
+        let entry = self.entries.last().expect("inserted answer");
         Ok(Some(StopBundle {
-            body: entry.memory.clone().expect("RAM-only Stop"),
+            body: entry.memory.clone().expect("RAM-only answer"),
             parts: entry
                 .pending
                 .copies

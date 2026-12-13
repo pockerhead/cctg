@@ -425,6 +425,7 @@ pub enum LinkEvent {
     Up {
         files: bool,
         albums: bool,
+        reply_permits: Option<u64>,
         file_grant: bool,
     },
     /// The link dropped; reconnecting.
@@ -473,6 +474,7 @@ async fn run(
                 files,
                 albums,
                 heartbeat,
+                reply_permits,
                 file_grant,
             }) => {
                 attempt = 0;
@@ -487,6 +489,7 @@ async fn run(
                     .send(LinkEvent::Up {
                         files,
                         albums,
+                        reply_permits,
                         file_grant,
                     })
                     .await
@@ -497,6 +500,7 @@ async fn run(
                 let heartbeat =
                     (config.register.heartbeat && heartbeat).then_some(config.heartbeat);
                 let link = Link {
+                    reply_permits,
                     reader,
                     write,
                     heartbeat,
@@ -550,6 +554,7 @@ struct Linked {
     files: bool,
     albums: bool,
     heartbeat: bool,
+    reply_permits: Option<u64>,
     file_grant: bool,
 }
 
@@ -580,6 +585,7 @@ async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
                 files,
                 albums,
                 heartbeat,
+                reply_permits,
                 file_grant,
             } => Ok(Linked {
                 reader,
@@ -587,6 +593,7 @@ async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
                 files,
                 albums,
                 heartbeat,
+                reply_permits: reply_permits.filter(|_| config.register.reply_permits),
                 file_grant,
             }),
             HubMsg::Rejected { reason } => Err(ConnectError::Rejected(reason)),
@@ -600,6 +607,7 @@ async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
 
 /// One registered connection; `heartbeat` when both ends keep one.
 struct Link {
+    reply_permits: Option<u64>,
     reader: LinkRead,
     write: LinkWrite,
     heartbeat: Option<Heartbeat>,
@@ -622,6 +630,7 @@ async fn serve(
 ) -> bool {
     let status = config.status.as_ref();
     let Link {
+        reply_permits,
         reader,
         mut write,
         heartbeat,
@@ -721,6 +730,17 @@ async fn serve(
             },
         };
         if let Some(msg) = due {
+            // The outbox survives reconnects. A request or body never does,
+            // in particular when the next hub only understands legacy Reply.
+            match &msg {
+                AgentMsg::ReserveReply { link, .. } | AgentMsg::SubmitReply { link, .. }
+                    if Some(*link) != reply_permits =>
+                {
+                    continue;
+                }
+                AgentMsg::Reply { .. } if reply_permits.is_some() => continue,
+                _ => {}
+            }
             if let Err(error) = write_agent_msg(&mut write, &msg).await {
                 debug!(%error, "write to hub failed");
                 break false;
@@ -952,6 +972,7 @@ pub async fn run_stdio() -> i32 {
                 host: config.host.clone(),
                 cwd: device::canonical_cwd(&current_dir()),
                 claude_pid,
+                reply_permits: true,
                 verdict_ack: true,
                 transcript_reads: true,
                 console_keys: console.is_some(),
@@ -1258,6 +1279,9 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
         .clone()
         .map(|outbox| spawn_sender(outbox, dirs.work.clone(), dirs.sandbox.clone(), albums));
     let mut server = channel::Server::new(hub);
+    if worker.is_some() {
+        server.require_registration();
+    }
     if worker.as_ref().is_some_and(|worker| worker.resumed) {
         server = server.initialized();
         output.write_all(&channel::tools_changed()).await?;
@@ -1308,7 +1332,9 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
     loop {
         let deadline = leaving.as_ref().and_then(Leaving::until);
         let grant_deadline = grants.iter().map(|(_, at, ..)| *at).min();
+        let reply_deadline = server.reply_deadline();
         let lines = tokio::select! {
+            ()=sleep_until(reply_deadline.unwrap_or_else(Instant::now)), if reply_deadline.is_some()=>server.cancel_reply(),
             frame = frames.recv(), if frames_open => match frame {
                 Some(Frame::Line(line)) => {
                     let mut lines = server.on_line(&line);
@@ -1732,7 +1758,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                         None => Vec::new(),
                     }
                 }
-                Some(event @ LinkEvent::Up { files, albums, file_grant: grant }) => {
+                Some(event @ LinkEvent::Up { files, albums, file_grant: grant, .. }) => {
                     hub_files = files;
                     file_grant = grant;
                     hub_albums.send_replace(files && albums);
@@ -1761,7 +1787,7 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                 Some(event) => server.on_link(event),
                 None => {
                     events = None;
-                    Vec::new()
+                    server.on_link(LinkEvent::Down)
                 }
             },
             answer = recv_answer(&mut sender), if sender.is_some() => match answer {
@@ -2937,6 +2963,7 @@ mod tests {
             host: "box".into(),
             cwd: "/w".into(),
             claude_pid: None,
+            reply_permits: false,
             verdict_ack: true,
             transcript_reads: true,
             console_keys: false,
@@ -3087,6 +3114,7 @@ mod tests {
             LinkEvent::Up {
                 files: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true
             }
         );
@@ -3097,6 +3125,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: true,
+                reply_permits: None,
                 file_grant: false,
             })
             .await
@@ -3107,6 +3136,7 @@ mod tests {
                 files: true,
                 heartbeat: false,
                 albums: true,
+                reply_permits: None,
                 file_grant: false,
             })
         );
@@ -3563,6 +3593,7 @@ mod tests {
                 files: false,
                 heartbeat: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false,
             },
         )
@@ -3573,6 +3604,7 @@ mod tests {
             LinkEvent::Up {
                 files: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false
             }
         );
@@ -3665,6 +3697,7 @@ mod tests {
             files: false,
             heartbeat,
             albums: false,
+            reply_permits: None,
             file_grant: false,
         };
         wire::write_msg(&mut write, &registered).await.unwrap();
@@ -3690,6 +3723,7 @@ mod tests {
             LinkEvent::Up {
                 files: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false
             }
         );
@@ -3710,6 +3744,7 @@ mod tests {
             LinkEvent::Up {
                 files: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false
             }
         );
@@ -3732,6 +3767,7 @@ mod tests {
                 LinkEvent::Up {
                     files: false,
                     albums: false,
+                    reply_permits: None,
                     file_grant: false
                 }
             );
@@ -3767,6 +3803,7 @@ mod tests {
             LinkEvent::Up {
                 files: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true
             }
         );
@@ -4132,6 +4169,7 @@ mod tests {
             LinkEvent::Up {
                 files: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false
             }
         );
@@ -4155,6 +4193,7 @@ mod tests {
             LinkEvent::Up {
                 files: false,
                 albums: false,
+                reply_permits: None,
                 file_grant: false
             }
         );
@@ -4684,6 +4723,7 @@ mod tests {
                 files: false,
                 albums: false,
                 heartbeat: false,
+                reply_permits: None,
                 file_grant: false,
             },
         )
@@ -5152,6 +5192,7 @@ mod tests {
                 files,
                 albums,
                 heartbeat: false,
+                reply_permits: None,
                 file_grant,
             },
         )

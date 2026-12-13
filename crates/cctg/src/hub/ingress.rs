@@ -39,6 +39,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+pub(super) mod replies;
 use super::answers::pool::{Lane, Lease, Pool};
 use super::devices::{Devices, JoinError, Who};
 use super::front::{self, Front, Out};
@@ -316,6 +317,11 @@ impl CancelledFiles {
 /// What the agent link hands to the hub. `conn` numbers are unique per hub run.
 #[derive(Debug)]
 pub enum AgentEvent {
+    Reply {
+        conn: u64,
+        received_at: Instant,
+        input: replies::ReplyInput,
+    },
     Registered {
         conn: u64,
         register: Register,
@@ -354,7 +360,7 @@ pub async fn serve_agents_with(
     events: mpsc::Sender<AgentEvent>,
     heartbeat: Heartbeat,
 ) {
-    serve_agents_inner(listener, auth, events, heartbeat, None, MAX_AGENTS).await;
+    serve_agents_inner(listener, auth, events, heartbeat, None, MAX_AGENTS, None).await;
 }
 
 /// [`serve_agents`] that also takes frontend links (TASK-101) on the same
@@ -372,6 +378,27 @@ pub async fn serve_agents_and_frontends(
         Heartbeat::default(),
         Some(front),
         MAX_AGENTS,
+        None,
+    )
+    .await;
+}
+
+pub(super) async fn serve_reply_agents(
+    listener: impl Into<Listener>,
+    auth: impl Into<Devices>,
+    events: mpsc::Sender<AgentEvent>,
+    front: Option<Front>,
+    pool: Pool,
+    heartbeat: Heartbeat,
+) {
+    serve_agents_inner(
+        listener,
+        auth,
+        events,
+        heartbeat,
+        front,
+        MAX_AGENTS,
+        Some(pool),
     )
     .await;
 }
@@ -383,6 +410,7 @@ async fn serve_agents_inner(
     heartbeat: Heartbeat,
     front: Option<Front>,
     max_agents: usize,
+    answers: Option<Pool>,
 ) {
     let Listener {
         tcp: listener,
@@ -420,6 +448,7 @@ async fn serve_agents_inner(
                     pre_auth!(gate, peer, %peer, "too many agent connections; refused");
                     continue;
                 };
+                let answers=answers.clone();
                 let conn = next_conn.fetch_add(1, Ordering::Relaxed);
                 let (devices, events, incoming, gate, front) = (
                     devices.clone(),
@@ -447,6 +476,7 @@ async fn serve_agents_inner(
                             handshake,
                             heartbeat,
                             front.as_ref(),
+                            answers,
                         )
                         .await;
                     }
@@ -564,6 +594,7 @@ async fn agent_session(
     pre_auth: Handshake,
     heartbeat: Heartbeat,
     front: Option<&Front>,
+    answers: Option<Pool>,
 ) -> Option<FrontLink> {
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
@@ -653,6 +684,16 @@ async fn agent_session(
     let mut liveness = Liveness::new(register.heartbeat.then_some(heartbeat));
     let (to_agent, mut outbound) = mpsc::channel(TO_AGENT_QUEUE);
     let cancelled_files = CancelledFiles::default();
+    let reply_permits = (register.reply_permits && answers.is_some()).then(wire::random_u64);
+    let close = Arc::new(tokio::sync::Notify::new());
+    let replies = answers.map(|pool| replies::Reader {
+        pool,
+        link: reply_permits,
+        port: Default::default(),
+        outbound: to_agent.clone(),
+        close: close.clone(),
+        last_id: None,
+    });
     let registered = AgentEvent::Registered {
         conn,
         register,
@@ -666,6 +707,7 @@ async fn agent_session(
         files: true,
         heartbeat: true,
         albums: true,
+        reply_permits,
         file_grant: true,
     };
     if events.send(registered).await.is_err() || write_hub_msg(&mut write, &answer).await.is_err() {
@@ -675,7 +717,7 @@ async fn agent_session(
     info!(conn, session, "agent registered");
 
     let (frames_tx, mut frames) = mpsc::channel(TO_AGENT_QUEUE);
-    let reader_task = ReadTask::spawn(read_agent_frames(reader, frames_tx));
+    let reader_task = ReadTask::spawn(read_agent_frames(reader, frames_tx, replies));
     let mut outbound_open = true;
     loop {
         let next_beat = liveness.next();
@@ -685,8 +727,13 @@ async fn agent_session(
                     liveness.heard();
                 }
                 match frame {
-                    Some((_, Ok(AgentMsg::Ping))) => {}
-                    Some((received_at, Ok(
+                    Some((_, Ok(Frame::Other(AgentMsg::Ping)))) => {}
+                    Some((received_at, Ok(Frame::Reply(input))))=>{
+                        // No waiting for actor space, a permit, or disk. Drop
+                        // returns busy (legacy: close this connection only).
+                        let _=events.try_send(AgentEvent::Reply{conn,received_at,input});
+                    }
+                    Some((received_at, Ok(Frame::Other(
                         msg @ (AgentMsg::Reply { .. }
                         | AgentMsg::PermissionRequest(_)
                         | AgentMsg::PermissionAck { .. }
@@ -701,7 +748,7 @@ async fn agent_session(
                         | AgentMsg::SessionAnswer { .. }
                         | AgentMsg::StatusLine { .. }
                         | AgentMsg::SandboxAnswer { .. }),
-                    ))) => {
+                    )))) => {
                         if events.send(AgentEvent::Message { conn, received_at, msg }).await.is_err() {
                             break;
                         }
@@ -720,6 +767,7 @@ async fn agent_session(
                     None => break,
                 }
             }
+            ()=close.notified()=>break,
             msg = outbound.recv(), if outbound_open => match msg {
                 Some(msg) => {
                     // Frames of a transfer the slots actor cancelled while
@@ -768,14 +816,33 @@ async fn agent_session(
     None
 }
 
+enum Frame {
+    Other(AgentMsg),
+    Reply(replies::ReplyInput),
+}
+
 async fn read_agent_frames(
     mut reader: BufReader<ReadHalf<Stream>>,
-    frames: mpsc::Sender<(Instant, Result<AgentMsg, WireError>)>,
+    frames: mpsc::Sender<(Instant, Result<Frame, WireError>)>,
+    mut replies: Option<replies::Reader>,
 ) {
     let mut line = Vec::new();
     loop {
         let frame = match wire::read_line(&mut reader, &mut line).await {
-            Ok(()) => (Instant::now(), wire::decode::<AgentMsg>(&line)),
+            Ok(()) => {
+                let at = Instant::now();
+                let msg = match (wire::decode::<AgentMsg>(&line), &mut replies) {
+                    (Ok(msg), Some(reader)) => match reader.frame(msg) {
+                        Some(frame) => Ok(frame),
+                        None => {
+                            line.clear();
+                            continue;
+                        }
+                    },
+                    (other, _) => other.map(Frame::Other),
+                };
+                (at, msg)
+            }
             Err(error) => {
                 let _ = frames.send((Instant::now(), Err(error))).await;
                 return;
@@ -1792,6 +1859,7 @@ mod tests {
             host: "box".into(),
             cwd: "/w".into(),
             claude_pid: None,
+            reply_permits: false,
             verdict_ack: false,
             transcript_reads: false,
             console_keys: false,
@@ -1895,6 +1963,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -2045,6 +2114,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -2119,6 +2189,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -2139,6 +2210,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
             .await
@@ -2149,6 +2221,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -2172,6 +2245,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -2221,6 +2295,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -2896,6 +2971,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -3140,6 +3216,7 @@ mod tests {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -3696,6 +3773,7 @@ mod tests {
             Heartbeat::default(),
             Some(front.clone()),
             1,
+            None,
         ));
 
         let mut link = Peer::connect(addr).await;

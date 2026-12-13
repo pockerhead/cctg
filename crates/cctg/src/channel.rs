@@ -125,6 +125,7 @@ pub enum Hub {
 }
 
 pub struct Server {
+    replies: replies::Replies,
     hub: Hub,
     hub_up: bool,
     initialized: bool,
@@ -143,6 +144,8 @@ pub struct FileCall {
     pub caption: Option<String>,
 }
 
+mod replies;
+
 impl Server {
     pub fn new(hub: Hub) -> Self {
         Self {
@@ -152,6 +155,7 @@ impl Server {
             held: VecDeque::new(),
             recent_permissions: VecDeque::new(),
             file_calls: Vec::new(),
+            replies: Default::default(),
         }
     }
 
@@ -222,13 +226,18 @@ impl Server {
     /// Link state and hub messages.
     pub fn on_link(&mut self, event: LinkEvent) -> Vec<Vec<u8>> {
         match event {
-            LinkEvent::Up { .. } => {
+            LinkEvent::Up { reply_permits, .. } => {
+                self.replies.link = reply_permits;
                 self.hub_up = true;
                 Vec::new()
             }
             LinkEvent::Down => {
                 self.hub_up = false;
-                Vec::new()
+                self.cancel_reply()
+            }
+            LinkEvent::Message(HubMsg::ReplyPermit { id, permit }) => self.granted(id, permit),
+            LinkEvent::Message(HubMsg::ReplyResult { id, accepted }) => {
+                self.reply_result(id, accepted)
             }
             LinkEvent::Message(HubMsg::Inbound { content, meta }) => {
                 let line = notification(
@@ -406,7 +415,7 @@ impl Server {
                     .and_then(Value::as_str);
                 let arguments = params.and_then(|params| params.get("arguments"));
                 match name {
-                    Some(REPLY_TOOL) => result(id, self.reply(arguments)),
+                    Some(REPLY_TOOL) => return self.reply(id, arguments),
                     Some(SEND_FILE_TOOL) => return self.send_file(id, arguments),
                     Some(_) => error(id, INVALID_PARAMS, "Unknown tool"),
                     None => error(id, INVALID_PARAMS, "tools/call needs a tool name"),
@@ -466,22 +475,27 @@ impl Server {
 
     /// The `reply` tool. Input problems are tool errors (`isError`), so
     /// Claude can correct them; only protocol problems are JSON-RPC errors.
-    fn reply(&mut self, arguments: Option<&Value>) -> Value {
+    fn reply(&mut self, id: &Value, arguments: Option<&Value>) -> Option<Vec<u8>> {
         let text = arguments
             .and_then(|arguments| arguments.get("text"))
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty());
         let Some(text) = text else {
-            return tool_result("reply needs a non-empty `text` string", true);
+            return Some(tool_answer(
+                id,
+                "reply needs a non-empty `text` string",
+                true,
+            ));
         };
         let outbox = match &self.hub {
-            Hub::Off(reason) => return tool_result(reason.text(), true),
+            Hub::Off(reason) => return Some(tool_answer(id, reason.text(), true)),
             Hub::Link(outbox) => outbox,
         };
-        let reply = AgentMsg::Reply {
-            text: cap(text.to_owned(), MAX_REPLY),
-        };
-        match outbox.try_send(reply) {
+        let text = cap(text.to_owned(), MAX_REPLY);
+        if self.replies.link.is_some() || (!self.hub_up && self.replies.require_registration) {
+            return self.reserve_reply(id, text);
+        }
+        let answer = match outbox.try_send(AgentMsg::Reply { text }) {
             Ok(()) if self.hub_up => {
                 tool_result("Sent to the Telegram topic of this session.", false)
             }
@@ -490,7 +504,8 @@ impl Server {
                 false,
             ),
             Err(_) => tool_result("The cctg hub queue is full; the reply was not sent.", true),
-        }
+        };
+        Some(result(id, answer))
     }
 }
 
@@ -1011,6 +1026,7 @@ mod tests {
         server.on_link(LinkEvent::Up {
             files: true,
             albums: true,
+            reply_permits: None,
             file_grant: false,
         });
         let answer = one(&mut server, call);

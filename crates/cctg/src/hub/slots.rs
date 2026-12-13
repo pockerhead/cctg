@@ -2075,7 +2075,7 @@ struct Choosing {
 /// The agent reply tool and the Stop answer share formatting, not addressing.
 #[derive(Clone, Copy)]
 enum TextKind {
-    Reply,
+    Reply(Option<StopKey>),
     Answer(Option<AnswerOrigin>),
     Admitted(Option<AnswerOrigin>, StopKey),
 }
@@ -2086,6 +2086,7 @@ impl TextKind {
 
     fn stop(self) -> Option<StopKey> {
         match self {
+            Self::Reply(key) => key,
             Self::Admitted(_, key) => Some(key),
             _ => None,
         }
@@ -2093,7 +2094,7 @@ impl TextKind {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Reply => "reply",
+            Self::Reply(_) => "reply",
             Self::Answer(_) | Self::Admitted(..) => "answer",
         }
     }
@@ -2105,7 +2106,7 @@ impl TextKind {
 /// `split_markdown_for_telegram`, or one document when it prefers a file.
 fn text_ops(place: Place, session: &str, text: &str, kind: TextKind, rich: bool) -> Vec<Op> {
     let (notify, origin) = match kind {
-        TextKind::Reply => (false, None),
+        TextKind::Reply(_) => (false, None),
         TextKind::Answer(origin) | TextKind::Admitted(origin, _) => (true, origin),
     };
     let kind = kind.name();
@@ -3508,7 +3509,7 @@ impl Slots {
             .map(|hearing| hearing.until)
             .chain(self.showing.values().map(|showing| showing.until))
             .fold(deadline, Instant::min);
-        let deadline = self.unread.deadline(deadline);
+        let deadline = self.reply_deadline(self.unread.deadline(deadline));
         // The next pulse read while a frontend is attached (TASK-101): it
         // must not wait for Telegram or a hook.
         let deadline = self
@@ -3618,6 +3619,16 @@ impl Slots {
                 // A link that came back takes the answers that wait for it.
                 self.push_selected(Some(&session));
                 self.sync_waiting(&session);
+            }
+            AgentEvent::Reply {
+                conn,
+                received_at,
+                input,
+            } => {
+                if self.conns.contains_key(&conn) {
+                    let session = self.session_at(conn, received_at);
+                    self.offer_reply(conn, &session, input);
+                }
             }
             AgentEvent::Message {
                 conn,
@@ -9315,16 +9326,16 @@ impl Slots {
         };
         let ordinal = self.ordinal(slot);
         let Some(place) = self.registry.place(slot) else {
-            if !self.wait_for_topic(slot, &session, text, TextKind::Reply) {
+            if !self.wait_for_topic(slot, &session, text, TextKind::Reply(None)) {
                 warn!(ordinal, "reply for a slot without a topic yet; dropped");
             }
             return;
         };
         if self.behind_drain(slot, Instant::now()) {
-            self.hold_after_separator(slot, place, &session, text, TextKind::Reply);
+            self.hold_after_separator(slot, place, &session, text, TextKind::Reply(None));
             return;
         }
-        if let Some(parts) = self.send_text(place, &session, text, TextKind::Reply) {
+        if let Some(parts) = self.send_text(place, &session, text, TextKind::Reply(None)) {
             info!(
                 ordinal,
                 session = short(&session),
@@ -18232,6 +18243,7 @@ impl Slots {
             }
         }
         self.follow_primaries();
+        self.expire_replies();
         self.admit_new_topics();
         self.send_lost_messages();
         self.release_kept();
@@ -19138,6 +19150,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 #[cfg(test)]
 mod tests {
     mod delivery_isolation;
+    mod reply_admission;
     mod stop_admission;
     mod unread_actor;
 
@@ -19427,6 +19440,7 @@ mod tests {
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid,
+                reply_permits: false,
                 verdict_ack,
                 transcript_reads: false,
                 console_keys: false,
@@ -21542,6 +21556,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: false,
@@ -21602,6 +21617,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: false,
                 console_keys: false,
@@ -22429,6 +22445,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid,
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: false,
@@ -22531,6 +22548,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid,
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: false,
@@ -23597,6 +23615,7 @@ again"
             host: "box".into(),
             cwd: CWD.into(),
             claude_pid,
+            reply_permits: false,
             verdict_ack: false,
             transcript_reads: false,
             console_keys: false,
@@ -25960,6 +25979,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(pid),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: true,
                 console_keys: keys,
@@ -26407,6 +26427,7 @@ again"
                     host: "box".into(),
                     cwd: CWD.into(),
                     claude_pid: Some(10),
+                    reply_permits: false,
                     verdict_ack: true,
                     transcript_reads: true,
                     console_keys: false,
@@ -26467,6 +26488,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: true,
                 console_keys: false,
@@ -26520,6 +26542,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: true,
                 console_keys: false,
@@ -26585,6 +26608,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: true,
                 console_keys: false,
@@ -28052,6 +28076,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: true,
@@ -28269,6 +28294,7 @@ again"
             host: "box".into(),
             cwd: CWD.into(),
             claude_pid: Some(pid),
+            reply_permits: false,
             verdict_ack: false,
             transcript_reads: false,
             console_keys: true,
@@ -29312,6 +29338,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: true,
@@ -30015,6 +30042,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: true,
@@ -30511,6 +30539,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(11),
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: true,
@@ -31996,6 +32025,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: false,
                 console_keys: false,
@@ -32075,6 +32105,7 @@ again"
                 files: false,
                 albums: false,
                 heartbeat: false,
+                reply_permits: None,
                 file_grant: true,
             },
         )
@@ -32898,6 +32929,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid,
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: false,
@@ -37058,6 +37090,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: false,
                 transcript_reads: false,
                 console_keys: true,
@@ -38146,6 +38179,7 @@ again"
                 host: "box".into(),
                 cwd: CWD.into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: true,
                 console_keys: false,

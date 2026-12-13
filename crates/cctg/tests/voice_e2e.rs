@@ -299,6 +299,7 @@ impl Claude {
             host: "box".into(),
             cwd: r"C:\w\p".into(),
             claude_pid: Some(10),
+            reply_permits: false,
             verdict_ack: true,
             transcript_reads: false,
             console_keys: false,

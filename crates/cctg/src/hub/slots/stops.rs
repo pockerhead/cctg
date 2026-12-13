@@ -1,4 +1,4 @@
-//! Stop acceptance is separate from delivery. One bounded writer, one result
+//! Stop and Reply acceptance is separate from delivery. One bounded writer, one result
 //! per event. Until independent dispatch lands, observe the existing turn
 //! pipeline's primary and twin completions; never submit a second copy.
 use super::*;
@@ -8,9 +8,16 @@ use crate::hub::answers::{
 };
 use crate::hub::ingress::{HookInput, StopAck};
 
+use crate::hub::ingress::replies::{Grant, Port, ReplyAck, ReplyInput, Request};
+
+const REPLY_TTL: Duration = Duration::from_secs(5);
+
+enum Source {
+    Stop(Box<HookPost>, StopAck),
+    Reply(Key, ReplyAck),
+}
 struct Proposal {
-    post: HookPost,
-    ack: StopAck,
+    source: Source,
     binding: Binding,
     place: Place,
     count: usize,
@@ -26,7 +33,7 @@ pub(super) struct Written(Box<Proposal>, Result<Option<StopBundle>, answers::Err
 
 impl std::fmt::Debug for Written {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Stop admission")
+        f.write_str("Answer admission")
     }
 }
 
@@ -34,13 +41,13 @@ fn writer(mut store: Store, mut rx: mpsc::Receiver<Write>, done: mpsc::Unbounded
     while let Some(write) = rx.blocking_recv() {
         match write {
             Write::Admit(proposal, permit, text, targets) => {
-                let result = store.admit_stop(permit, proposal.binding, text, &targets);
+                let result = store.admit_handoff(permit, proposal.binding, text, &targets);
                 let _ = done.send(Done::StopWritten(Written(proposal, result)));
             }
             Write::Finish(outcomes) => {
                 for (part, outcome) in outcomes {
                     if store.finish(part, outcome).is_err() {
-                        warn!("cannot persist Stop completion; answer remains fenced");
+                        warn!("cannot persist answer completion; answer remains fenced");
                         break;
                     }
                 }
@@ -65,6 +72,7 @@ pub(super) struct Stops {
     receipts: HashMap<Key, Receipt>,
     sending: Option<Key>,
     writing: usize,
+    grants: HashMap<u64, (Binding, Instant, Port)>,
     topics: Vec<(Binding, Chat, Instant, HookInput)>,
 }
 
@@ -126,7 +134,7 @@ impl Stops {
         // At most one command per held answer. The RAM cap is half the
         // channel bound; producers cannot consume the completion reserve.
         if self.writes.try_send(Write::Finish(outcomes)).is_err() {
-            warn!("Stop writer unavailable; answer remains fenced");
+            warn!("Answer writer unavailable; answer remains fenced");
         }
     }
 }
@@ -144,6 +152,7 @@ impl Slots {
             receipts: HashMap::new(),
             sending: None,
             writing: 0,
+            grants: HashMap::new(),
             topics: Vec::new(),
         });
         pool
@@ -272,8 +281,157 @@ impl Slots {
             self.rich_anywhere(place),
         )
         .len();
-        // The legacy queue can still refuse a whole turn. Reserve its primary
-        // capacity across the write; reject before any hook or origin effect.
+        let text = std::mem::take(text);
+        post.event = HookEvent::Stop {
+            prompt_id: prompt_id.take(),
+            last_assistant_message: None,
+        };
+        let source = Source::Stop(Box::new(post), ack);
+        self.offer_answer(source, binding, permit, text, targets, count);
+    }
+
+    pub(super) fn reply_deadline(&self, deadline: Instant) -> Instant {
+        let Some(stops) = &self.stops else {
+            return deadline;
+        };
+        stops
+            .grants
+            .values()
+            .map(|(_, at, _)| *at)
+            .fold(deadline, Instant::min)
+    }
+
+    pub(super) fn expire_replies(&mut self) {
+        let Some(stops) = &mut self.stops else { return };
+        let now = Instant::now();
+        stops.grants.retain(|conn, (binding, expires, port)| {
+            let valid = now < *expires
+                && port.unused()
+                && self.conns.get(conn).is_some_and(|c| {
+                    self.registry.sessions.get(&c.session).is_some_and(|entry| {
+                        entry.agent == Some(*conn)
+                            && self.registry.is_live_top_level(&c.session)
+                            && entry.slot == Some(binding.slot)
+                            && self
+                                .registry
+                                .slot(binding.slot)
+                                .is_some_and(|s| s.current_session.as_ref() == Some(&c.session))
+                            && *binding
+                                == Binding::new(binding.slot, &c.session, entry.seen, Some(*conn))
+                    })
+                });
+            if !valid {
+                port.revoke()
+            }
+            valid
+        });
+    }
+
+    pub(super) fn offer_reply(
+        &mut self,
+        conn: u64,
+        session: &str,
+        ReplyInput(request, ack): ReplyInput,
+    ) {
+        let Some((_, slot)) = self.live_reply_slot(conn, session) else {
+            return;
+        };
+        let Some(place) = self.registry.place(slot) else {
+            return;
+        };
+        let binding = Binding::new(
+            slot,
+            session,
+            self.registry.sessions[session].seen,
+            Some(conn),
+        );
+        let expires = Instant::now() + REPLY_TTL;
+        let Some(stops) = &mut self.stops else { return };
+        let (key, permit, text) = match request {
+            Request::Reserve { id, bytes, port } => {
+                if stops
+                    .grants
+                    .get(&conn)
+                    .is_some_and(|(_, until, p)| *until > Instant::now() && p.unused())
+                {
+                    return;
+                }
+                let key = Key::reply();
+                let Ok(Admission::First(permit)) = stops.pool.begin(key, binding, bytes, expires)
+                else {
+                    return;
+                };
+                let token = crate::wire::random_u64();
+                port.install(Grant {
+                    id,
+                    token,
+                    limit: bytes,
+                    binding,
+                    key,
+                    permit,
+                });
+                if ack.grant(id, token) {
+                    stops.grants.insert(conn, (binding, expires, port));
+                } else {
+                    port.revoke()
+                }
+                return;
+            }
+            Request::Body { grant, text } => {
+                if grant.binding != binding || Instant::now() >= grant.permit.expires {
+                    return;
+                }
+                (grant.key, grant.permit, text)
+            }
+            Request::Legacy { lease, text } => {
+                let Ok((key, permit)) = lease.into_reply(binding, expires) else {
+                    return;
+                };
+                (key, permit, text)
+            }
+        };
+        self.finish_origin_read(session);
+        let targets = std::iter::once(place)
+            .chain(self.primary_mirrors(place))
+            .map(|at| Target {
+                place: at,
+                generation: 0,
+                parts: 1,
+                rich: self.rich_in(at),
+                reply_to: None,
+            })
+            .collect();
+        let count = text_ops(
+            place,
+            session,
+            &text,
+            TextKind::Reply(None),
+            self.rich_anywhere(place),
+        )
+        .len();
+        self.offer_answer(
+            Source::Reply(key, ack),
+            binding,
+            permit,
+            text,
+            targets,
+            count,
+        );
+    }
+
+    fn offer_answer(
+        &mut self,
+        source: Source,
+        binding: Binding,
+        permit: Permit,
+        text: String,
+        targets: Vec<Target>,
+        count: usize,
+    ) {
+        let Some(stops) = &self.stops else { return };
+        let place = targets[0].place;
+        // Reserve the legacy primary queue across the write; refuse the
+        // whole answer before committing if any reservation fails.
         if count == 0 || self.queued_for(Some(place.chat)) + count > MAX_QUEUED_MESSAGES {
             return;
         }
@@ -286,14 +444,8 @@ impl Slots {
                 leases.push(lease);
             }
         }
-        let text = std::mem::take(text);
-        post.event = HookEvent::Stop {
-            prompt_id: prompt_id.take(),
-            last_assistant_message: None,
-        };
         let proposal = Box::new(Proposal {
-            post,
-            ack,
+            source,
             binding,
             place,
             count,
@@ -312,8 +464,7 @@ impl Slots {
     pub(super) fn stop_written(&mut self, Written(proposal, result): Written) {
         self.stops.as_mut().expect("enabled").writing -= 1;
         let Proposal {
-            post,
-            ack,
+            source,
             binding,
             place,
             count,
@@ -322,16 +473,21 @@ impl Slots {
         self.uncount_queued(Some(place.chat), count);
         let bundle = match result {
             Err(error) => {
-                warn!(?error, "Stop admission refused");
+                warn!(?error, "answer admission refused");
                 return;
             }
             Ok(None) => {
-                ack.complete(true);
+                if let Source::Stop(_, ack) = source {
+                    ack.complete(true);
+                }
                 return;
             }
             Ok(Some(bundle)) => bundle,
         };
-        let key = Key::stop(&post.event_id);
+        let key = match &source {
+            Source::Stop(post, _) => Key::stop(&post.event_id),
+            Source::Reply(key, _) => *key,
+        };
         let Some(stops) = &mut self.stops else { return };
         let text = bundle.text();
         stops.receipts.insert(
@@ -344,19 +500,53 @@ impl Slots {
                 _leases: leases,
             },
         );
-        if self.stop_binding(&post.session_id) == Some(binding)
-            && self.registry.place(binding.slot) == Some(place)
-        {
-            // Apply once, after storage. The post no longer carries a body, so
-            // the normal hook path cannot also enqueue this turn.
-            self.on_hook(&post);
-            if let HookEvent::Stop { prompt_id, .. } = &post.event {
-                self.on_turn_answer(&post.session_id, text, prompt_id.as_deref(), Some(key));
+        match source {
+            Source::Stop(post, ack) => {
+                if self.stop_binding(&post.session_id) == Some(binding)
+                    && self.registry.place(binding.slot) == Some(place)
+                {
+                    // The post no longer carries a body: no second enqueue.
+                    self.on_hook(&post);
+                    if let HookEvent::Stop { prompt_id, .. } = &post.event {
+                        self.on_turn_answer(
+                            &post.session_id,
+                            text,
+                            prompt_id.as_deref(),
+                            Some(key),
+                        );
+                    }
+                } else {
+                    self.end_stop_send(Some(key));
+                }
+                ack.complete(true);
             }
-        } else if let Some(stops) = &mut self.stops {
-            stops.settle(key);
+            Source::Reply(_, ack) => {
+                // The old link may already be gone. A committed body belongs
+                // to that run, not to whichever agent subsequently connects.
+                let session = self
+                    .registry
+                    .slot(binding.slot)
+                    .and_then(|s| s.current_session.clone());
+                if let Some(session) = session
+                    && let Some(mut current) = self.stop_binding(&session)
+                    && {
+                        current.conn = binding.conn;
+                        current == binding
+                    }
+                    && self.registry.place(binding.slot) == Some(place)
+                {
+                    let kind = TextKind::Reply(Some(key));
+                    if self.behind_drain(binding.slot, Instant::now()) {
+                        self.hold_after_separator(binding.slot, place, &session, text, kind);
+                    } else {
+                        self.send_text(place, &session, text, kind);
+                    }
+                } else {
+                    self.end_stop_send(Some(key));
+                }
+                ack.accepted();
+            }
         }
-        ack.complete(true);
     }
 
     pub(super) fn begin_stop_send(&mut self, key: Option<Key>, place: Place, count: usize) -> bool {

@@ -543,6 +543,7 @@ impl Agent {
             host: host.into(),
             cwd: folder.into(),
             claude_pid: Some(pid),
+            reply_permits: false,
             verdict_ack: false,
             transcript_reads: false,
             console_keys: false,

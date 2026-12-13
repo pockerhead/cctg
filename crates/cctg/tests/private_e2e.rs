@@ -915,6 +915,7 @@ impl Agent {
             host: HOST.into(),
             cwd: CWD.into(),
             claude_pid: Some(4242),
+            reply_permits: false,
             verdict_ack: true,
             transcript_reads,
             console_keys,

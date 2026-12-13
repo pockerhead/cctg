@@ -140,6 +140,36 @@ impl Pool {
 }
 
 impl Lease {
+    /// A legacy body was already charged by the dedicated TCP reader.
+    /// Transfer that charge, never re-acquire (or wait for) room in Slots.
+    pub(in crate::hub) fn into_reply(
+        self,
+        binding: Binding,
+        expires: Instant,
+    ) -> Result<(Key, Permit), Error> {
+        let key = Key::reply();
+        let bytes = self.bytes - OVERHEAD;
+        if !matches!(self.lane, Lane::Admission)
+            || bytes == 0
+            || bytes > key.max_bytes()
+            || binding.conn.is_none()
+        {
+            return Err(Error::Invalid);
+        }
+        Ok((
+            key,
+            Permit {
+                pool: self.pool.clone(),
+                key,
+                binding,
+                bytes,
+                expires,
+                lease: Some(self),
+                result: Err(Error::Stale),
+            },
+        ))
+    }
+
     /// A stalled RAM-only backlog must not consume the last staging space
     /// for a full-sized durable answer. The cap follows the last body owner.
     pub(super) fn retain_memory(&mut self) -> Result<(), Error> {

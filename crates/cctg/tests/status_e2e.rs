@@ -550,6 +550,7 @@ impl Agent {
             host: HOST.into(),
             cwd: CWD.into(),
             claude_pid: Some(pid),
+            reply_permits: false,
             verdict_ack: true,
             transcript_reads: false,
             console_keys: true,
@@ -575,6 +576,7 @@ impl Agent {
                 files: true,
                 heartbeat: true,
                 albums: true,
+                reply_permits: None,
                 file_grant: true,
             })
         );
@@ -1587,6 +1589,7 @@ async fn replaying_agent(
             host: HOST.into(),
             cwd: CWD.into(),
             claude_pid: Some(10),
+            reply_permits: false,
             verdict_ack: true,
             transcript_reads: false,
             console_keys: false,

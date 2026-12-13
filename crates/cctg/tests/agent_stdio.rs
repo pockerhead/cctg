@@ -206,7 +206,16 @@ fn a_full_session_with_a_failing_hub_keeps_stdout_pure() {
         serde_json::json!({})
     );
     assert_eq!(by_id(&run, 2)["result"]["tools"][0]["name"], "reply");
-    assert_eq!(by_id(&run, 3)["result"]["isError"], false);
+    // No registration yet: the tool cannot promise admission or queue
+    // a legacy body that would bypass negotiation on a subsequent link.
+    let reply = &by_id(&run, 3)["result"];
+    assert_eq!(reply["isError"], true);
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not accepted")
+    );
     assert_eq!(by_id(&run, 4)["error"]["code"], -32601);
     assert_eq!(by_id(&run, 5)["result"]["tools"][0]["name"], "reply");
     assert_eq!(by_id(&run, 6)["result"], serde_json::json!({}));

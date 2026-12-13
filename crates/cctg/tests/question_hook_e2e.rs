@@ -253,6 +253,7 @@ async fn hub(test: &str, question_wait: Duration) -> Hub {
                 host: "box".into(),
                 cwd: r"C:\w\p".into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: false,
                 console_keys: false,

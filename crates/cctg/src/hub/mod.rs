@@ -1,6 +1,6 @@
 //! `cctg hub`: Telegram side of the bridge.
 
-// Reply negotiation and independent dispatch follow in A.5.
+// Independent dispatch follows in A.5.
 #[allow(dead_code)]
 mod answers;
 pub mod api;
@@ -581,11 +581,13 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     let (agents_tx, agents_rx) = mpsc::channel(256);
     let (hooks_tx, hooks_rx) = mpsc::channel(256);
-    tokio::spawn(ingress::serve_agents_and_frontends(
+    tokio::spawn(ingress::serve_reply_agents(
         agent_listener,
         devices.clone(),
         agents_tx,
-        front.clone(),
+        Some(front.clone()),
+        answer_pool.clone(),
+        crate::wire::Heartbeat::default(),
     ));
     tokio::spawn(ingress::serve_admitted(
         hook_listener,

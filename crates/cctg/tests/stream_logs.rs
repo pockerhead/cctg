@@ -160,6 +160,7 @@ async fn a_missing_transcript_is_warned_once_and_the_stream_goes_on() {
                 host: "box".into(),
                 cwd: r"C:\w".into(),
                 claude_pid: Some(10),
+                reply_permits: false,
                 verdict_ack: true,
                 transcript_reads: true,
                 console_keys: false,
