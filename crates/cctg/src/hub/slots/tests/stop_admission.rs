@@ -51,9 +51,7 @@ impl Hub {
             });
             let (scheduler, outbox) = Scheduler::new(transport.clone(), GROUP_BUCKET);
             tokio::spawn(scheduler.run());
-            let (dispatch, work) = mpsc::unbounded_channel();
-            slots.dispatch = dispatch;
-            tokio::spawn(dispatch_loop(outbox, work, slots.done_tx.clone()));
+            slots.dispatch = delivery::Dispatch::new(outbox, slots.done_tx.clone());
             fake = transport;
         }
         let pool = slots.stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());

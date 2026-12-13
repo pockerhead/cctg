@@ -102,7 +102,7 @@ impl Bench {
         let mut rx = self.slots.done_rx.take().unwrap();
         while let Ok(done) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
             let done = done.expect("dispatch stopped");
-            match &done {
+            match event_of(&done) {
                 Done::Posted {
                     place,
                     message_id: Some(id),
@@ -122,6 +122,96 @@ impl Bench {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn private_reaction_backlog_does_not_suppress_forum_reactions() {
+    let dir = TempDir::new("delivery-reactions");
+    let mut b = Bench::new(&dir, private_owner());
+    for id in 1..=MAX_REACTIONS as i64 + 1 {
+        b.slots.react(MessageKey::new(private_owner(), id), "👀");
+    }
+    b.settle().await;
+    assert!(matches!(b.calls().as_slice(), [Op::React { chat, .. }] if *chat == private_owner()));
+    for emoji in ["👀", "✍"] {
+        b.slots.react(MessageKey::new(Chat::GROUP, 902), emoji);
+        b.settle().await;
+    }
+    let got: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter_map(|op| match op {
+            Op::React {
+                chat: Chat::GROUP,
+                message_id: 902,
+                emoji,
+            } => Some(emoji),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, ["👀", "✍"]);
+    b.transport.release.notify_one();
+    b.settle().await;
+    assert_eq!(b.calls().len(), MAX_REACTIONS + 2);
+    assert!(b.slots.reactions.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_links_do_not_starve_a_different_forum() {
+    use crate::hub::mirror::MAX_SENDS;
+    let dir = TempDir::new("delivery-links");
+    let mut b = Bench::new(&dir, group_b());
+    b.slots.on_hook(&stop(A, Some("first")));
+    b.settle().await;
+    assert_eq!(b.sends("first").len(), 3);
+    assert_eq!(b.posted.len(), 2);
+    for n in 1..MAX_SENDS {
+        assert!(
+            b.slots
+                .mirror
+                .send(10_000 + n as u64, b_200(), false, false)
+                .is_some()
+        );
+    }
+    assert!(b.slots.mirror.send(9_000, b_200(), false, false).is_none());
+    b.slots.on_hook(&stop(A, Some("next")));
+    b.settle().await;
+    let attempts = b.sends("next");
+    assert!(attempts.contains(&private_700()));
+    assert!(
+        attempts.contains(&group_topic()),
+        "healthy mirror lost at link cap"
+    );
+    assert_eq!(b.posted.len(), 4);
+    b.slots.mirror.forget_topic(b_200());
+    assert_eq!(b.slots.mirror.waiting(), 0);
+    assert!(b.slots.mirror.send(9_000, b_200(), false, false).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unshare_cancels_waiting_copies_even_after_republication() {
+    let dir = TempDir::new("delivery-unshare");
+    let mut b = Bench::new(&dir, group_b());
+    b.slots.on_hook(&stop(A, Some("in flight")));
+    b.settle().await;
+    b.slots.on_hook(&stop(A, Some("cancelled")));
+    b.settle().await;
+    assert_eq!(b.slots.twin_posts_in(group_b()), 2);
+    b.slots.unshare_slot(SlotId(0), GroupChat::of(B_ID));
+    b.settle().await;
+    // The executing request is still in flight; queued work releases its
+    // own credit without waiting for that HTTP response.
+    assert_eq!(b.slots.twin_posts_in(group_b()), 1);
+    assert_eq!(b.slots.mirror.waiting(), 0);
+    Bench::published(&mut b.slots.registry, SlotId(0), b_200());
+    b.slots.on_hook(&stop(A, Some("fresh")));
+    b.transport.release.notify_one();
+    b.settle().await;
+    assert_eq!(b.sends("cancelled").len(), 2);
+    assert!(!b.sends("cancelled").contains(&b_200()));
+    assert_eq!(b.sends("fresh").len(), 3);
+    assert_eq!(b.slots.twin_posts_in(group_b()), 0);
+    assert_eq!(b.slots.mirror.waiting(), 0);
+}
+
 /// Fill through normal admission, not by writing the counters. The only
 /// physical request so far is B's first private post.
 async fn full_private(dir: &TempDir) -> Bench {
@@ -130,7 +220,10 @@ async fn full_private(dir: &TempDir) -> Bench {
         b.slots.on_hook(&stop(B, Some(&format!("control {i}"))));
     }
     b.settle().await;
-    assert_eq!(b.slots.queued_messages, MAX_QUEUED_MESSAGES);
+    assert_eq!(
+        b.slots.queued_for(Some(private_owner())),
+        MAX_QUEUED_MESSAGES
+    );
     assert_eq!(b.calls().len(), 1);
     assert_eq!(b.sends("control 0"), [Place::topic(private_owner(), 701)]);
     assert!(b.posted.is_empty());
@@ -160,7 +253,7 @@ async fn a_full_private_queue_still_allows_interactive_forum_prompts() {
     assert_eq!(b.calls().len(), 3);
     b.transport.release.notify_one();
     b.settle().await;
-    assert_eq!(b.slots.queued_messages, 0);
+    assert_eq!(b.slots.queued_for(Some(private_owner())), 0);
     let controls: Vec<_> = b
         .calls()
         .into_iter()
@@ -429,7 +522,46 @@ async fn only_published_copies_land_while_one_request_is_open() {
         );
         assert_eq!(b.sends("shared"), attempts);
         assert_eq!(b.posted.len(), 4);
-        assert_eq!(b.slots.queued_messages, 0);
+        assert_eq!(b.slots.queued_for(Some(private_owner())), 0);
         assert!(b.slots.twin_posts.values().all(|count| *count == 0));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_dispatch_numbers_and_a_full_inbox_cannot_mix_completions() {
+    let dir = TempDir::new("delivery-explicit-id");
+    let mut b = full_private(&dir).await;
+    // Make receive-order numbering observably wrong. The private queue is
+    // already beyond the scheduler window; this primary does not use it.
+    b.slots.handed += 37;
+    let place = group_topic();
+    b.slots.count_queued(Some(place.chat), 1);
+    let seq = b
+        .slots
+        .hand_off(Work::Answer, message_op(place, "direct".into()))
+        .unwrap();
+    let mut rx = b.slots.done_rx.take().unwrap();
+    let mut seen = Vec::new();
+    while let Ok(Some(done)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+        match &done {
+            Done::Landed {
+                seq: id, place: at, ..
+            } if *at == place => seen.push(*id),
+            Done::Dispatched { seq: id, .. } => seen.push(*id),
+            _ => {}
+        }
+        b.slots.on_done(done);
+    }
+    assert_eq!(seen, [seq, seq]);
+    assert_eq!(b.sends("direct"), [place]);
+    assert!(!b.slots.dispatch.finish(seq));
+    assert_eq!(b.slots.queued_for(Some(place.chat)), 0);
+    assert_eq!(
+        b.slots.queued_for(Some(private_owner())),
+        MAX_QUEUED_MESSAGES
+    );
+    b.slots.done_rx = Some(rx);
+    b.transport.release.notify_one();
+    b.settle().await;
+    assert_eq!(b.slots.queued_for(Some(private_owner())), 0);
 }

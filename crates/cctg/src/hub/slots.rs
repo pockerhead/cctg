@@ -2,8 +2,8 @@
 //!
 //! It drains agent and hook ingress and forum service messages, updates the
 //! registry and turns [`Registry::topic_work`] into scheduler jobs. It never
-//! awaits anything but its inputs: jobs go to a dispatch task over an
-//! unbounded channel (that task waits for room in the scheduler queue), and
+//! awaits anything but its inputs: a bounded dispatcher offers ready jobs
+//! independently to each physical chat without waiting for another, and
 //! every answer comes back as a [`Done`] message, so ingress keeps draining
 //! while Telegram is slow or the scheduler honours a `retry_after`. The
 //! registry keeps at most one topic call per slot in flight, so the dispatch
@@ -392,6 +392,7 @@
 //! text; never a path, a folder, a title, a chat id, message text, a file
 //! name or a caption.
 
+mod delivery;
 mod stops;
 mod unread;
 pub use unread::{UnreadAsk, UnreadFeed};
@@ -1101,6 +1102,11 @@ pub enum Control {
 
 #[derive(Debug)]
 enum Done {
+    /// Terminal result for one accepted dispatch, after Posted and Landed.
+    Dispatched {
+        seq: u64,
+        event: Box<Done>,
+    },
     StopWritten(stops::Written),
     Bootstrap(Box<super::bootstrap::Verified>, oneshot::Sender<()>),
     /// A new message for `place` was answered (TASK-062), before its own
@@ -1192,7 +1198,10 @@ enum Done {
         chat: Option<Chat>,
         delivery: Option<Delivery>,
     },
-    Reaction(Option<Delivery>),
+    Reaction {
+        chat: Option<Chat>,
+        delivery: Option<Delivery>,
+    },
     Status {
         slot: SlotId,
         job: StatusJob,
@@ -2468,7 +2477,7 @@ pub struct Slots {
     verifying_bot: bool,
     startup_gate: Option<super::flood::Gate>,
     registry: Registry,
-    dispatch: mpsc::UnboundedSender<(Work, Op)>,
+    dispatch: delivery::Dispatch,
     options: Options,
     saver: watch::Sender<Option<Arc<Vec<u8>>>>,
     /// The save task; awaited on [`Control::Stop`].
@@ -2482,8 +2491,7 @@ pub struct Slots {
     delete_warned: bool,
     /// Messages handed to the dispatch task and not answered yet.
     queued_messages: usize,
-    /// Those of them into a group other than the default one, by group,
-    /// which count here instead (TASK-069).
+    /// Every other physical destination, including each private chat.
     queued_apart: HashMap<Chat, usize>,
     overflow_warned: bool,
     /// Resume messages sent by this run; numbers their notes.
@@ -2594,8 +2602,8 @@ pub struct Slots {
     /// first ([`Slots::behind_drain`]).
     after_separator: Vec<AfterSeparator>,
     reaction_warned: bool,
-    /// Reactions handed out and not answered, at most [`MAX_REACTIONS`].
-    reactions: usize,
+    /// Reactions handed out and not answered, at most [`MAX_REACTIONS`] per chat.
+    reactions: HashMap<Chat, usize>,
     /// What live top-level sessions do, for their status messages.
     activity: HashMap<String, Activity>,
     /// Compactions of live top-level sessions, running or ended and waiting
@@ -2838,8 +2846,7 @@ impl Slots {
         let (saver, saves) = watch::channel(None);
         let save_task = tokio::spawn(save_loop(store, saves));
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let (dispatch, work) = mpsc::unbounded_channel();
-        tokio::spawn(dispatch_loop(outbox, work, done_tx.clone()));
+        let dispatch = delivery::Dispatch::new(outbox, done_tx.clone());
         let now = Instant::now();
         let slots = Self {
             stops: None,
@@ -2910,7 +2917,7 @@ impl Slots {
             origin_reads: HashMap::new(),
             after_separator: Vec::new(),
             reaction_warned: false,
-            reactions: 0,
+            reactions: HashMap::new(),
             activity: HashMap::new(),
             compactions: HashMap::new(),
             compacted: HashMap::new(),
@@ -2992,6 +2999,17 @@ impl Slots {
 
     /// The update poll lets through the registry's groups (TASK-069).
     fn publish_groups(&self) {
+        for chat in self
+            .registry
+            .groups
+            .iter()
+            .map(|g| g.chat)
+            .chain(std::iter::once(self.registry.default_group))
+        {
+            if self.registry.left(Chat::Group(chat)) {
+                self.dispatch.cancel(Chat::Group(chat), None);
+            }
+        }
         let known = self.registry.groups.iter().map(|group| group.chat);
         self.options
             .groups
@@ -8245,13 +8263,13 @@ impl Slots {
     }
 
     /// Sets the bot's reaction on a topic message; failures are only logged.
-    /// At most [`MAX_REACTIONS`] wait for Telegram; one more is skipped.
+    /// At most [`MAX_REACTIONS`] per physical chat wait for Telegram.
     fn react(&mut self, message: MessageKey, emoji: &str) {
-        if self.reactions >= MAX_REACTIONS {
+        if self.reactions.get(&message.chat).copied().unwrap_or(0) >= MAX_REACTIONS {
             debug!("too many reactions wait for Telegram; one skipped");
             return;
         }
-        self.reactions += 1;
+        *self.reactions.entry(message.chat).or_default() += 1;
         self.hand_off(
             Work::Reaction,
             Op::React {
@@ -13783,8 +13801,8 @@ impl Slots {
     }
 
     /// Hands all `ops` to the dispatch task in order, or none of them when
-    /// that would pass [`MAX_QUEUED_MESSAGES`]; those into a group other
-    /// than the default one pass or not by that group's own count, and none
+    /// that would pass [`MAX_QUEUED_MESSAGES`] in that chat. Each physical
+    /// chat passes or not by its own count, and none
     /// goes to a group the bot left (TASK-069). `true`: none was dropped
     /// for a full queue.
     fn send_messages(&mut self, ops: Vec<Op>) -> bool {
@@ -13809,8 +13827,7 @@ impl Slots {
             .into_iter()
             .filter(|op| !op.chat().is_some_and(|chat| self.registry.left(chat)))
             .collect();
-        // Another group's messages count by that group, all of them or none
-        // (TASK-069): one paused by a 429 holds back no other chat's.
+        // Keep multipart sends together within each physical chat.
         let mut apart: HashMap<Chat, usize> = HashMap::new();
         for chat in ops.iter().filter_map(|op| self.counted_apart(op.chat())) {
             *apart.entry(chat).or_default() += 1;
@@ -13855,14 +13872,13 @@ impl Slots {
     }
 
     /// `chat` when its messages of [`Self::queue_messages`] count apart from
-    /// `queued_messages`: a group other than the default one (TASK-069).
+    /// `queued_messages`: every chat except the default forum.
     fn counted_apart(&self, chat: Option<Chat>) -> Option<Chat> {
-        chat.filter(|chat| matches!(chat, Chat::Group(_)) && *chat != self.registry.default_chat())
+        chat.filter(|chat| *chat != self.registry.default_chat())
     }
 
     /// New messages into `chat` waiting for Telegram as the caps count
-    /// them (TASK-069): that group's own count for a group other than the
-    /// default one, else the shared `queued_messages`.
+    /// them, across every topic of this physical chat.
     fn queued_for(&self, chat: Option<Chat>) -> usize {
         match self.counted_apart(chat) {
             Some(group) => self.queued_apart.get(&group).copied().unwrap_or(0),
@@ -13945,15 +13961,27 @@ impl Slots {
         let op = self.in_own_view(op);
         // After the twins: the group sounds as before (TASK-073).
         let op = self.voiced(&work, op);
-        if self.dispatch.send((work, op)).is_err() {
-            debug!("dispatch task stopped; job dropped");
-            if let Some(bottom) = posts.and_then(|place| self.bottoms.get_mut(&place)) {
-                bottom.posting = bottom.posting.saturating_sub(1);
-            }
-            return None;
-        }
         self.handed += 1;
         let seq = self.handed;
+        let urgent = work.priority(&op) == Priority::Prompt || matches!(work, Work::Query(_));
+        if !self.dispatch.room(op.chat(), urgent) {
+            // Healthy copies still get their own offer. Make the links
+            // before settling the unsent primary with this same id.
+            if let Some(old) = again {
+                self.mirror.carry(old, seq);
+            }
+            for twin in twins {
+                self.hand_twin(seq, twin);
+            }
+            // Refuse locally through the same accounting path, without
+            // creating a waiter or inventing a Telegram error.
+            let event =
+                delivery::result(seq, work, posts, op.chat(), None, |done| self.on_done(done));
+            self.on_done(event);
+            return None;
+        }
+        let place = op.place();
+        self.dispatch.push(seq, work, op, place);
         if let (Some(stops), Some(place)) = (&mut self.stops, posts) {
             stops.track(false, seq, place);
         }
@@ -14321,6 +14349,12 @@ impl Slots {
         let to = posts.unwrap_or_else(|| {
             Place::new(call.op.chat().unwrap_or(self.registry.default_chat()), None)
         });
+        if !self
+            .dispatch
+            .room(call.op.chat(), call.priority == Priority::Prompt)
+        {
+            return false;
+        }
         let id = match call.link {
             Link::Seq { ghost, lasting } => self.mirror.send(seq, to, ghost, lasting),
             Link::Of(primary) => self.mirror.send_for(primary, to),
@@ -14368,11 +14402,18 @@ impl Slots {
             status,
             turn: own,
         };
-        if self.dispatch.send((work, call.op)).is_err() {
-            debug!("dispatch task stopped; twin dropped");
-            return false;
-        }
         self.handed += 1;
+        let place = call
+            .op
+            .place()
+            .or_else(|| own.map(|(place, _)| place))
+            .or_else(|| match &call.op {
+                Op::Delete { chat, message_id } => {
+                    self.mirror.place_of(MessageKey::new(*chat, *message_id))
+                }
+                op => op.message().and_then(|key| self.mirror.place_of(key)),
+            });
+        self.dispatch.push(self.handed, work, call.op, place);
         if let (Some(stops), Some(id), Some(place)) = (&mut self.stops, id, posts) {
             stops.track(true, id, place);
         }
@@ -14677,6 +14718,7 @@ impl Slots {
             ordinal = self.ordinal(slot),
             "forum topic is gone; creating a replacement"
         );
+        self.dispatch.cancel(place.chat, Some(place));
         self.registry.topic_invalid(slot, place.chat, thread_id);
     }
 
@@ -15015,6 +15057,7 @@ impl Slots {
     /// Either way no twin there is written again. When the group mirrored the
     /// private view, the status moves there.
     fn leave_group(&mut self, slot: SlotId, end: GroupEnd) {
+        let fallback = matches!(end, GroupEnd::Fallback { .. });
         let (mirrored, topic) = match end {
             GroupEnd::Fallback { view, mirrored } => {
                 info!(
@@ -15028,7 +15071,6 @@ impl Slots {
                     // Also what landed there while it was held for the
                     // picker (TASK-072).
                     self.move_asks_home(place);
-                    self.end_group_topic(place, FALLBACK_END_NOTICE);
                     if self.fallback_ended.len() >= MAX_FALLBACK_ENDED {
                         self.fallback_ended.pop_front();
                     }
@@ -15045,6 +15087,10 @@ impl Slots {
             self.kept_forwards.remove(&(slot, topic.chat));
         }
         self.stop_mirroring(slot, topic, mirrored);
+        // Fence the old publication before enqueuing its final notice.
+        if fallback && let Some(place) = topic {
+            self.end_group_topic(place, FALLBACK_END_NOTICE);
+        }
     }
 
     /// No twin goes to `topic` of `slot` again; when it `mirrored` the
@@ -15053,6 +15099,7 @@ impl Slots {
         // The topic said it is no longer updated: edits of the session's
         // blocks, prompts and Resume offers stay out of it (TASK-064).
         if let Some(topic) = topic {
+            self.dispatch.cancel(topic.chat, Some(topic));
             self.mirror.forget_topic(topic);
         }
         if mirrored {
@@ -17746,6 +17793,11 @@ impl Slots {
 
     fn on_done(&mut self, done: Done) {
         match done {
+            Done::Dispatched { seq, event } => {
+                if self.dispatch.finish(seq) {
+                    self.on_done(*event);
+                }
+            }
             Done::StopWritten(result) => self.stop_written(result),
             Done::Posted { place, message_id } => {
                 let bottom = self.bottoms.entry(place).or_default();
@@ -17934,8 +17986,15 @@ impl Slots {
                 chat,
                 delivery,
             } => self.on_stream_sent(&session, number, chat, delivery),
-            Done::Reaction(delivery) => {
-                self.reactions = self.reactions.saturating_sub(1);
+            Done::Reaction { chat, delivery } => {
+                if let Some(chat) = chat
+                    && let Some(count) = self.reactions.get_mut(&chat)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.reactions.remove(&chat);
+                    }
+                }
                 self.on_reaction_done(delivery);
             }
             Done::Status {
@@ -18978,148 +19037,6 @@ fn message_op(place: Place, text: String) -> Op {
     }
 }
 
-/// Enqueues jobs in order, waiting for room in the scheduler queue so the
-/// actor never has to; each answer comes back as a [`Done`].
-async fn dispatch_loop(
-    outbox: Outbox,
-    mut work: mpsc::UnboundedReceiver<(Work, Op)>,
-    done: mpsc::UnboundedSender<Done>,
-) {
-    // The dispatch number of each job, as the actor counts them.
-    let mut seq = 0;
-    while let Some((work, op)) = work.recv().await {
-        seq += 1;
-        let posts = op.posts().filter(|_| !matches!(work, Work::Twin { .. }));
-        let chat = op.chat();
-        let status = match &work {
-            Work::Status {
-                job:
-                    StatusJob::Create { content, .. }
-                    | StatusJob::Replace { content, .. }
-                    | StatusJob::Edit { content, .. },
-                ..
-            }
-            | Work::Twin {
-                status: Some(content),
-                ..
-            } => Some(content.clone()),
-            _ => None,
-        };
-        let priority = work.priority(&op);
-        let source = match work {
-            Work::Query(class) => class,
-            _ => super::flood::Class::None,
-        };
-        let answer = outbox.submit_from(op, priority, status, source).await;
-        let done = done.clone();
-        tokio::spawn(async move {
-            let delivery = answer.await.ok();
-            if let Some(place) = posts {
-                let message_id = match &delivery {
-                    Some(Ok(Outcome::Sent(message))) if message.message_id != 0 => {
-                        Some(message.message_id)
-                    }
-                    _ => None,
-                };
-                let _ = done.send(Done::Posted { place, message_id });
-                let landed = landed_of(&work, place.chat, delivery.as_ref(), message_id);
-                let _ = done.send(Done::Landed {
-                    place,
-                    seq,
-                    landed,
-                    gone: delivery.as_ref().is_some_and(topic_gone),
-                    // A people message (TASK-081) closes no chat: its
-                    // person may never have pressed Start.
-                    closed: delivery.as_ref().is_some_and(forbidden)
-                        && !matches!(work, Work::Menu(MenuJob::People | MenuJob::Proposal { .. })),
-                });
-            }
-            let _ = done.send(match work {
-                Work::Twin {
-                    id, place, turn, ..
-                } => Done::Twin {
-                    id,
-                    place,
-                    turn,
-                    delivery,
-                },
-                Work::Topic(job) => Done::Topic { job, delivery },
-                Work::Delete => Done::Delete(delivery),
-                Work::Message | Work::Answer | Work::Content => Done::Message { chat, delivery },
-                Work::Heard { message } => Done::Heard {
-                    message,
-                    chat,
-                    delivery,
-                },
-                Work::Permission(key) => Done::Permission { key, seq, delivery },
-                Work::PromptEdit(key) => Done::PromptEdit { key, delivery },
-                Work::Question { key, version } => Done::Question {
-                    key,
-                    version,
-                    seq,
-                    delivery,
-                },
-                Work::QuestionEdit { key, version } => Done::QuestionEdit {
-                    key,
-                    version,
-                    delivery,
-                },
-                Work::Callback | Work::Query(_) | Work::Dismiss => Done::Callback(delivery),
-                Work::Resume { slot, number, chat } => Done::Resume {
-                    slot,
-                    number,
-                    chat,
-                    delivery,
-                },
-                Work::Block(job) => Done::Block { job, delivery },
-                Work::Stream {
-                    session, number, ..
-                } => Done::Stream {
-                    session,
-                    number,
-                    chat,
-                    delivery,
-                },
-                Work::Reaction => Done::Reaction(delivery),
-                Work::Status { slot, job } => Done::Status {
-                    slot,
-                    job,
-                    delivery,
-                },
-                Work::Retire(retire) => Done::Retire { retire, delivery },
-                Work::File {
-                    conn,
-                    transfer_id,
-                    size,
-                } => Done::File {
-                    conn,
-                    transfer_id,
-                    size,
-                    chat,
-                    delivery,
-                },
-                Work::Album {
-                    conn,
-                    transfer_id,
-                    size,
-                    parts,
-                } => Done::Album {
-                    conn,
-                    transfer_id,
-                    size,
-                    parts,
-                    chat,
-                    delivery,
-                },
-                Work::DeleteTopic(place) => Done::TopicDeleted { place, delivery },
-                Work::CleanTopic(place) => Done::TopicCleaned { place, delivery },
-                Work::Menu(job) => Done::Menu { job, delivery },
-                Work::Picker => Done::Picker(delivery),
-            });
-        });
-    }
-}
-
 async fn save_once(store: &RegistryStore, bytes: Arc<Vec<u8>>) -> std::io::Result<()> {
     let store = store.clone();
     tokio::task::spawn_blocking(move || store.save(&bytes))
@@ -19153,6 +19070,13 @@ mod tests {
     mod reply_admission;
     mod stop_admission;
     mod unread_actor;
+
+    fn event_of(done: &Done) -> &Done {
+        match done {
+            Done::Dispatched { event, .. } => event,
+            other => other,
+        }
+    }
 
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -23006,7 +22930,7 @@ again"
     /// test reads; Telegram answers only what the test feeds back.
     fn capture_dispatch(slots: &mut Slots) -> mpsc::UnboundedReceiver<(Work, Op)> {
         let (dispatch, work) = mpsc::unbounded_channel();
-        slots.dispatch = dispatch;
+        slots.dispatch.capture = Some(dispatch);
         work
     }
 
@@ -25443,7 +25367,10 @@ again"
         slots.pump();
         let answer = tokio::time::timeout(WAIT, done.recv()).await.unwrap();
         assert!(
-            matches!(answer, Some(Done::Topic { delivery: None, .. })),
+            matches!(
+                answer.as_ref().map(event_of),
+                Some(Done::Topic { delivery: None, .. })
+            ),
             "{answer:?}"
         );
         slots.on_done(answer.unwrap());
@@ -25455,7 +25382,10 @@ again"
         slots.on_tick();
         slots.pump();
         let retried = tokio::time::timeout(WAIT, done.recv()).await.unwrap();
-        assert!(matches!(retried, Some(Done::Topic { delivery: None, .. })));
+        assert!(matches!(
+            retried.as_ref().map(event_of),
+            Some(Done::Topic { delivery: None, .. })
+        ));
     }
 
     #[tokio::test]
@@ -44445,6 +44375,7 @@ again"
         let dir = TempDir::new("slots-groups-queue");
         let (mut slots, mut work) = shared_in_b(&dir, private_only_options());
         let base = slots.queued_messages;
+        let private_base = slots.queued_for(Some(private_owner()));
         for i in 0..MAX_QUEUED_MESSAGES {
             assert!(slots.send_as(true, vec![message_op(b_200(), format!("b{i}"))]));
         }
@@ -44465,14 +44396,16 @@ again"
         let handed = all_work(&mut work);
         assert_eq!(sends_into(&handed, private_700()), ["echo"]);
         assert!(sends_into(&handed, b_200()).is_empty());
-        assert_eq!(slots.queued_messages, base + 1);
+        assert_eq!(slots.queued_messages, base);
+        assert_eq!(slots.queued_for(Some(private_owner())), private_base + 1);
         // B's answer frees a place in B.
         slots.on_done(Done::Message {
             chat: Some(group_b()),
             delivery: None,
         });
         assert!(slots.send_as(true, vec![message_op(b_200(), "again".into())]));
-        assert_eq!(slots.queued_messages, base + 1);
+        assert_eq!(slots.queued_messages, base);
+        assert_eq!(slots.queued_for(Some(private_owner())), private_base + 1);
     }
 
     /// Slot 0 of `private_slot` with agent 1 bound, its private chat closed
@@ -44542,7 +44475,7 @@ again"
         );
         let dir = TempDir::new("slots-groups-held-full");
         let (mut slots, _work) = fallback_and_b(&dir);
-        slots.queued_messages = MAX_QUEUED_MESSAGES;
+        slots.count_queued(Some(private_owner()), MAX_QUEUED_MESSAGES);
         slots.on_control(owner_says(Some(700), 5001, "/share"));
         slots.pump();
         assert!(slots.choosing.is_empty(), "the picker did not go");
@@ -45182,7 +45115,7 @@ again"
             if let Done::Menu {
                 job: MenuJob::People,
                 delivery: Some(delivery),
-            } = &answer
+            } = event_of(&answer)
                 && forbidden(delivery)
             {
                 greeting_refused = true;

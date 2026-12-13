@@ -46,7 +46,9 @@ use super::scheduler::{Op, Priority};
 pub const MAX_TWINS: usize = 4096;
 /// Twin sends waiting for their primary's answer or their own; one more is
 /// not made (the mirror falls behind, the primary view never does).
-pub const MAX_SENDS: usize = 1024;
+const MAX_PENDING_SENDS: usize = 1024;
+/// One stalled destination cannot take the entire link book.
+pub const MAX_SENDS: usize = MAX_PENDING_SENDS / 2;
 /// Links of lasting messages kept for `registry.json`.
 pub const MAX_LASTING: usize = 256;
 
@@ -181,7 +183,12 @@ impl Mirror {
     }
 
     fn open(&mut self, to: Place, primary: Primary) -> Option<u64> {
-        if self.sends.len() >= MAX_SENDS {
+        // Count the live entries themselves: settle, release, carry, detach
+        // and forget_topic all refund the exact destination by removing it.
+        if self.sends.len() >= MAX_PENDING_SENDS
+            || (self.sends.len() >= MAX_SENDS
+                && self.sends.values().filter(|s| s.to.chat == to.chat).count() >= MAX_SENDS)
+        {
             return None;
         }
         self.next += 1;
@@ -527,6 +534,16 @@ impl Mirror {
         self.twins
             .get(&primary)
             .is_some_and(|twins| twins.iter().any(|(of, _)| of.chat == chat))
+    }
+
+    /// Recover the bound view before handing an edit (no thread on the
+    /// wire) to dispatch. Never infer the topic from a bare message id.
+    pub(super) fn place_of(&self, twin: MessageKey) -> Option<Place> {
+        let primary = self.primary_of(twin)?;
+        self.twins.get(&primary)?.iter().find_map(|(place, state)| {
+            (place.chat == twin.chat && matches!(state, Twin::Shown(id) if *id == twin.id))
+                .then_some(*place)
+        })
     }
 
     /// The primary message of `twin`.
@@ -923,6 +940,18 @@ mod tests {
             assert!(mirror.send(seq, group(), false, false).is_some());
         }
         assert!(mirror.send(9999, group(), false, false).is_none());
+        let other = Place::topic(owner(), 200);
+        for seq in MAX_SENDS..MAX_PENDING_SENDS {
+            assert!(mirror.send(seq as u64, other, false, false).is_some());
+        }
+        assert_eq!(mirror.waiting(), 1024);
+        let third = Place::topic(
+            Chat::Private(crate::hub::chat::PrivateChat::of_user(9)),
+            300,
+        );
+        assert!(mirror.send(9999, third, false, false).is_none());
+        mirror.forget_topic(other);
+        assert!(mirror.send(9999, third, false, false).is_some());
     }
 
     /// TASK-078: a detached twin takes no call about its primary message,

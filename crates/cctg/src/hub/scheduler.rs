@@ -117,7 +117,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{info, warn};
 
@@ -127,7 +127,9 @@ use super::config::FloodScope;
 pub use super::flood::Queue;
 use super::flood::{BotKey, Class, Gate, Method};
 
-const QUEUE_CAPACITY: usize = 1024;
+pub(super) const QUEUE_CAPACITY: usize = 1024;
+// Leave independent destinations room even when one HTTP call never returns.
+const CHAT_WINDOW: usize = QUEUE_CAPACITY / 8;
 /// Messages whose rich edit Telegram refused (TASK-075); when full it is
 /// cleared: a forgotten one costs one more refused request.
 const MAX_RICH_REFUSED: usize = 1024;
@@ -1207,15 +1209,80 @@ impl Priority {
     }
 }
 
+// Capacity follows a request through the inbox, internal lanes, coalescing,
+// retries and the physical attempt. A dropped receiver is fire-and-forget,
+// not a reason to refund a still queued job.
+#[derive(Default, Debug)]
+struct Counts {
+    total: usize,
+    chats: HashMap<Option<Chat>, usize>,
+}
+
+#[derive(Debug, Default)]
+struct Capacity {
+    used: Mutex<Counts>,
+    freed: watch::Sender<()>,
+    cancelled: watch::Sender<()>,
+}
+
+pub(super) struct Permit {
+    capacity: Arc<Capacity>,
+    chat: Option<Chat>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut used = self
+            .capacity
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        used.total -= 1;
+        let count = used.chats.get_mut(&self.chat).expect("owned reservation");
+        *count -= 1;
+        if *count == 0 {
+            used.chats.remove(&self.chat);
+        }
+        drop(used);
+        self.capacity.freed.send_replace(());
+    }
+}
+
+/// One-way fence. Re-publishing the same thread cannot revive old work.
+#[derive(Clone, Default)]
+pub(super) struct Fence(Arc<std::sync::atomic::AtomicBool>);
+
+impl Fence {
+    pub(super) fn cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct Reply {
+    tx: oneshot::Sender<Delivery>,
+    _permit: Arc<Permit>,
+    fence: Fence,
+}
+
+impl Reply {
+    fn send(self, result: Delivery) {
+        let _ = self.tx.send(result);
+    }
+}
+
 struct Job {
     source: Class,
     op: Op,
     priority: Priority,
     /// When it was handed over; the debounce counts from here.
     queued_at: Instant,
-    reply: oneshot::Sender<Delivery>,
+    reply: Reply,
     /// Stream lines sent inside this job's message.
-    merged: Vec<oneshot::Sender<Delivery>>,
+    merged: Vec<Reply>,
     /// Goes again as plain text after Telegram refused its HTML: never takes
     /// more lines in, so it cannot become HTML and be refused a second time.
     plain_retry: bool,
@@ -1243,7 +1310,7 @@ impl Job {
         if let Some(status) = self.status {
             status.cancel();
         }
-        let _ = self.reply.send(Ok(Outcome::Superseded));
+        self.reply.send(Ok(Outcome::Superseded));
     }
 }
 
@@ -1251,6 +1318,7 @@ impl Job {
 #[derive(Clone, Debug)]
 pub struct Outbox {
     route: Route,
+    capacity: Arc<Capacity>,
 }
 
 #[derive(Clone)]
@@ -1270,33 +1338,49 @@ impl std::fmt::Debug for Route {
     }
 }
 
-/// Makes a scheduler with the given limits, runs it and returns its queue.
-type Start = Box<dyn Fn(Limits) -> mpsc::Sender<Job> + Send + Sync>;
+// Empty workers give up their tasks and channels. Keep recent class
+// buckets and stream history separately; authoritative retry deadlines and
+// chat gaps live in the shared Gate, never in this cache.
+struct Idle {
+    bucket: Bucket,
+    edits: Option<Bucket>,
+    broken: HashSet<Place>,
+    rich_refused: HashSet<MessageKey>,
+}
 
-/// The schedulers of [`Outbox::per_chat`], started when a chat is first
-/// written to; `None` is the one for callback answers, which go to a user,
-/// not into a chat.
+#[derive(Default)]
+struct Workers {
+    live: HashMap<Option<Chat>, mpsc::Sender<Job>>,
+    idle: VecDeque<(Option<Chat>, Idle)>,
+}
+
+type Start = Box<
+    dyn Fn(Option<Chat>, Option<Idle>, std::sync::Weak<Chats>) -> mpsc::Sender<Job> + Send + Sync,
+>;
 struct Chats {
     start: Start,
-    group: Limits,
-    private: Limits,
-    queues: Mutex<HashMap<Option<Chat>, mpsc::Sender<Job>>>,
+    workers: Mutex<Workers>,
 }
 
 impl Chats {
-    fn queue(&self, chat: Option<Chat>) -> mpsc::Sender<Job> {
-        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-        queues
-            .entry(chat)
-            .or_insert_with(|| {
-                (self.start)(match chat {
-                    Some(Chat::Private(_)) => self.private,
-                    Some(Chat::Group(_)) => self.group,
-                    // Callback answers take no token of any budget.
-                    None => Limits::from(BucketConfig::default()),
-                })
-            })
-            .clone()
+    fn offer(self: &Arc<Self>, job: Job) {
+        let chat = job.op.chat();
+        // Serialize the last empty check with lookup + offer. No sender
+        // escapes this lock, so retirement cannot strand a racing offer.
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        let Workers { live, idle } = &mut *workers;
+        let tx = live.entry(chat).or_insert_with(|| {
+            let saved = idle
+                .iter()
+                .position(|(key, _)| *key == chat)
+                .and_then(|i| idle.remove(i))
+                .map(|(_, state)| state);
+            (self.start)(chat, saved, Arc::downgrade(self))
+        });
+        // The global permit covers the inbox too: it cannot be full.
+        if tx.try_send(job).is_err() {
+            live.remove(&chat);
+        }
     }
 }
 
@@ -1309,8 +1393,24 @@ impl Outbox {
     /// own. A 429 pauses and slows only the chat that got it.
     pub fn per_chat<T: Transport>(transport: Arc<T>, group: Limits, private: Limits) -> Self {
         let gate = gate_for(transport.as_ref(), group, private);
-        let start: Start = Box::new(move |limits| {
-            let (scheduler, outbox) = Scheduler::with_gate(transport.clone(), limits, gate.clone());
+        let capacity = Arc::new(Capacity::default());
+        let shared = capacity.clone();
+        let start: Start = Box::new(move |chat, saved, owner| {
+            let limits = match chat {
+                Some(Chat::Private(_)) => private,
+                Some(Chat::Group(_)) => group,
+                None => Limits::from(BucketConfig::default()),
+            };
+            let (mut scheduler, outbox) =
+                Scheduler::with_gate(transport.clone(), limits, gate.clone());
+            scheduler.owner = Some((owner, chat));
+            scheduler.cancelled = shared.cancelled.subscribe();
+            if let Some(state) = saved {
+                scheduler.bucket = state.bucket;
+                scheduler.edit_bucket = state.edits;
+                scheduler.broken = state.broken;
+                scheduler.rich_refused = state.rich_refused;
+            }
             tokio::spawn(scheduler.run());
             match outbox.route {
                 Route::One(tx) => tx,
@@ -1318,13 +1418,78 @@ impl Outbox {
             }
         });
         Self {
+            capacity,
             route: Route::Chats(Arc::new(Chats {
                 start,
-                group,
-                private,
-                queues: Mutex::new(HashMap::new()),
+                workers: Mutex::default(),
             })),
         }
+    }
+
+    pub(super) fn capacity_changes(&self) -> watch::Receiver<()> {
+        self.capacity.freed.subscribe()
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.capacity.cancelled.send_replace(());
+        self.capacity.freed.send_replace(());
+    }
+
+    pub(super) fn try_reserve(&self, chat: Option<Chat>) -> Option<Permit> {
+        let mut used = self
+            .capacity
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if used.total >= QUEUE_CAPACITY
+            || (matches!(self.route, Route::Chats(_))
+                && used.chats.get(&chat).copied().unwrap_or_default() >= CHAT_WINDOW)
+        {
+            return None;
+        }
+        used.total += 1;
+        *used.chats.entry(chat).or_default() += 1;
+        Some(Permit {
+            capacity: self.capacity.clone(),
+            chat,
+        })
+    }
+
+    /// Commit an already reserved offer, without waiting or cloning its body.
+    pub(super) fn offer(
+        &self,
+        permit: Permit,
+        op: Op,
+        priority: Priority,
+        status: Option<LiveText>,
+        source: Class,
+        fence: Fence,
+    ) -> oneshot::Receiver<Delivery> {
+        debug_assert_eq!(permit.chat, op.chat());
+        let (tx, receiver) = oneshot::channel();
+        let job = Job {
+            source,
+            op,
+            priority,
+            queued_at: Instant::now(),
+            reply: Reply {
+                tx,
+                _permit: Arc::new(permit),
+                fence,
+            },
+            merged: Vec::new(),
+            plain_retry: false,
+            status,
+            part: false,
+            rich_refused: false,
+        };
+        match &self.route {
+            Route::One(tx) => {
+                let _ = tx.try_send(job);
+            }
+            Route::Chats(chats) => chats.offer(job),
+        }
+        receiver
     }
 
     /// Enqueues `op`. The receiver resolves when Telegram answered; it errors
@@ -1368,34 +1533,21 @@ impl Outbox {
         status: Option<LiveText>,
         source: Class,
     ) -> oneshot::Receiver<Delivery> {
-        let (reply, receiver) = oneshot::channel();
-        let tx = match &self.route {
-            Route::One(tx) => tx.clone(),
-            Route::Chats(chats) => chats.queue(op.chat()),
-        };
-        // A send error drops the job and its reply sender, so the receiver
-        // reports the stopped scheduler by itself.
-        let _ = tx
-            .send(Job {
-                source,
-                op,
-                priority,
-                queued_at: Instant::now(),
-                reply,
-                merged: Vec::new(),
-                plain_retry: false,
-                status,
-                part: false,
-                rich_refused: false,
-            })
-            .await;
-        receiver
+        let mut capacity = self.capacity_changes();
+        loop {
+            if let Some(permit) = self.try_reserve(op.chat()) {
+                return self.offer(permit, op, priority, status, source, Fence::default());
+            }
+            let _ = capacity.changed().await;
+        }
     }
 }
 
 pub struct Scheduler<T> {
     transport: Arc<T>,
     rx: mpsc::Receiver<Job>,
+    owner: Option<(std::sync::Weak<Chats>, Option<Chat>)>,
+    cancelled: watch::Receiver<()>,
     open: bool,
     bucket: Bucket,
     /// Edits, reactions and topic mutations; `None`: unmetered.
@@ -1451,7 +1603,10 @@ impl<T: Transport> Scheduler<T> {
     fn with_gate(transport: Arc<T>, limits: Limits, gate: Gate) -> (Self, Outbox) {
         let now = Instant::now();
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        let capacity = Arc::new(Capacity::default());
         let scheduler = Self {
+            cancelled: capacity.cancelled.subscribe(),
+            owner: None,
             transport,
             rx,
             open: true,
@@ -1474,6 +1629,7 @@ impl<T: Transport> Scheduler<T> {
             message: VecDeque::new(),
         };
         let outbox = Outbox {
+            capacity,
             route: Route::One(tx),
         };
         (scheduler, outbox)
@@ -1485,22 +1641,69 @@ impl<T: Transport> Scheduler<T> {
             while let Ok(job) = self.rx.try_recv() {
                 self.enqueue(job);
             }
+            if self.cancelled.has_changed().unwrap_or(false) {
+                self.cancelled.borrow_and_update();
+                self.purge_cancelled();
+            }
             match self.pick(Instant::now()) {
                 Pick::Now(lane) => self.dispatch(lane).await,
                 Pick::At(when) if self.open => {
                     tokio::select! {
                         job = self.rx.recv() => self.receive(job),
+                        Ok(()) = self.cancelled.changed() => self.purge_cancelled(),
                         () = sleep_until(when) => {}
                     }
                 }
                 Pick::At(when) => sleep_until(when).await,
                 Pick::Idle if self.open => {
+                    if self.retire() {
+                        return;
+                    }
                     let job = self.rx.recv().await;
                     self.receive(job);
                 }
                 Pick::Idle => return,
             }
         }
+    }
+
+    fn purge_cancelled(&mut self) {
+        while let Ok(job) = self.rx.try_recv() {
+            self.enqueue(job);
+        }
+        for lane in [&mut self.message, &mut self.topic, &mut self.edit] {
+            lane.retain(|job| !job.reply.fence.cancelled());
+        }
+        if self.message.is_empty() && self.topic.is_empty() && self.edit.is_empty() {
+            self.deferred_until = None;
+        }
+    }
+
+    fn retire(&mut self) -> bool {
+        let Some((owner, chat)) = &self.owner else {
+            return false;
+        };
+        let Some(owner) = owner.upgrade() else {
+            return false;
+        };
+        let mut workers = owner.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.rx.is_empty() {
+            return false;
+        }
+        workers.live.remove(chat);
+        if workers.idle.len() >= QUEUE_CAPACITY {
+            workers.idle.pop_front();
+        }
+        workers.idle.push_back((
+            *chat,
+            Idle {
+                bucket: self.bucket.clone(),
+                edits: self.edit_bucket.clone(),
+                broken: std::mem::take(&mut self.broken),
+                rich_refused: std::mem::take(&mut self.rich_refused),
+            },
+        ));
+        true
     }
 
     fn receive(&mut self, job: Option<Job>) {
@@ -1555,6 +1758,9 @@ impl<T: Transport> Scheduler<T> {
     }
 
     fn enqueue(&mut self, job: Job) {
+        if job.reply.fence.cancelled() {
+            return;
+        }
         if let (Op::Stream { restart, .. }, Some(place)) = (&job.op, job.op.place()) {
             if *restart {
                 self.broken.remove(&place);
@@ -1982,8 +2188,11 @@ impl<T: Transport> Scheduler<T> {
         let Some(job) = self.lane_mut(lane).remove(index) else {
             return;
         };
+        if job.reply.fence.cancelled() {
+            return;
+        }
         if job.status.as_ref().is_some_and(LiveText::cancelled) {
-            let _ = job.reply.send(Ok(Outcome::Superseded));
+            job.reply.send(Ok(Outcome::Superseded));
             return;
         }
         let Some(mut job) = self.lay_out(lane, job) else {
@@ -2011,20 +2220,39 @@ impl<T: Transport> Scheduler<T> {
             source: job.source,
         };
         let started = Instant::now();
-        let result = match self.transport.bot_api() {
-            Some(_) => self.transport.execute_queued(&job.op, queue).await,
-            None => match self.gate.start(job.op.method(), job.op.chat(), queue) {
-                Err(error) => Err(error),
-                Ok(attempt) => {
-                    let result = self.transport.execute(&job.op).await;
-                    if let Err(ApiError::RetryAfter(wait)) = &result {
-                        self.gate.pause(attempt, *wait);
-                    }
-                    result
+        // Never cancel an HTTP request that may already have taken effect.
+        // While it is open we can still release *other* queued requests
+        // revoked by the actor. Pin once: a wakeup never resends the job.
+        let result = {
+            let transport = self.transport.clone();
+            let gate = self.gate.clone();
+            let request = async {
+                match transport.bot_api() {
+                    Some(_) => transport.execute_queued(&job.op, queue).await,
+                    None => match gate.start(job.op.method(), job.op.chat(), queue) {
+                        Err(error) => Err(error),
+                        Ok(attempt) => {
+                            let result = transport.execute(&job.op).await;
+                            if let Err(ApiError::RetryAfter(wait)) = &result {
+                                gate.pause(attempt, *wait);
+                            }
+                            result
+                        }
+                    },
                 }
-            },
+            };
+            tokio::pin!(request);
+            loop {
+                tokio::select! {
+                    result = &mut request => break result,
+                    Ok(()) = self.cancelled.changed() => self.purge_cancelled(),
+                }
+            }
         };
         if let Err(ApiError::Deferred(at)) = result {
+            if job.reply.fence.cancelled() {
+                return;
+            }
             // Lost the interval after pick. No attempt, class token or
             // fairness turn was spent; let newer work compete at wakeup.
             self.deferred_until = Some(at);
@@ -2033,6 +2261,11 @@ impl<T: Transport> Scheduler<T> {
         }
         if !matches!(&result, Err(ApiError::Http(error)) if error.is_builder()) {
             self.debit_class(&job.op, lane, started);
+        }
+        if job.reply.fence.cancelled() && result.is_err() {
+            // No fallback, retry or topic invalidation for a withdrawn
+            // view. The Gate already recorded any Telegram pause.
+            return;
         }
         if matches!(&result, Err(ApiError::Telegram { code: 400, description }) if description.to_ascii_lowercase().contains("message to be replied not found"))
             && job.op.answer_target().is_some()
@@ -2138,12 +2371,12 @@ impl<T: Transport> Scheduler<T> {
                 {
                     self.break_stream(place);
                 }
-                let _ = job.reply.send(result);
+                job.reply.send(result);
                 // A refused message carried its merged lines with it: their
                 // receivers close unanswered, never `Merged`.
                 if accepted {
                     for merged in job.merged {
-                        let _ = merged.send(Ok(Outcome::Merged));
+                        merged.send(Ok(Outcome::Merged));
                     }
                 }
             }
@@ -2210,7 +2443,11 @@ impl<T: Transport> Scheduler<T> {
                     op,
                     priority: job.priority,
                     queued_at: job.queued_at,
-                    reply: oneshot::channel().0,
+                    reply: Reply {
+                        tx: oneshot::channel().0,
+                        _permit: job.reply._permit.clone(),
+                        fence: job.reply.fence.clone(),
+                    },
                     merged: Vec::new(),
                     plain_retry: true,
                     status: None,
@@ -2572,6 +2809,72 @@ mod tests {
     }
 
     const LONG_PAUSE: Duration = Duration::from_secs(33_264);
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_releases_a_full_window_but_not_its_telegram_pause() {
+        let chat = private();
+        let fake = ChatFlood::once(Some(chat), LONG_PAUSE);
+        let outbox = Outbox::per_chat(fake.clone(), Limits::default(), Limits::private());
+        let fence = Fence::default();
+        let mut replies = Vec::new();
+        for _ in 0..CHAT_WINDOW {
+            let permit = outbox.try_reserve(Some(chat)).unwrap();
+            replies.push(outbox.offer(
+                permit,
+                send_in(chat, "cancel"),
+                Priority::Direct,
+                None,
+                Class::None,
+                fence.clone(),
+            ));
+        }
+        fake.refused.notified().await;
+        assert!(outbox.try_reserve(Some(chat)).is_none());
+        assert!(outbox.try_reserve(Some(Chat::GROUP)).is_some());
+        fence.cancel();
+        outbox.invalidate();
+        for rx in replies {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), rx)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        let Route::Chats(chats) = &outbox.route else {
+            unreachable!()
+        };
+        assert!(chats.workers.lock().unwrap().live.is_empty());
+        assert_eq!(outbox.capacity.used.lock().unwrap().total, 0);
+        let first = outbox.submit(send_in(chat, "after")).await;
+        let second = outbox.submit(send_in(chat, "next")).await;
+        tokio::time::advance(LONG_PAUSE - Duration::from_secs(1)).await;
+        assert_eq!(fake.at(Some(chat)), [Duration::ZERO]);
+        assert!(first.await.unwrap().is_ok());
+        assert!(second.await.unwrap().is_ok());
+        let times = fake.at(Some(chat));
+        assert_eq!(times.len(), 3);
+        assert!(times[1] >= LONG_PAUSE);
+        assert!(times[2] - times[1] >= GroupRate::DEFAULT.min_gap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aggregate_capacity_is_shared_even_before_workers_start() {
+        let fake = ChatFlood::new(private());
+        let outbox = Outbox::per_chat(fake, Limits::default(), Limits::private());
+        let mut permits = Vec::new();
+        for n in 0..QUEUE_CAPACITY {
+            let chat = Chat::Private(crate::hub::chat::PrivateChat::of_user(
+                1 + (n / CHAT_WINDOW) as i64,
+            ));
+            permits.push(outbox.try_reserve(Some(chat)).unwrap());
+        }
+        assert!(outbox.try_reserve(Some(Chat::GROUP)).is_none());
+        permits.pop();
+        assert!(outbox.try_reserve(Some(Chat::GROUP)).is_some());
+        drop(permits);
+        assert!(outbox.capacity.used.lock().unwrap().chats.is_empty());
+    }
 
     /// TASK-127: drive UTC from the same paused clock as the attempt trace;
     /// time::advance does not advance SystemTime::now(). No disk state here.
