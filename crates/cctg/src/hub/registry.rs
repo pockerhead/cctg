@@ -559,15 +559,55 @@ pub struct Stream {
     /// Tool calls of the turn at `offset` whose line is not sent yet: no
     /// result yet, or an earlier call has none.
     #[serde(default)]
-    pub calls: Vec<PendingCall>,
+    #[serde(with = "call_snapshot")]
+    pub calls: PendingCalls,
     /// Telegram messages handed to the session's agent that show 👀 and wait
     /// for their channel record to turn ✍.
     #[serde(default)]
     pub receipts: Vec<MessageKey>,
+    /// A receipt's thread is evidence, not a way to infer its chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipt_places: Vec<(MessageKey, Place)>,
+    /// The delivery cursor above belongs to this view. Legacy state has
+    /// only the common cursor and seeds all already published views once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<Place>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<StreamCursor>,
+    /// Session effects observed through this byte (not a delivery ack).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<u64>,
     /// Receipts that stand for a burst handed as one inbound (TASK-048):
     /// receipt -> the burst's other messages, which turn ✍ with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<(MessageKey, Vec<MessageKey>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamCursor {
+    pub place: Place,
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(with = "call_snapshot")]
+    pub calls: PendingCalls,
+}
+
+/// A prefix, its outstanding writes, and the registry saver must not each
+/// own another copy of the tool descriptions. On disk these remain ordinary
+/// arrays of records, including for registries predating per-view cursors.
+pub type PendingCalls = Vec<std::sync::Arc<PendingCall>>;
+
+mod call_snapshot {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(calls: &PendingCalls, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(calls.iter().map(AsRef::as_ref))
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PendingCalls, D::Error> {
+        Vec::<PendingCall>::deserialize(d)
+            .map(|calls| calls.into_iter().map(std::sync::Arc::new).collect())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,6 +5,7 @@ use super::*;
 use tokio::sync::Notify;
 
 mod accepted;
+mod streaming;
 
 struct DispatchProbe {
     fake: Fake,
@@ -608,6 +609,16 @@ async fn stream_progress(held: Place, barrier: Barrier) {
     }
     b.transport.release.notify_one();
     b.settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_rolling_does_not_block_forum_reads() {
+    stream_progress(private_700(), Barrier::Rolling).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_waiting_does_not_block_forum_reads() {
+    stream_progress(private_700(), Barrier::Waiting).await;
 }
 
 #[tokio::test(start_paused = true)]

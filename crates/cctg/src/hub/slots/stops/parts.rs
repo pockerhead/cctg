@@ -36,6 +36,9 @@ pub(super) struct Copy {
     order: Option<u64>,
     origin: Option<i64>,
     stream: Option<(String, u64)>,
+    /// A faster view observed the end. This one may still enqueue its own
+    /// earlier lines up to the original hold deadline, never a new timeout.
+    after: Option<(String, u64, Instant)>,
     revoked: bool,
     stage: Stage,
     retry: Option<Instant>,
@@ -69,6 +72,7 @@ impl Copy {
             order: None,
             origin: target.reply_to,
             stream: None,
+            after: None,
             revoked: false,
             stage: Stage::Ready,
             retry: None,
@@ -167,8 +171,22 @@ impl Stops {
     pub(super) fn retry_deadline(&self, deadline: Instant) -> Instant {
         self.copies
             .iter()
-            .filter_map(|c| c.retry)
+            .flat_map(|c| {
+                c.retry
+                    .into_iter()
+                    .chain(c.after.as_ref().map(|(_, _, at)| *at))
+            })
             .fold(deadline, Instant::min)
+    }
+
+    pub(in crate::hub::slots) fn follows_end(&self, session: &str, place: Place, end: u64) -> bool {
+        self.copies.iter().any(|copy| {
+            copy.target.place == place
+                && copy
+                    .after
+                    .as_ref()
+                    .is_some_and(|(s, at, _)| s == session && *at == end)
+        })
     }
 
     fn first(&self, place: Place) -> Option<u64> {
@@ -269,13 +287,30 @@ impl Slots {
         self.handed += 1;
         let order = self.handed;
         let mut attached = false;
+        let boundary = stream.and_then(|(session, number, _)| {
+            let live = self.streams.get(session)?;
+            let (end, until) = live.answer_boundary(number)?;
+            (Instant::now() < until).then_some((session, end, until, live.read_at))
+        });
         for copy in stops
             .copies
             .iter_mut()
             .filter(|c| c.key == key && c.order.is_none())
         {
             let place = copy.target.place;
-            copy.order = Some(order);
+            if let Some((session, end, until, primary_at)) = boundary
+                && let Some(readers) = self.stream_views.get(session)
+                && let Some(at) = readers
+                    .tracks
+                    .get(&place)
+                    .map(|t| t.at)
+                    .unwrap_or(primary_at)
+                && at < end
+            {
+                copy.after = Some((session.into(), end, until));
+            } else {
+                copy.order = Some(order);
+            }
             if let Some(o) = origin.filter(|o| o.place == place) {
                 copy.origin = Some(o.id);
             }
@@ -296,6 +331,36 @@ impl Slots {
         }
     }
 
+    /// Install a place's barrier between its own lines and the next turn.
+    /// The copy is already admitted: expiry releases it, never deletes it.
+    pub(in crate::hub::slots) fn release_stream_copies(
+        &mut self,
+        reached: Option<(&str, Place, u64)>,
+    ) {
+        let Some(stops) = &mut self.stops else { return };
+        let now = Instant::now();
+        let mut changed = Vec::new();
+        for copy in &mut stops.copies {
+            let Some((session, end, until)) = &copy.after else {
+                continue;
+            };
+            let place = copy.target.place;
+            let ready = match reached {
+                Some((s, p, at)) => s == session && p == place && at >= *end,
+                None => now >= *until || !self.streams.contains_key(session),
+            };
+            if ready {
+                self.handed += 1;
+                copy.order = Some(self.handed);
+                copy.after = None;
+                changed.push(place);
+            }
+        }
+        for place in changed {
+            self.dispatch.barrier(place, stops.first(place));
+        }
+    }
+
     fn retire_copy(&mut self, index: usize) {
         let stops = self.stops.as_mut().expect("enabled");
         let copy = stops.copies.remove(index).expect("tracked copy");
@@ -304,7 +369,10 @@ impl Slots {
         if let Some((session, number)) = copy.stream {
             // The journal, not a stream rewind, now owns the outcome. Even
             // an ambiguous part must never be resubmitted by Live::resend.
-            if let Some(live) = self.streams.get_mut(&session) {
+            if !self.former_stream_done(&session, number, Some(place.chat), true)
+                && let Some(live) = self.streams.get_mut(&session)
+                && live.op_of(number).and_then(Op::place) == Some(place)
+            {
                 live.answered(number, true);
             }
             self.stream_answered(&session);
@@ -312,6 +380,7 @@ impl Slots {
     }
 
     pub(in crate::hub::slots) fn pump_answers(&mut self) {
+        self.release_stream_copies(None);
         let Some(stops) = &self.stops else { return };
         let now = Instant::now();
         let mut first = HashMap::new();

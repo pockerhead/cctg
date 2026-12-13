@@ -27,7 +27,9 @@ struct Running {
 impl Running {
     async fn start(dir: &TempDir, mut b: Bench) -> Self {
         b.slots.options.allowlist = [7].into_iter().collect();
-        b.slots.registry.sessions.get_mut(A).unwrap().stream = None;
+        if b.slots.conns.is_empty() {
+            b.slots.registry.sessions.get_mut(A).unwrap().stream = None;
+        }
         let pool = b
             .slots
             .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
@@ -442,4 +444,67 @@ async fn withdrawn_view_cannot_debit_a_late_attempt_or_erase_an_unknown_result()
     after.cancel();
     assert!(!after.cancelled_unsent());
     assert_eq!(gate.count(Method::SendMessage, Class::Private).0, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn faster_forum_pairs_the_stop_once_and_private_lines_still_precede_its_copy() {
+    let dir = TempDir::new("stream-admission");
+    let mut b = full_private(&dir).await;
+    tokio::time::resume();
+    let mut agent = connect_typing(&mut b.slots, 1);
+    b.slots.conns.get_mut(&1).unwrap().reads = true;
+    b.slots.options.hold_answer = Duration::from_secs(30);
+    let h = Running::start(&dir, b).await;
+    let post = stop(A, Some("admitted"));
+    h.post(&post).await;
+    h.post(&post).await;
+    let read = |from| {
+        stream_chunk(
+            A,
+            from,
+            if from == 0 {
+                turn_lines("question", 1, 2)
+            } else {
+                Vec::new()
+            },
+        )
+    };
+    let Ok(Some(HubMsg::TranscriptRead { from: Some(0), .. })) =
+        tokio::time::timeout(Duration::from_secs(2), agent.recv()).await
+    else {
+        panic!("forum read")
+    };
+    h.agents.send(read(0)).await.unwrap();
+    h.wait(|| h.sends("admitted").len() == 2).await;
+    assert!(!h.sends("admitted").contains(&private_700()));
+    h.probe.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(msg) = agent.recv().await {
+            if let HubMsg::TranscriptRead { from: Some(at), .. } = msg {
+                h.agents.send(read(at)).await.unwrap();
+                if at == 0 {
+                    return;
+                }
+            }
+        }
+        panic!("agent left before private catch-up");
+    })
+    .await
+    .unwrap();
+    h.wait(|| h.sends("admitted").len() == 3 && h.pool.usage() == (0, 0))
+        .await;
+    let ops = h.probe.fake.ops();
+    for place in [private_700(), group_topic(), b_200()] {
+        let posts: Vec<_> = ops
+            .iter()
+            .filter(|op| op.posts() == Some(place))
+            .filter_map(|op| match op {
+                Op::Send { text, .. } if text == "admitted" => Some("answer"),
+                Op::Stream { text, .. } if text == "> question" => Some("line"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(posts, ["line", "answer"]);
+    }
+    h.shutdown().await;
 }

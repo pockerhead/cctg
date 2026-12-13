@@ -230,8 +230,8 @@
 //! notice or a command answer in a mirror topic moves the status message in
 //! every view. Turn lines and the turn message are no twins (TASK-078): a
 //! mirror topic has a turn stream of its own ([`stream::MirrorTurn`]), fed
-//! the steps of the same reads and shown by that view's settings; turn
-//! answers, prompts, questions, blocks, Resume offers, notices, files and
+//! by one fair reader with a separate delivery cursor per place. Admitted
+//! answers use the journal; prompts, questions, blocks, notices, files and
 //! the status message stay twins. A mirror's stream turns the status twin
 //! into its turn message as the primary does with the status message; the
 //! twin goes when only the primary did, and a new twin of the primary
@@ -244,8 +244,7 @@
 //! stream there are not joined into it. Known limits: a mirror's turn
 //! message joined by the scheduler into a primary line still waiting in
 //! that topic (the private chat opened again within the group's debounce)
-//! loses what grew in it after it was sent; a mirror's turn
-//! message Telegram did not take loses its pieces; an answer the private
+//! loses what grew in it after it was sent; an answer the private
 //! chat refused and that went later may show in the group below the next
 //! turn's lines; a status twin a prompt pushed out of the group's queue
 //! comes back only with the next move of the status message or the
@@ -394,6 +393,7 @@
 
 mod delivery;
 mod stops;
+mod stream_views;
 mod unread;
 pub use unread::{UnreadAsk, UnreadFeed};
 
@@ -2606,6 +2606,7 @@ pub struct Slots {
     block_jobs: usize,
     /// Live transcript streams by session.
     streams: HashMap<String, Live>,
+    stream_views: HashMap<String, stream_views::Readers>,
     origins: HashMap<String, Origins>,
     origin_reads: HashMap<String, OriginRead>,
     /// Texts of a slot's new session waiting behind its separator, oldest
@@ -2923,6 +2924,7 @@ impl Slots {
             title_failures: HashMap::new(),
             block_jobs: 0,
             streams: HashMap::new(),
+            stream_views: HashMap::new(),
             origins: HashMap::new(),
             origin_reads: HashMap::new(),
             after_separator: Vec::new(),
@@ -3564,6 +3566,11 @@ impl Slots {
                     .chain(live.waited.map(|since| since + wait))
                     .chain(live.held.front().map(|held| held.until))
             })
+            .chain(
+                self.stream_views
+                    .values()
+                    .flat_map(stream_views::Readers::wakes),
+            )
             .filter(|at| *at > now)
             .fold(deadline, Instant::min)
     }
@@ -6944,6 +6951,11 @@ impl Slots {
                 .and_then(|entry| entry.stream.as_mut())
             {
                 stream::receipt_parts(stream, &seen);
+                if let Some(&key) = seen.last()
+                    && let Some(part) = taken.iter().find(|p| p.key() == key)
+                {
+                    stream::receipt_at(stream, key, part.place());
+                }
             }
             for &id in &ids {
                 self.react(id, stream::ACCEPTED);
@@ -7209,7 +7221,7 @@ impl Slots {
                         .get_mut(&session)
                         .and_then(|entry| entry.stream.as_mut())
                 {
-                    stream::receipt(stream, message);
+                    stream::receipt_at(stream, message, place);
                 }
                 if continuation.is_none() {
                     self.react(message, stream::ACCEPTED);
@@ -8177,10 +8189,16 @@ impl Slots {
             return;
         };
         let (rich, rich_here) = (self.rich_anywhere(place), self.rich_in(place));
+        let legacy_places = (streamed && stop.is_none()).then(|| {
+            let mut places = self.primary_mirrors(place);
+            places.push(place);
+            places
+        });
         if let Some(live) = self.streams.get_mut(session).filter(|_| streamed) {
             let now = Instant::now();
             let mut held = Held {
                 stop,
+                legacy_places,
                 origin,
                 prompt: prompt
                     .filter(|p| {
@@ -8199,7 +8217,19 @@ impl Slots {
                 // A turn end read already: the lines before it are handed
                 // out, and the answer rides the stream behind them.
                 held.end = Some(end);
-                self.release(session, held);
+                if stop.is_none()
+                    && self.stream_views.get(session).is_some_and(|r| {
+                        held.legacy_places
+                            .as_ref()
+                            .is_some_and(|places| r.tracks.keys().any(|p| !places.contains(p)))
+                            || live.read_at.is_none_or(|at| at < end)
+                            || r.tracks.values().any(|t| t.at.is_none_or(|at| at < end))
+                    })
+                {
+                    self.split_legacy(session, held);
+                } else {
+                    self.release(session, held);
+                }
                 return;
             }
             // The lines of this turn up to its end in the transcript go
@@ -8238,7 +8268,18 @@ impl Slots {
     /// (see [`answer_ops`]), so it never shows before a stream line queued
     /// earlier, refused or not; so does the answer of a session that left
     /// its slot while its stream still sends (TASK-024).
-    fn release(&mut self, session: &str, held: Held) {
+    fn release(&mut self, session: &str, mut held: Held) {
+        if let Some(places) = &held.legacy_places
+            && (!places.contains(&held.place)
+                || self
+                    .primary_mirrors(held.place)
+                    .iter()
+                    .any(|p| !places.contains(p)))
+        {
+            let places = held.legacy_places.take().unwrap_or_default();
+            self.legacy_posts(session, &held, places);
+            return;
+        }
         let stop = held.stop;
         let streamed =
             self.stream_target(session).is_some() || self.current_slot(session).is_none();
@@ -8321,8 +8362,10 @@ impl Slots {
     /// session separator is out, with a bound agent that reads transcripts.
     fn stream_target(&self, session: &str) -> Option<(u64, String)> {
         let slot = self.current_slot(session)?;
-        let view = self.registry.primary_view(slot)?;
-        if view.topic_id.is_none() || view.pending_separator.is_some() {
+        self.registry.place(slot)?;
+        if !self.registry.slot(slot)?.views.iter().any(|v| {
+            v.topic_id.is_some() && v.pending_separator.is_none() && self.registry.usable(v.chat)
+        }) {
             return None;
         }
         let entry = self.registry.sessions.get(session)?;
@@ -8349,13 +8392,14 @@ impl Slots {
         sessions.extend(self.streams.keys().cloned());
         for session in sessions {
             // Drained by `pump_drains`.
-            if self.current_slot(&session).is_none() {
+            let Some(slot) = self.current_slot(&session) else {
                 continue;
-            }
+            };
             if self.origin_reads.contains_key(&session) {
                 continue;
             }
             let target = self.stream_target(&session);
+            self.release_legacy(&session, None, target.is_none());
             if target.is_none() && !self.streams.contains_key(&session) {
                 continue;
             }
@@ -8385,6 +8429,9 @@ impl Slots {
                     "transcript read not answered; asking again"
                 );
                 live.reading = None;
+                if let Some(readers) = self.stream_views.get_mut(&session) {
+                    readers.asked = None;
+                }
             }
             let mut released = Vec::new();
             while live
@@ -8403,45 +8450,7 @@ impl Slots {
             let Some((conn, path)) = target else {
                 continue;
             };
-            // Messages waiting for its chat (TASK-069: a group other than
-            // the default one by its own count).
-            let queued = self.queued_for(self.stream_chat(&session));
-            let Some(live) = self.streams.get_mut(&session) else {
-                continue;
-            };
-            let due = live.next_read.is_none_or(|at| now >= at);
-            // A turn message whose send waits for Telegram: the next lines
-            // go into it once its id is known (TASK-062).
-            if live.reading.is_some()
-                || !due
-                || live.unanswered() >= stream::MAX_WAITING
-                || queued >= STREAM_QUEUE
-                || live.open_pending()
-            {
-                continue;
-            }
-            // After a refusal the stream reads again from the last barrier
-            // Telegram fully accepted, once its retry is due and nothing of
-            // it is in flight; the answer to that read rewinds it.
-            let from = match live.rewind_at {
-                Some(at) if now < at || !live.stuck() => continue,
-                Some(_) => offset,
-                None => live.read_at,
-            };
-            let read = HubMsg::TranscriptRead {
-                session_id: session.clone(),
-                path,
-                from,
-            };
-            let asked = self
-                .conns
-                .get(&conn)
-                .is_some_and(|bound| bound.to_agent.try_send(read).is_ok());
-            if asked {
-                live.reading = Some((conn, now));
-            } else {
-                live.next_read = Some(now + self.options.stream_every);
-            }
+            self.ask_stream(&session, slot, conn, path, now);
         }
     }
 
@@ -8469,11 +8478,15 @@ impl Slots {
     /// in the topic. Until then the next separator of its slot waits
     /// ([`Self::draining_slots`]).
     fn drain_stream(&mut self, session: &str, now: Instant) {
+        self.release_legacy(session, None, true);
         let Some(live) = self.streams.get_mut(session) else {
             return;
         };
         // Its chunks are not taken any more (see `on_chunk`).
         live.reading = None;
+        if let Some(readers) = self.stream_views.get_mut(session) {
+            readers.asked = None;
+        }
         let held: Vec<Held> = live.held.drain(..).collect();
         for held in held {
             self.release(session, held);
@@ -8696,6 +8709,8 @@ impl Slots {
             Answer(Vec<(u64, Op)>, Option<StopKey>),
             Release(Held),
             React(MessageKey),
+            Reached(Place, u64),
+            Split(Held),
             /// A call of a mirror topic's own turn stream (TASK-078).
             Mirror(Place, MirrorOp),
             /// What becomes of a mirror topic's status twin after the read
@@ -8709,8 +8724,35 @@ impl Slots {
         let now = Instant::now();
         let every = self.options.stream_every;
         let hold = self.options.hold_answer;
-        let slot = self.current_slot(session);
-        let place = slot.and_then(|slot| self.registry.place(slot));
+        let Some(slot_id) = self.current_slot(session) else {
+            return;
+        };
+        let Some((_, asked_at)) = self
+            .streams
+            .get(session)
+            .and_then(|l| l.reading)
+            .filter(|(asked, _)| *asked == conn)
+        else {
+            return;
+        };
+        let Some(request) = self
+            .stream_views
+            .get_mut(session)
+            .and_then(|r| r.asked.take())
+        else {
+            return;
+        };
+        if request.from.is_some_and(|at| at != from) && !reset && !missing {
+            // A late answer from the same connection must not consume a
+            // different pending read.
+            if let Some(readers) = self.stream_views.get_mut(session) {
+                readers.asked = Some(request);
+            }
+            return;
+        }
+        let slot = Some(slot_id);
+        let place = self.registry.place(slot_id);
+        let mut primary = place.is_some_and(|p| request.places.contains(&p));
         // What this view shows (TASK-073), by its own settings (TASK-078).
         let display = slot
             .zip(place)
@@ -8752,7 +8794,7 @@ impl Slots {
             .map(|slot| self.registry.mirrors(slot))
             .unwrap_or_default()
             .into_iter()
-            .filter(|mirror| mirror.thread.is_some())
+            .filter(|mirror| mirror.thread.is_some() && request.places.contains(mirror))
             .filter_map(|mirror| {
                 let slot = slot?;
                 Some(MirrorRead {
@@ -8765,6 +8807,8 @@ impl Slots {
                     posted: 0,
                     absorbed: None,
                     fresh: false,
+                    room: MAX_TWIN_POSTS.saturating_sub(self.twin_posts_in(mirror.chat)),
+                    stopped: false,
                 })
             })
             .collect();
@@ -8774,18 +8818,7 @@ impl Slots {
         let Some(live) = self.streams.get_mut(session) else {
             return;
         };
-        let Some((_, asked_at)) = live.reading.filter(|(asked, _)| *asked == conn) else {
-            debug!(
-                session = short(session),
-                "transcript chunk nobody asked for; dropped"
-            );
-            return;
-        };
         live.reading = None;
-        live.next_read = Some(now + every);
-        // A mirror's stream starts where the primary one read to before a
-        // rewind of this read: what the primary sends again is not new there.
-        let mirror_start = live.read_at.unwrap_or(from);
         let Some(Place {
             chat,
             thread: Some(thread_id),
@@ -8793,16 +8826,34 @@ impl Slots {
         else {
             return;
         };
-        for mirror in &mirrors {
+        let Some(readers) = self.stream_views.get_mut(session) else {
+            return;
+        };
+        if primary {
+            live.next_read = Some(now + every);
+        }
+        mirrors.retain(|mirror| {
+            let Some(track) = readers.tracks.get_mut(&mirror.place) else {
+                return false;
+            };
+            if !track.ready() {
+                return false;
+            }
+            track.next = Some(now + every);
+            let start = track.at.unwrap_or(from);
             let turn = self
                 .mirror_turns
                 .entry(mirror.place)
-                .or_insert_with(|| stream::MirrorTurn::new(session, mirror_start));
+                .or_insert_with(|| stream::MirrorTurn::new(session, start));
             if turn.session != session {
-                turn.reset(session, mirror_start);
+                turn.reset(session, start);
             }
+            true
+        });
+        if !primary && mirrors.is_empty() {
+            return;
         }
-        if live.rewind_at.is_some() {
+        if primary && live.rewind_at.is_some() {
             if !live.stuck() {
                 // A message went out after the read was asked: the read is
                 // asked again once nothing is in flight.
@@ -8818,10 +8869,16 @@ impl Slots {
                 .and_then(|entry| entry.stream.as_ref())
                 .map(|stream| (stream.offset, stream.calls.clone()))
                 .unwrap_or_default();
+            // The session has already observed those ends. Replaying a
+            // delivery cursor cannot remove a still claimable Stop pairing.
+            let ends = std::mem::take(&mut live.ends_unclaimed);
+            let until = live.ends_until;
             live.rewind(offset, calls, now, hold);
+            live.ends_unclaimed = ends;
+            live.ends_until = until;
             live.next_read = Some(now + every);
         }
-        if live.read_at.is_some_and(|at| at != from) || to < from {
+        if !reset && ((primary && live.read_at.is_some_and(|at| at != from)) || to < from) {
             debug!(
                 session = short(session),
                 "transcript chunk out of place; asking again"
@@ -8867,10 +8924,22 @@ impl Slots {
             self.origins.remove(session);
             live.reset();
             live.next_read = Some(now);
-            for mirror in &mirrors {
-                if let Some(turn) = self.mirror_turns.get_mut(&mirror.place) {
-                    turn.reset(session, 0);
+            if let Some(stream) = self
+                .registry
+                .sessions
+                .get_mut(session)
+                .and_then(|e| e.stream.as_mut())
+            {
+                stream.observed = None;
+                stream.offset = Some(0);
+                stream.calls.clear();
+                for cursor in &mut stream.mirrors {
+                    cursor.offset = Some(0);
+                    cursor.calls.clear();
+                    self.mirror_turns.remove(&cursor.place);
                 }
+                readers.tracks.clear();
+                self.registry.dirty = true;
             }
             return;
         }
@@ -8883,10 +8952,23 @@ impl Slots {
         else {
             return;
         };
-        if stream.offset.is_none() {
+        if primary && stream.offset.is_none() {
             // The first read of a stream that starts at the end of the file.
             stream.offset = Some(from);
             self.registry.dirty = true;
+        }
+        for cursor in &mut stream.mirrors {
+            if let Some(track) = readers.tracks.get_mut(&cursor.place)
+                && std::mem::take(&mut track.joining)
+            {
+                cursor.offset = Some(to).max(stream.observed);
+                track.at = cursor.offset;
+                self.registry.dirty = true;
+            }
+            if cursor.offset.is_none() && request.places.contains(&cursor.place) {
+                cursor.offset = Some(from);
+                self.registry.dirty = true;
+            }
         }
         // Bind before visibility filters and before a TurnEnd can release a
         // held Stop. The byte cursor makes a repeated chunk idempotent.
@@ -8904,7 +8986,11 @@ impl Slots {
         let mut actions = Vec::new();
         let mut queued = queued_start;
         // Answers held again whose turn end this read starts after go first.
-        for held in live.overdue(from) {
+        for held in if primary {
+            live.overdue(from)
+        } else {
+            Vec::new()
+        } {
             let stop = held.stop;
             let answered = match answer_ops(
                 live,
@@ -8931,69 +9017,130 @@ impl Slots {
             };
             mirrors_answered(&mut self.mirror_turns, &mut mirrors, answered);
         }
-        let mut read_to = to;
+        let mut read_to = from;
         let mut stopped = false;
         let mut interrupted = false;
-        // Signs that texts handed to the session were taken (TASK-052): a
-        // channel record (any: the channel works) or a turn typed here.
         let mut channel_seen = false;
         let mut turn_seen = false;
+        let began_primary = primary;
         for (index, line) in lines.iter().enumerate() {
-            // The first line always goes (the read was asked with room); the
-            // rest wait in the file while Telegram is behind.
-            // The turn message's send waits: the next line goes into it once
-            // Telegram gave its id (TASK-062).
-            if index > 0
+            if primary
+                && index > 0
                 && (live.unanswered() >= stream::MAX_WAITING
                     || queued >= STREAM_QUEUE
                     || live.open_pending())
             {
-                read_to = lines[index - 1].end;
+                primary = false;
                 stopped = true;
+            }
+            for mirror in &mut mirrors {
+                let track = &readers.tracks[&mirror.place];
+                mirror.stopped |= !track.ready()
+                    || mirror.posted >= mirror.room
+                    || self
+                        .mirror_turns
+                        .get(&mirror.place)
+                        .is_some_and(stream::MirrorTurn::full);
+                mirror.fresh = !mirror.stopped
+                    && self
+                        .mirror_turns
+                        .get_mut(&mirror.place)
+                        .is_some_and(|turn| turn.takes(line.end));
+            }
+            if !primary && !mirrors.iter().any(|m| m.fresh) {
                 break;
             }
-            if let Some(activity) = self.activity.get_mut(session) {
-                for item in &line.items {
-                    match item {
-                        // A call that got its result is over, also when no
-                        // PostToolUse came (a denied permission fires none).
-                        StreamItem::Result { id, .. } => activity.tool_end(id),
-                        StreamItem::Note { text } if text.starts_with(status::INTERRUPT_NOTE) => {
-                            interrupted |= activity.interrupted_at(line.end);
+            if primary {
+                read_to = line.end;
+            }
+            let fresh = stream.observed.is_none_or(|at| at < line.end);
+            if fresh {
+                stream.observed = Some(line.end);
+                self.registry.dirty = true;
+                if let Some(activity) = self.activity.get_mut(session) {
+                    for item in &line.items {
+                        match item {
+                            // A call that got its result is over, also when no
+                            // PostToolUse came (a denied permission fires none).
+                            StreamItem::Result { id, .. } => activity.tool_end(id),
+                            StreamItem::Note { text }
+                                if text.starts_with(status::INTERRUPT_NOTE) =>
+                            {
+                                interrupted |= activity.interrupted_at(line.end);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
+                channel_seen |= line
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, StreamItem::Channel { .. }));
+                let working = stream::working(stream, &line.items);
+                if !working.is_empty() {
+                    live.lapse_ends(now + hold);
+                }
+                actions.extend(working.into_iter().map(Action::React));
             }
-            channel_seen |= line
-                .items
-                .iter()
-                .any(|item| matches!(item, StreamItem::Channel { .. }));
-            // TASK-078: a line a mirror had before (a rewind reads it again)
-            // is not shown there twice.
-            for mirror in &mut mirrors {
-                mirror.fresh = self
-                    .mirror_turns
-                    .get_mut(&mirror.place)
-                    .is_some_and(|turn| turn.takes(line.end));
-            }
-            // The quiet content of this line, not handed out yet (TASK-062):
-            // one tool result line may finish several calls.
-            let mut pieces = Vec::new();
-            for step in stream::apply_line(&mut live.calls, &mut stream.receipts, &line.items) {
-                // TASK-078: each mirror gets the step by its own settings,
-                // before the primary handles it.
-                for mirror in mirrors.iter_mut().filter(|mirror| mirror.fresh) {
-                    let place = mirror.place;
-                    let ops = mirror_step(
+            let mut shared_calls = stream::LineCalls::default();
+            // Apply pending calls separately. A slow view may see a result
+            // long after the leading view forgot its call, or may have joined
+            // after the call and must not see the old line at all.
+            for mirror in mirrors.iter_mut().filter(|m| m.fresh) {
+                let place = mirror.place;
+                let Some(track) = readers.tracks.get_mut(&place) else {
+                    continue;
+                };
+                let mut waiting = Vec::new();
+                for step in stream::apply_shared(
+                    &mut track.calls,
+                    &mut Vec::new(),
+                    &line.items,
+                    &mut shared_calls,
+                ) {
+                    for op in mirror_step(
                         &mut self.mirror_turns,
                         &mut self.mirror_calls,
                         mirror,
                         &step,
                         rolling.is_some(),
-                    );
-                    actions.extend(ops.into_iter().map(|op| Action::Mirror(place, op)));
+                    ) {
+                        waiting.push(op.number());
+                        actions.push(Action::Mirror(place, op));
+                    }
                 }
+                if let Some(turn) = self.mirror_turns.get_mut(&place) {
+                    for op in flush_mirror(turn, &mut self.mirror_calls, mirror) {
+                        waiting.push(op.number());
+                        actions.push(Action::Mirror(place, op));
+                    }
+                    if !fresh && line.items.iter().any(|i| matches!(i, StreamItem::TurnEnd)) {
+                        turn.close();
+                        actions.push(Action::Reached(place, line.end));
+                    }
+                    track.barrier(line.end, waiting, turn.owed().collect());
+                    self.registry.dirty |= track.advance(stream, place);
+                }
+            }
+            let mut pieces = Vec::new();
+            let steps = if primary {
+                stream::apply_shared(
+                    &mut live.calls,
+                    &mut Vec::new(),
+                    &line.items,
+                    &mut shared_calls,
+                )
+            } else {
+                line.items
+                    .iter()
+                    .filter_map(|item| match item {
+                        StreamItem::Prompt { .. } => Some(Step::NewTurn),
+                        StreamItem::TurnEnd => Some(Step::TurnEnd),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            for step in steps {
                 // Not shown (TASK-073): no message, in the turn message or
                 // on its own; receipts and turn ends go on as before.
                 if let Step::Send { piece, .. } = &step
@@ -9058,22 +9205,59 @@ impl Slots {
                             actions.push(Action::Stream(live.sent(&op), op));
                         }
                     }
-                    Step::Working(message_id) => {
-                        live.lapse_ends(now + hold);
-                        self.registry.dirty = true;
-                        actions.push(Action::React(message_id));
-                        // The messages that went as one inbound with it.
-                        for part in stream::take_parts(stream, message_id) {
-                            actions.push(Action::React(part));
+                    Step::Working(_) => unreachable!("receipts are session effects"),
+                    Step::NewTurn => {
+                        if fresh {
+                            turn_seen = true;
+                            live.lapse_ends(now + hold);
                         }
                     }
-                    Step::NewTurn => {
-                        turn_seen = true;
-                        live.lapse_ends(now + hold);
-                    }
-                    // The held answer goes right after the lines of its turn.
                     Step::TurnEnd => {
-                        if let Some(held) = live.turn_end(line.end) {
+                        if !fresh && primary {
+                            let at = Place::topic(chat, thread_id);
+                            // Close during parsing, not when the queued action
+                            // runs: this chunk may also start the next turn.
+                            if readers.follows_end(at, line.end)
+                                || self
+                                    .stops
+                                    .as_ref()
+                                    .is_some_and(|s| s.follows_end(session, at, line.end))
+                            {
+                                live.close_open();
+                            }
+                            actions.push(Action::Reached(at, line.end));
+                        }
+                        // A replay can release its own refused legacy answer,
+                        // never claim another Stop or add another unclaimed end.
+                        if (fresh || live.held.iter().any(|h| h.end == Some(line.end)))
+                            && let Some(held) = live.turn_end(line.end)
+                        {
+                            // Consume the pairing once. Putting it back at the
+                            // front would let the next end steal this Stop.
+                            if fresh
+                                && held.stop.is_none()
+                                && (!primary
+                                    || held.legacy_places.as_ref().is_some_and(|places| {
+                                        !places.contains(&held.place)
+                                            || stream
+                                                .mirrors
+                                                .iter()
+                                                .any(|c| !places.contains(&c.place))
+                                    })
+                                    || readers
+                                        .tracks
+                                        .values()
+                                        .any(|t| t.at.is_none_or(|at| at < line.end)))
+                            {
+                                if !held.answer.trim().is_empty() {
+                                    if primary {
+                                        live.close_open();
+                                    }
+                                    mirrors_answered(&mut self.mirror_turns, &mut mirrors, 1);
+                                }
+                                actions.push(Action::Split(held));
+                                continue;
+                            }
                             let stop = held.stop;
                             let room = MAX_QUEUED_MESSAGES.saturating_sub(queued);
                             let answered = match answer_ops(live, held, room, session) {
@@ -9101,14 +9285,6 @@ impl Slots {
                     }
                 }
             }
-            for mirror in mirrors.iter_mut().filter(|mirror| mirror.fresh) {
-                let place = mirror.place;
-                let ops = match self.mirror_turns.get_mut(&place) {
-                    Some(turn) => flush_mirror(turn, &mut self.mirror_calls, mirror),
-                    None => Vec::new(),
-                };
-                actions.extend(ops.into_iter().map(|op| Action::Mirror(place, op)));
-            }
             if let Some(rolling) = &mut rolling {
                 for (number, op) in roll(live, rolling, pieces, chat, thread_id) {
                     queued += usize::from(op.posts().is_some());
@@ -9116,12 +9292,32 @@ impl Slots {
                 }
             }
         }
-        if !more && !stopped {
+        let reached = primary || mirrors.iter().any(|m| !m.stopped);
+        let frontier = reached && stream.observed.is_none_or(|at| to >= at);
+        if frontier && stream.observed != Some(to) {
+            stream.observed = Some(to);
+            self.registry.dirty = true;
+        }
+        if frontier && !more {
             live.lapse_unpaired(asked_at);
         }
-        live.barrier(read_to);
-        if more || stopped {
-            live.next_read = Some(now);
+        if began_primary {
+            live.barrier(if stopped { read_to } else { to });
+            if more || stopped {
+                live.next_read = Some(now);
+            }
+        }
+        for mirror in &mirrors {
+            let Some(track) = readers.tracks.get_mut(&mirror.place) else {
+                continue;
+            };
+            if !mirror.stopped && track.at.is_none_or(|at| at < to) {
+                track.barrier(to, Vec::new(), Vec::new());
+                self.registry.dirty |= track.advance(stream, mirror.place);
+            }
+            if more || mirror.stopped {
+                track.next = Some(now);
+            }
         }
         // TASK-078: the status twin of each mirror. The primary made its
         // status message turn content: the twin goes (a new one comes with
@@ -9190,6 +9386,11 @@ impl Slots {
                 Action::Answer(ops, stop) => self.stream_answer(session, ops, stop),
                 Action::Release(held) => self.release(session, held),
                 Action::React(message_id) => self.react(message_id, stream::WORKING),
+                Action::Reached(at, end) => {
+                    self.release_stream_copies(Some((session, at, end)));
+                    self.release_legacy(session, Some((at, end)), false);
+                }
+                Action::Split(held) => self.split_legacy(session, held),
                 Action::Mirror(place, op) => {
                     // The status twin is the mirror's turn content now.
                     if let (
@@ -9231,7 +9432,7 @@ impl Slots {
         }
         if channel_seen || turn_seen {
             self.unseen.remove(session);
-        } else if !more && !stopped {
+        } else if !more && frontier {
             self.check_channel(session);
         }
         self.stream_answered(session);
@@ -9264,6 +9465,8 @@ impl Slots {
             .streams
             .get(session)
             .and_then(|live| live.op_of(number))
+            .filter(|op| op.chat() == sent)
+            .or_else(|| self.former_op(session, number, sent))
         {
             Some(Op::Stream { chat, into, .. }) => (Some(*chat), *into),
             _ => (None, None),
@@ -9309,6 +9512,9 @@ impl Slots {
         }
         let left = self.current_slot(session).is_none();
         self.absorbed(session, number, accepted);
+        if self.former_stream_done(session, number, sent, accepted) || chat.is_none() {
+            return;
+        }
         let Some(live) = self.streams.get_mut(session) else {
             return;
         };
@@ -9359,8 +9565,14 @@ impl Slots {
         // what it sent (TASK-024).
         if live.stuck() && live.rewind_at.is_none() {
             live.rewind_at = Some(Instant::now() + self.options.stream_retry);
-            // A read in flight now would bring lines after the refused ones.
-            live.reading = None;
+            // Other consumers of this request can still use it.
+            if let Some(request) = self
+                .stream_views
+                .get_mut(session)
+                .and_then(|r| r.asked.as_mut())
+            {
+                request.places.retain(|p| Some(p.chat) != sent);
+            }
         }
     }
 
@@ -9370,6 +9582,18 @@ impl Slots {
         let Some(live) = self.streams.get_mut(session) else {
             return;
         };
+        if let Some(primary) = self
+            .registry
+            .sessions
+            .get(session)
+            .and_then(|e| e.stream.as_ref()?.primary)
+            && self
+                .stream_views
+                .get(session)
+                .is_some_and(|r| r.tracks.contains_key(&primary))
+        {
+            return;
+        }
         let Some((offset, calls)) = live.advance() else {
             return;
         };
@@ -14591,6 +14815,12 @@ impl Slots {
             return;
         };
         let number = op.number();
+        let restart = self
+            .mirror_turns
+            .get(&place)
+            .and_then(|turn| self.stream_views.get_mut(&turn.session))
+            .and_then(|r| r.tracks.get_mut(&place))
+            .is_none_or(|track| std::mem::take(&mut track.restart));
         let op = match op {
             MirrorOp::New {
                 text,
@@ -14607,7 +14837,7 @@ impl Slots {
                 html,
                 rich: rich_turn(rich),
                 merge,
-                restart: true,
+                restart,
                 notify: false,
                 into: into.map(|key| key.id),
             },
@@ -14625,7 +14855,7 @@ impl Slots {
                 html,
                 rich: rich_turn(rich),
                 merge: true,
-                restart: true,
+                restart,
                 notify: false,
                 into: Some(into.id),
             },
@@ -14719,12 +14949,19 @@ impl Slots {
         gone: bool,
     ) {
         let Some(turn) = self.mirror_turns.get_mut(&place) else {
+            self.mirror_barrier_done(place, number, None, accepted);
             return;
         };
         let answered = turn.answered(number, made, accepted, gone, &mut self.mirror_calls);
         if turn.idle() && !self.is_mirror(place) {
             self.mirror_turns.remove(&place);
         }
+        self.mirror_barrier_done(
+            place,
+            number,
+            answered.write.as_ref().map(MirrorOp::number),
+            accepted,
+        );
         if let Some(op) = answered.write {
             self.hand_mirror_op(place, op);
         }
@@ -14888,6 +15125,7 @@ impl Slots {
         );
         self.withdraw_answers(place.chat, Some(place));
         self.dispatch.cancel(place.chat, Some(place));
+        self.forget_stream_view(place);
         self.registry.topic_invalid(slot, place.chat, thread_id);
     }
 
@@ -15271,6 +15509,7 @@ impl Slots {
         if let Some(topic) = topic {
             self.withdraw_answers(topic.chat, Some(topic));
             self.dispatch.cancel(topic.chat, Some(topic));
+            self.forget_stream_view(topic);
             self.mirror.forget_topic(topic);
         }
         if mirrored {
@@ -15557,6 +15796,7 @@ impl Slots {
         if !self.registry.private || !private {
             return ShareOutcome::Later;
         }
+        self.before_stream_share(slot);
         let line = share_line(author.unwrap_or(ECHO_NO_NAME));
         match self.registry.share(slot, Chat::Group(group), line) {
             Some(Shared::Added | Shared::Adopted) => {
@@ -15809,6 +16049,7 @@ impl Slots {
                     );
                 }
                 if self.registry.leave_group(chat) {
+                    self.revoke_stream_chat(Chat::Group(chat));
                     info!(
                         group = self.registry.group_number(chat),
                         "the bot left a group; its sessions stop showing there"
@@ -15962,6 +16203,7 @@ impl Slots {
                         match groups::membership(supergroup, info.is_forum, &member) {
                             Membership::Gone => {
                                 if self.registry.leave_group(chat) {
+                                    self.revoke_stream_chat(Chat::Group(chat));
                                     info!(group, "the bot is no longer in a group");
                                     self.publish_groups();
                                 }
@@ -15985,6 +16227,7 @@ impl Slots {
                                 && description.to_ascii_lowercase().contains("chat not found")) =>
                     {
                         if self.registry.leave_group(chat) {
+                            self.revoke_stream_chat(Chat::Group(chat));
                             info!(group, code, "the bot is no longer in a group");
                             self.publish_groups();
                         }
@@ -16353,6 +16596,8 @@ impl Slots {
         let gone = member.chat;
         self.removed.insert(gone);
         self.withdraw_answers(Chat::Private(gone), None);
+        self.revoke_stream_chat(Chat::Private(gone));
+        self.dispatch.cancel(Chat::Private(gone), None);
         self.dispatch.pause_answers(Chat::Private(gone));
         self.publish_members();
         self.remove_confirm.remove(&owner);
@@ -16797,7 +17042,7 @@ impl Slots {
         for place in self.registry.archive_slot(slot, &deletable) {
             self.mirror.forget_topic(place);
             self.bottoms.remove(&place);
-            self.mirror_turns.remove(&place);
+            self.forget_stream_view(place);
             self.foreign_told.remove(&place);
             self.gaps.remove(&place);
             self.mention_albums.remove(&(slot, place.chat));
@@ -16876,6 +17121,7 @@ impl Slots {
                 );
                 self.withdraw_answers(place.chat, Some(place));
                 self.dispatch.cancel(place.chat, Some(place));
+                self.forget_stream_view(place);
                 self.registry.topic_invalid(slot, place.chat, thread_id);
             }
             return;
@@ -18416,6 +18662,7 @@ impl Slots {
                     self.withdraw_answers(chat, Some(Place::topic(chat, thread_id)));
                     self.dispatch
                         .cancel(chat, Some(Place::topic(chat, thread_id)));
+                    self.forget_stream_view(Place::topic(chat, thread_id));
                     self.registry.topic_invalid(slot, chat, thread_id);
                 } else {
                     if let Err(error) = &delivery {
@@ -18440,6 +18687,7 @@ impl Slots {
                     self.withdraw_answers(chat, Some(Place::topic(chat, thread_id)));
                     self.dispatch
                         .cancel(chat, Some(Place::topic(chat, thread_id)));
+                    self.forget_stream_view(Place::topic(chat, thread_id));
                     self.registry.topic_invalid(slot, chat, thread_id);
                 } else {
                     // Known limitation (TASK-011 QA O1): a separator that
@@ -18471,6 +18719,8 @@ impl Slots {
         self.delete_unshared();
         self.delete_cleaned();
         self.pump_drains();
+        self.stream_views
+            .retain(|session, readers| self.streams.contains_key(session) || readers.in_flight());
         let draining = self.draining_slots(Instant::now());
         // Do not construct jobs with provisional icons, or make a group
         // fallback from an unknown private-topics capability.
@@ -18684,6 +18934,8 @@ struct MirrorRead {
     absorbed: Option<MessageKey>,
     /// The current line is new to it.
     fresh: bool,
+    room: usize,
+    stopped: bool,
 }
 
 /// Step `step` of a line new to mirror `mirror` (TASK-078): a piece it
@@ -26854,7 +27106,7 @@ again"
 
         // The re-read rewinds (the answer is held again): the line, then the
         // answer at its turn end.
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(message(chunk()));
         let live = &slots.streams[A];
         assert!(live.held.is_empty());
@@ -26932,7 +27184,7 @@ again"
         assert!(live.stuck() && live.rewind_at.is_some());
         assert_eq!(stream_offset(&slots), Some(0));
 
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(message(chunk()));
         let live = &slots.streams[A];
         // 1 "> one" again, 2 "> two", 3 "second": "first" is not sent twice
@@ -27005,7 +27257,7 @@ again"
             more: false,
             reset: false,
         };
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(message(two()));
         slots.on_stream_done(
             A,
@@ -27021,7 +27273,7 @@ again"
         assert!(live.stuck() && live.rewind_at.is_some());
         assert_eq!(stream_offset(&slots), Some(20));
 
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(message(two()));
         let live = &slots.streams[A];
         // 1 "first", 2 "> two".
@@ -27151,6 +27403,21 @@ again"
         assert!(slots.registry.slots[0].views[0].busy, "the separator goes");
     }
 
+    fn mock_stream_read(slots: &mut Slots) {
+        let slot = slots.current_slot(A).unwrap();
+        // Replace the outstanding request rather than joining it: the
+        // fixture deliberately issues a new read after publishing the view.
+        if let Some(readers) = slots.stream_views.get_mut(A) {
+            readers.asked = None;
+        }
+        slots.sync_stream_views(A, slot);
+        let mut places = slots.registry.mirrors(slot);
+        places.extend(slots.registry.place(slot));
+        slots.stream_views.get_mut(A).unwrap().asked =
+            Some(stream_views::Request { from: None, places });
+        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+    }
+
     fn stream_chunk(session: &str, from: u64, lines: Vec<StreamLine>) -> AgentEvent {
         AgentEvent::Message {
             conn: 1,
@@ -27218,7 +27485,7 @@ again"
         slots.on_stream_done(A, 1, bad_gateway());
         assert!(slots.streams[A].stuck());
         // The re-read after the retry.
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(stream_chunk(A, 0, turn_lines("one", 10, 20)));
         let live = &slots.streams[A];
         assert!(live.held.is_empty(), "x goes at its own turn end");
@@ -27228,7 +27495,7 @@ again"
         );
         // The next turn.
         slots.on_hook(&stop(A, Some("y")));
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(stream_chunk(A, 20, turn_lines("two", 30, 40)));
         let live = &slots.streams[A];
         assert!(live.held.is_empty(), "y goes at its own turn end");
@@ -27697,11 +27964,11 @@ again"
         // "first" is a blank answer: its turn end at 20 counts as answered.
         slots.on_hook(&stop(A, Some(" ")));
         slots.on_agent(message(chunk(false)));
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(message(chunk(true)));
         // The replaced file has a turn end at 20 too; its answer goes there.
         slots.on_hook(&stop(A, Some("second")));
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(message(chunk(false)));
         let numbers = slots.streams[A].answer_numbers();
         assert_eq!(numbers.last().map(|(_, text)| *text), Some("second"));
@@ -40442,7 +40709,7 @@ again"
     /// Session A's next transcript line `from..to` with `items`, as the
     /// answer to a read the actor asked.
     fn next_line(slots: &mut Slots, from: u64, to: u64, items: Vec<crate::wire::StreamItem>) {
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(slots);
         slots.on_agent(stream_chunk(A, from, vec![StreamLine { end: to, items }]));
     }
 
@@ -40676,6 +40943,8 @@ again"
         for view in &mut slots.registry.slots[0].views {
             view.pending_separator = None;
         }
+        // The injected read represents a request made after publication.
+        mock_stream_read(&mut slots);
         // No status call of the first pump is on its way.
         slots.shown.remove(&SlotId(0));
         slots.bottoms.clear();
@@ -41126,7 +41395,7 @@ again"
         }
         assert!(slots.streams[A].rewind_at.is_some());
         // Read again from the offset, with the next line.
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(stream_chunk(
             A,
             0,
@@ -41150,7 +41419,7 @@ again"
                 break;
             }
             let at = slots.streams[A].read_at.unwrap_or(0);
-            slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+            mock_stream_read(&mut slots);
             slots.on_agent(stream_chunk(
                 A,
                 at,
@@ -41255,7 +41524,7 @@ again"
         let dir = TempDir::new("slots-group-overdue");
         let (mut slots, mut work) = shared_streaming(&dir, private_brief(), false);
         let owner = private_owner();
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(stream_chunk(
             A,
             0,
@@ -41310,7 +41579,7 @@ again"
         if let Some(shown) = slots.shown.get_mut(&SlotId(0)) {
             shown.sending = None;
         }
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(stream_chunk(
             A,
             20,
@@ -41355,7 +41624,7 @@ again"
         let dir = TempDir::new("slots-group-next-turn");
         let (mut slots, mut work) = shared_streaming(&dir, private_brief(), false);
         slots.on_hook(&stop(A, Some("done")));
-        slots.streams.get_mut(A).unwrap().reading = Some((1, Instant::now()));
+        mock_stream_read(&mut slots);
         slots.on_agent(stream_chunk(
             A,
             0,
@@ -41412,6 +41681,7 @@ again"
         let mut live = Live::new(Some(0), Vec::new());
         let held = Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(owner, 700),
@@ -42097,6 +42367,7 @@ again"
         live.restart = true;
         let held = Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(private_owner(), 700),
@@ -42134,6 +42405,7 @@ again"
         let owner = private_owner();
         let held = |answer: &str| Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(owner, 700),
@@ -42190,6 +42462,7 @@ again"
             let mut live = Live::new(Some(0), Vec::new());
             let held = Held {
                 stop: None,
+                legacy_places: None,
                 origin: None,
                 prompt: None,
                 place: Place::topic(owner, 700),
@@ -49146,6 +49419,7 @@ again"
         fn held(answer: &str, rich: bool) -> Held {
             Held {
                 stop: None,
+                legacy_places: None,
                 origin: Some(origin()),
                 prompt: None,
                 place: origin().place,

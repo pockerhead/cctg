@@ -65,9 +65,9 @@
 //!
 //! Mirror topics (TASK-078): the group topic of a slot answered in its
 //! owner's private chat has a turn stream of its own ([`MirrorTurn`]), fed
-//! the same steps of the same reads, shown by that view's settings with its
-//! own turn message. Its checkpoint lives in memory; the persisted offset
-//! follows the primary view alone. The turn answer goes there as a twin. The
+//! by one reader shared with other publications. Each applies its own
+//! pending calls, keeps its own confirmed prefix in the registry and can
+//! rewind independently. Accepted answers use the frozen journal targets. The
 //! turn message of a mirror grows by one write in flight at a time: what
 //! comes meanwhile waits and goes in one write of the whole text, and a
 //! message closed while it still owes one gets that last write. A new turn
@@ -84,10 +84,11 @@ use tracing::warn;
 
 use super::chat::{MessageKey, Place};
 use super::menu::Piece;
-use super::registry::{PendingCall, Stream};
+use super::registry::{PendingCall, PendingCalls, Stream};
 use super::scheduler::Op;
 use super::status::INTERRUPT_NOTE;
 use crate::wire::StreamItem;
+use std::sync::Arc;
 
 /// Tool calls of a turn waiting for their result, per session. A call past it
 /// lets the oldest go: with its mark when its result is in, else unshown.
@@ -491,6 +492,20 @@ impl MirrorTurn {
         self.read_to = read_to;
     }
 
+    /// Growth behind a pending send/edit is not delivered by that call.
+    /// Barriers for the growth follow the replacement write it produces.
+    pub fn owed(&self) -> impl Iterator<Item = u64> + '_ {
+        self.current
+            .iter()
+            .chain(&self.closing)
+            .filter(|m| m.dirty)
+            .map(|m| m.writing.unwrap_or(m.number))
+    }
+
+    pub fn full(&self) -> bool {
+        self.closing.len() >= MAX_CLOSING
+    }
+
     /// The line ending at `end` is new here.
     pub fn takes(&mut self, end: u64) -> bool {
         if end > self.read_to {
@@ -735,14 +750,28 @@ fn next_call(calls: &mut u64) -> u64 {
     *calls
 }
 
-/// Applies the items of one line to the calls still open and the receipts.
-pub fn apply_line(
-    calls: &mut Vec<PendingCall>,
+#[cfg(test)]
+fn apply_line(
+    calls: &mut PendingCalls,
     receipts: &mut Vec<MessageKey>,
     items: &[StreamItem],
 ) -> Vec<Step> {
+    apply_shared(calls, receipts, items, &mut Default::default())
+}
+
+/// Per input line, not keyed just by tool id: even identical ids in a later
+/// turn or a different session must not reuse an earlier call's contents.
+#[derive(Default)]
+pub struct LineCalls(std::collections::HashMap<usize, Arc<PendingCall>>);
+
+pub fn apply_shared(
+    calls: &mut PendingCalls,
+    receipts: &mut Vec<MessageKey>,
+    items: &[StreamItem],
+    shared: &mut LineCalls,
+) -> Vec<Step> {
     let mut steps = Vec::new();
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         match item {
             StreamItem::Prompt { text } => {
                 flush(calls, &mut steps);
@@ -808,20 +837,36 @@ pub fn apply_line(
                     }
                     release_ready(calls, &mut steps);
                 }
-                calls.push(PendingCall {
-                    id: id.clone(),
-                    line: line.clone(),
-                    done: false,
-                    error: None,
-                });
+                calls.push(
+                    shared
+                        .0
+                        .entry(index)
+                        .or_insert_with(|| {
+                            Arc::new(PendingCall {
+                                id: id.clone(),
+                                line: line.clone(),
+                                done: false,
+                                error: None,
+                            })
+                        })
+                        .clone(),
+                );
             }
             StreamItem::Result { id, error } => {
                 if let Some(call) = calls
                     .iter_mut()
                     .find(|known| known.id == *id && !known.done)
                 {
-                    call.done = true;
-                    call.error.clone_from(error);
+                    // A completed call can itself wait for an earlier call.
+                    // Never mutate a previous barrier's snapshot in place.
+                    if let Some(done) = shared.0.get(&index).filter(|done| done.line == call.line) {
+                        *call = done.clone();
+                    } else {
+                        let done = Arc::make_mut(call);
+                        done.done = true;
+                        done.error.clone_from(error);
+                        shared.0.insert(index, call.clone());
+                    }
                     release_ready(calls, &mut steps);
                 }
             }
@@ -832,14 +877,14 @@ pub fn apply_line(
 }
 
 /// Sends the finished calls at the head, in call order.
-fn release_ready(calls: &mut Vec<PendingCall>, steps: &mut Vec<Step>) {
+fn release_ready(calls: &mut PendingCalls, steps: &mut Vec<Step>) {
     let ready = calls.iter().take_while(|call| call.done).count();
     steps.extend(calls.drain(..ready).map(|call| finished(&call)));
 }
 
 /// A turn moved on: finished calls go in call order, calls that never got a
 /// result are not shown (no ✓ for what did not finish).
-fn flush(calls: &mut Vec<PendingCall>, steps: &mut Vec<Step>) {
+fn flush(calls: &mut PendingCalls, steps: &mut Vec<Step>) {
     steps.extend(
         calls
             .drain(..)
@@ -860,6 +905,52 @@ fn finished(call: &PendingCall) -> Step {
         format: Format::Plain,
         piece: Piece::Tool,
     }
+}
+
+/// Remember the actual source even for a burst or a fetched attachment.
+pub fn receipt_at(stream: &mut Stream, key: MessageKey, place: Place) {
+    receipt(stream, key);
+    stream
+        .receipt_places
+        .retain(|(known, _)| *known != key && stream.receipts.contains(known));
+    stream.receipt_places.push((key, place));
+}
+
+/// Resolve only unambiguous channel records. Legacy receipts without a
+/// thread can still match by class and id when there is a single candidate.
+pub fn working(stream: &mut Stream, items: &[StreamItem]) -> Vec<MessageKey> {
+    let mut result = Vec::new();
+    for item in items {
+        let StreamItem::Channel {
+            message_id,
+            private,
+            thread_id,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let mut matches = stream.receipts.iter().filter(|key| {
+            key.id == *message_id
+                && key.chat.is_private() == *private
+                && thread_id.is_none_or(|t| {
+                    stream
+                        .receipt_places
+                        .iter()
+                        .find(|(k, _)| k == *key)
+                        .is_none_or(|(_, place)| place.thread == Some(t))
+                })
+        });
+        if let Some(&key) = matches.next()
+            && matches.next().is_none()
+        {
+            stream.receipts.retain(|k| *k != key);
+            stream.receipt_places.retain(|(k, _)| *k != key);
+            result.push(key);
+            result.extend(take_parts(stream, key));
+        }
+    }
+    result
 }
 
 /// A message handed to the session's agent now shows 👀 and waits for ✍.
@@ -901,6 +992,9 @@ pub fn take_parts(stream: &mut Stream, key: MessageKey) -> Vec<MessageKey> {
 #[derive(Debug)]
 pub struct Held {
     pub(crate) stop: Option<super::answers::Key>,
+    /// Compatibility path without the journal: never expand this set when
+    /// the TurnEnd arrives or a lagging consumer catches up.
+    pub(crate) legacy_places: Option<Vec<Place>>,
     pub origin: Option<super::scheduler::AnswerOrigin>,
     /// A Stop received before the transcript read. Cleared before the first send.
     pub prompt: Option<String>,
@@ -942,7 +1036,7 @@ enum Entry {
     /// turn message then (TASK-062).
     Barrier {
         to: u64,
-        calls: Vec<PendingCall>,
+        calls: PendingCalls,
         open: Option<Open>,
     },
 }
@@ -961,7 +1055,7 @@ pub struct Live {
     /// messages wait. `None`: the end of the file.
     pub read_at: Option<u64>,
     /// Calls open at `read_at`.
-    pub calls: Vec<PendingCall>,
+    pub calls: PendingCalls,
     /// The request in flight: the connection it went to and when.
     pub reading: Option<(u64, Instant)>,
     /// When to ask again.
@@ -1013,7 +1107,20 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn new(read_at: Option<u64>, calls: Vec<PendingCall>) -> Self {
+    /// Only delivery state moves with the old primary. Outstanding send
+    /// numbers cannot be reused by its successor while late Done can arrive.
+    pub fn move_delivery(&mut self, at: Option<u64>, calls: PendingCalls) -> Self {
+        let mut new = Self::new(at, calls);
+        new.next = self.next;
+        new.held = std::mem::take(&mut self.held);
+        new.ends_unclaimed = std::mem::take(&mut self.ends_unclaimed);
+        new.ends_until = self.ends_until;
+        new.unpaired = std::mem::take(&mut self.unpaired);
+        new.reading = self.reading;
+        std::mem::replace(self, new)
+    }
+
+    pub fn new(read_at: Option<u64>, calls: PendingCalls) -> Self {
         Self {
             read_at,
             calls,
@@ -1176,6 +1283,17 @@ impl Live {
             absorb,
         });
         self.next
+    }
+
+    pub fn answer_boundary(&self, number: u64) -> Option<(u64, Instant)> {
+        self.waiting.iter().find_map(|entry| match entry {
+            Entry::Message {
+                number: n,
+                answer: Some(held),
+                ..
+            } if *n == number => Some((held.end?, held.until)),
+            _ => None,
+        })
     }
 
     /// What went to the scheduler as stream message `number`, until the
@@ -1362,7 +1480,7 @@ impl Live {
 
     /// Drops the accepted head; the last barrier passed, if any: the offset
     /// and open calls to persist.
-    pub fn advance(&mut self) -> Option<(u64, Vec<PendingCall>)> {
+    pub fn advance(&mut self) -> Option<(u64, PendingCalls)> {
         let mut passed = None;
         loop {
             match self.waiting.front() {
@@ -1447,7 +1565,7 @@ impl Live {
     pub fn rewind(
         &mut self,
         offset: Option<u64>,
-        calls: Vec<PendingCall>,
+        calls: PendingCalls,
         at: Instant,
         hold: Duration,
     ) {
@@ -1559,7 +1677,7 @@ mod tests {
     }
 
     /// Applies lines one by one, like the actor.
-    fn run(calls: &mut Vec<PendingCall>, lines: &[Vec<StreamItem>]) -> Vec<Step> {
+    fn run(calls: &mut PendingCalls, lines: &[Vec<StreamItem>]) -> Vec<Step> {
         let mut receipts = Vec::new();
         lines
             .iter()
@@ -1838,12 +1956,12 @@ mod tests {
         let mut live = Live::new(Some(0), Vec::new());
         let a = live.sent(&any_op());
         let b = live.sent(&any_op());
-        live.calls.push(PendingCall {
+        live.calls.push(Arc::new(PendingCall {
             id: "open".into(),
             line: "x".into(),
             done: false,
             error: None,
-        });
+        }));
         live.barrier(25);
         assert_eq!(live.unanswered(), 2);
         live.answered(b, true);
@@ -1884,6 +2002,7 @@ mod tests {
         let now = Instant::now();
         let held = |answer: &str| Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -1940,6 +2059,7 @@ mod tests {
         let now = Instant::now();
         let held = |answer: &str| Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -1987,6 +2107,7 @@ mod tests {
         let mut live = Live::new(Some(0), Vec::new());
         live.held.push_back(Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -2007,6 +2128,7 @@ mod tests {
         live.rewind(Some(0), Vec::new(), now, Duration::ZERO);
         live.held.push_back(Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -2035,6 +2157,7 @@ mod tests {
         let mut live = Live::new(Some(0), Vec::new());
         live.held.push_back(Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -2093,12 +2216,12 @@ mod tests {
         // 60 s of idle reads every 300 ms while Telegram makes `a` wait.
         for to in 0..200 {
             if to == 150 {
-                live.calls.push(PendingCall {
+                live.calls.push(Arc::new(PendingCall {
                     id: "open".into(),
                     line: "x".into(),
                     done: false,
                     error: None,
-                });
+                }));
             }
             live.barrier(10 + to);
         }
@@ -2125,6 +2248,7 @@ mod tests {
     fn unpaired(answer: &str, now: Instant) -> Held {
         Held {
             stop: None,
+            legacy_places: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
