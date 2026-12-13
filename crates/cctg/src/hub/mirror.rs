@@ -40,7 +40,7 @@ use std::collections::{HashMap, VecDeque};
 
 use super::chat::{Chat, MessageKey, Place};
 use super::registry::TwinLink;
-use super::scheduler::Op;
+use super::scheduler::{Op, Priority};
 
 /// Primary messages remembered with their twins.
 pub const MAX_TWINS: usize = 4096;
@@ -86,7 +86,7 @@ struct Send {
     /// The twin's own answer: `Some(None)` when it made no message.
     answer: Option<Option<i64>>,
     /// The newest call about the primary message while this is on its way.
-    queued: Option<Op>,
+    queued: Option<(Op, Priority)>,
     /// Taken away when its primary send made no message.
     ghost: bool,
     /// Its link is kept across a restart.
@@ -127,7 +127,11 @@ pub enum Detached {
 pub enum Follow {
     /// A call kept for a twin whose id is known now: `op` is about the
     /// primary message, to be pointed at `twin`.
-    Write { twin: MessageKey, op: Op },
+    Write {
+        twin: MessageKey,
+        op: Op,
+        priority: Priority,
+    },
     /// A twin whose primary send made no message: it goes.
     Delete(MessageKey),
 }
@@ -260,7 +264,8 @@ impl Mirror {
                     });
                     self.changed = true;
                 }
-                send.queued.map(|op| Follow::Write { twin, op })
+                send.queued
+                    .map(|(op, priority)| Follow::Write { twin, op, priority })
             }
             (Primary::Key(primary), None) => {
                 self.set(primary, send.to, Twin::Lost);
@@ -348,6 +353,16 @@ impl Mirror {
     /// mirror chat the book knows a twin in; one queued replaces the one queued before it, but never a
     /// delete. Empty: the book knows no twin of it.
     pub fn write(&mut self, primary: MessageKey, op: &Op) -> Vec<Write> {
+        self.write_as(primary, op, Priority::Direct)
+    }
+
+    /// Keep a deferred edit's purpose until the twin has a message id.
+    pub(super) fn write_as(
+        &mut self,
+        primary: MessageKey,
+        op: &Op,
+        priority: Priority,
+    ) -> Vec<Write> {
         let Some(twins) = self.twins.get(&primary) else {
             return Vec::new();
         };
@@ -358,9 +373,9 @@ impl Mirror {
                 Twin::Lost => writes.push(Write::Lost(to.chat)),
                 Twin::Sending(id) => {
                     if let Some(send) = self.sends.get_mut(&id)
-                        && !matches!(send.queued, Some(Op::Delete { .. }))
+                        && !matches!(send.queued, Some((Op::Delete { .. }, _)))
                     {
-                        send.queued = Some(op.clone());
+                        send.queued = Some((op.clone(), priority));
                     }
                     writes.push(Write::Queued(id));
                 }
@@ -628,9 +643,16 @@ mod tests {
             mirror.write(primary, &edit(owner(), 5, "a")),
             [Write::Queued(id)]
         );
-        mirror.write(primary, &edit(owner(), 5, "b"));
+        mirror.write_as(primary, &edit(owner(), 5, "b"), Priority::Prompt);
         let follows = mirror.twin_answered(id, Some(50));
-        let [Follow::Write { twin, op }] = follows.as_slice() else {
+        let [
+            Follow::Write {
+                twin,
+                op,
+                priority: Priority::Prompt,
+            },
+        ] = follows.as_slice()
+        else {
             panic!("{follows:?}");
         };
         assert_eq!(*twin, MessageKey::new(Chat::GROUP, 50));

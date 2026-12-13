@@ -15,6 +15,7 @@ use crate::wire::{Secret, SecretError};
 
 pub const TOKEN_VAR: &str = "CCTG_BOT_TOKEN";
 pub const CHAT_VAR: &str = "CCTG_CHAT_ID";
+pub const PRIVATE_RATE_VAR: &str = "CCTG_PRIVATE_REQUESTS_PER_MINUTE";
 pub const GROUP_RATE_VAR: &str = "CCTG_GROUP_REQUESTS_PER_MINUTE";
 pub const ALLOWLIST_VAR: &str = "CCTG_ALLOWED_USER_IDS";
 /// Optional: hub state directory (the saved `getUpdates` offset); defaults to `.cctg`.
@@ -90,6 +91,8 @@ pub enum ConfigError {
     ChatId,
     #[error("{GROUP_RATE_VAR} must be an integer from 1 to 19")]
     GroupRate,
+    #[error("{PRIVATE_RATE_VAR} must be an integer from 1 to 19")]
+    PrivateRate,
     #[error("{ALLOWLIST_VAR} entry #{0} is not a numeric Telegram user id")]
     AllowlistEntry(usize),
     #[error("{ALLOWLIST_VAR} is empty; list the Telegram user ids allowed to talk to the hub")]
@@ -267,6 +270,7 @@ pub struct Config {
     /// Supergroup id in the Bot API `-100...` form.
     pub chat_id: i64,
     pub group_rate: GroupRate,
+    pub private_rate: GroupRate,
     pub allowlist: Allowlist,
     pub state_dir: PathBuf,
     /// `None` when `CCTG_HUB_SECRET` is unset; `cctg hub` refuses to start
@@ -390,13 +394,13 @@ impl Config {
             .and_then(|_| chat.parse::<i64>().ok())
             .ok_or(ConfigError::ChatId)?;
 
-        let group_rate = optional(GROUP_RATE_VAR).map_or(Ok(GroupRate::DEFAULT), |value| {
-            value
-                .parse()
-                .ok()
-                .and_then(GroupRate::new)
-                .ok_or(ConfigError::GroupRate)
-        })?;
+        let rate = |name, error| {
+            optional(name).map_or(Ok(GroupRate::DEFAULT), |value| {
+                value.parse().ok().and_then(GroupRate::new).ok_or(error)
+            })
+        };
+        let group_rate = rate(GROUP_RATE_VAR, ConfigError::GroupRate)?;
+        let private_rate = rate(PRIVATE_RATE_VAR, ConfigError::PrivateRate)?;
         let allowlist = required(ALLOWLIST_VAR).map_err(|_| ConfigError::AllowlistEmpty)?;
         let allowlist = allowlist
             .split(',')
@@ -467,6 +471,7 @@ impl Config {
             token: BotToken(token),
             chat_id,
             group_rate,
+            private_rate,
             allowlist,
             state_dir,
             hub_secret,
@@ -685,6 +690,44 @@ mod tests {
         assert!(repeated.is_team() && repeated.contains(11));
         let one: Allowlist = [11, 11].into_iter().collect();
         assert!(!one.is_team());
+    }
+
+    #[test]
+    fn private_ceiling_is_independent_of_the_forum() {
+        for (setting, expected) in [
+            (None, 18),
+            (Some("  "), 18),
+            (Some("1"), 1),
+            (Some(" 19 "), 19),
+        ] {
+            let mut pairs = vec![
+                (TOKEN_VAR, TOKEN),
+                (CHAT_VAR, "-1001"),
+                (ALLOWLIST_VAR, "1"),
+                (GROUP_RATE_VAR, "7"),
+            ];
+            pairs.extend(setting.map(|value| (PRIVATE_RATE_VAR, value)));
+            let config = Config::from_vars(vars(&pairs)).unwrap();
+            assert_eq!(config.private_rate, GroupRate::new(expected).unwrap());
+            assert_eq!(config.group_rate, GroupRate::new(7).unwrap());
+        }
+    }
+
+    #[test]
+    fn private_request_ceiling_rejects_bad_values_separately() {
+        for value in ["0", "20", "-1", "1.5", "not-a-rate"] {
+            let error = Config::from_vars(vars(&[
+                (TOKEN_VAR, TOKEN),
+                (CHAT_VAR, "-1001"),
+                (ALLOWLIST_VAR, "1"),
+                ("CCTG_PRIVATE_REQUESTS_PER_MINUTE", value),
+            ]))
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "CCTG_PRIVATE_REQUESTS_PER_MINUTE must be an integer from 1 to 19"
+            );
+        }
     }
 
     #[test]

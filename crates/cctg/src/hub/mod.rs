@@ -516,7 +516,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     let outbox = Outbox::per_chat(
         api.clone(),
         Limits::for_group(config.group_rate),
-        Limits::private(),
+        Limits::for_private(config.private_rate),
     );
     let owners = config
         .allowlist

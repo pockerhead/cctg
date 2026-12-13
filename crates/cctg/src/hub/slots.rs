@@ -441,7 +441,9 @@ use super::registry::{
     cut, share_line,
 };
 use super::roster;
-use super::scheduler::{AnswerOrigin, DEBOUNCE, Delivery, LiveText, Op, Outbox, Outcome, Rich};
+use super::scheduler::{
+    AnswerOrigin, DEBOUNCE, Delivery, LiveText, Op, Outbox, Outcome, Priority, Rich,
+};
 use super::status::{self, Activity, Buttons, Press, ShareButton};
 use super::stream::{self, Format, Held, Live, MirrorOp, Open, Step};
 use super::subagents::{
@@ -1818,6 +1820,8 @@ enum Work {
     },
     Permission(u64),
     PromptEdit(u64),
+    /// Clear a lost or expired question/permission keyboard.
+    Dismiss,
     Question {
         key: u64,
         version: u64,
@@ -1834,6 +1838,7 @@ enum Work {
     },
     Block(BlockJob),
     Stream {
+        priority: Priority,
         session: String,
         number: u64,
     },
@@ -1870,6 +1875,7 @@ enum Work {
     /// a message or write of a mirror topic's own turn stream, by its number
     /// there (TASK-078).
     Twin {
+        priority: Priority,
         id: Option<u64>,
         place: Option<Place>,
         status: Option<LiveText>,
@@ -1877,8 +1883,41 @@ enum Work {
     },
 }
 
+impl Work {
+    fn priority(&self, op: &Op) -> Priority {
+        match self {
+            Self::Permission(_)
+            | Self::PromptEdit(_)
+            | Self::Question { .. }
+            | Self::QuestionEdit { .. }
+            | Self::Dismiss => Priority::Prompt,
+            Self::Stream { priority, .. } | Self::Twin { priority, .. } => *priority,
+            Self::Status { .. } => Priority::status(op),
+            Self::Retire(_)
+            | Self::Delete
+            | Self::CleanTopic(_)
+            | Self::Topic(TopicJob::Edit { .. }) => Priority::Background,
+            Self::Topic(_)
+            | Self::DeleteTopic(_)
+            | Self::Message
+            | Self::Answer
+            | Self::Content
+            | Self::Heard { .. }
+            | Self::Callback
+            | Self::Resume { .. }
+            | Self::Block(_)
+            | Self::Reaction
+            | Self::File { .. }
+            | Self::Album { .. }
+            | Self::Menu(_)
+            | Self::Picker => Priority::Direct,
+        }
+    }
+}
+
 /// A call for a mirror topic (TASK-063).
 struct TwinCall {
+    priority: Priority,
     op: Op,
     link: Link,
     /// A status message of this slot, or its edit: it goes with the status
@@ -8009,6 +8048,7 @@ impl Slots {
             self.count_queued(op.chat(), 1);
             self.hand_off(
                 Work::Stream {
+                    priority: Priority::Direct,
                     session: session.to_owned(),
                     number,
                 },
@@ -8228,6 +8268,7 @@ impl Slots {
             self.count_queued(op.chat(), usize::from(op.posts().is_some()));
             self.hand_off(
                 Work::Stream {
+                    priority: Priority::Direct,
                     session: session.to_owned(),
                     number,
                 },
@@ -8868,6 +8909,7 @@ impl Slots {
                     self.count_queued(op.chat(), usize::from(op.posts().is_some()));
                     self.hand_off(
                         Work::Stream {
+                            priority: Priority::Background,
                             session: session.to_owned(),
                             number,
                         },
@@ -9385,7 +9427,7 @@ impl Slots {
         );
         if let Some(message) = gone.message() {
             self.hand_off(
-                Work::Callback,
+                Work::Dismiss,
                 Op::Edit {
                     chat: message.chat,
                     message_id: message.id,
@@ -10124,7 +10166,7 @@ impl Slots {
         };
         for twin in twins {
             self.hand_off(
-                Work::Callback,
+                Work::Dismiss,
                 Op::Edit {
                     chat: twin.chat,
                     message_id: twin.id,
@@ -13802,6 +13844,7 @@ impl Slots {
                 .filter_map(|to| {
                     let op = self.as_new_twin(op, to)?;
                     Some(TwinCall {
+                        priority: work.priority(&op),
                         op,
                         link: Link::Seq { ghost, lasting },
                         status,
@@ -13817,7 +13860,7 @@ impl Slots {
             | Op::Delete { chat, message_id } => MessageKey::new(*chat, *message_id),
             _ => return Vec::new(),
         };
-        let writes = self.mirror.write(primary, op);
+        let writes = self.mirror.write_as(primary, op, work.priority(op));
         // A status message taken away before its twin went: the twin never
         // goes (no send and delete in the mirror's budget for nothing).
         if matches!(op, Op::Delete { .. }) {
@@ -13839,6 +13882,7 @@ impl Slots {
                 && let Some(op) = self.as_twin(op, twin)
             {
                 calls.push(TwinCall {
+                    priority: work.priority(&op),
                     op,
                     link: Link::None,
                     status,
@@ -14117,6 +14161,7 @@ impl Slots {
         }
         let (own, status_slot) = (call.turn, call.status);
         let work = Work::Twin {
+            priority: call.priority,
             id,
             place: posts,
             status,
@@ -14185,6 +14230,7 @@ impl Slots {
             },
         };
         let call = TwinCall {
+            priority: Priority::Background,
             op,
             link: Link::None,
             status: None,
@@ -14214,6 +14260,7 @@ impl Slots {
                     self.hand_twin(
                         0,
                         TwinCall {
+                            priority: Priority::Background,
                             op: Op::Delete {
                                 chat: twin.chat,
                                 message_id: twin.id,
@@ -14237,6 +14284,7 @@ impl Slots {
             self.hand_twin(
                 0,
                 TwinCall {
+                    priority: Priority::Background,
                     op: Op::Send {
                         origin: None,
                         chat: place.chat,
@@ -14283,6 +14331,7 @@ impl Slots {
             self.hand_twin(
                 0,
                 TwinCall {
+                    priority: Priority::Background,
                     op: Op::Delete {
                         chat: twin.chat,
                         message_id: twin.id,
@@ -14299,13 +14348,17 @@ impl Slots {
     fn follow(&mut self, follows: Vec<Follow>) {
         for follow in follows {
             let call = match follow {
-                Follow::Write { twin, op } => self.as_twin(&op, twin).map(|op| TwinCall {
-                    op,
-                    link: Link::None,
-                    status: None,
-                    turn: None,
-                }),
+                Follow::Write { twin, op, priority } => {
+                    self.as_twin(&op, twin).map(|op| TwinCall {
+                        priority,
+                        op,
+                        link: Link::None,
+                        status: None,
+                        turn: None,
+                    })
+                }
                 Follow::Delete(twin) => Some(TwinCall {
+                    priority: Priority::Background,
                     op: Op::Delete {
                         chat: twin.chat,
                         message_id: twin.id,
@@ -18699,23 +18752,22 @@ async fn dispatch_loop(
         seq += 1;
         let posts = op.posts().filter(|_| !matches!(work, Work::Twin { .. }));
         let chat = op.chat();
-        let answer = match &work {
+        let status = match &work {
             Work::Status {
                 job:
                     StatusJob::Create { content, .. }
                     | StatusJob::Replace { content, .. }
                     | StatusJob::Edit { content, .. },
                 ..
-            } => outbox.submit_status(op, content.clone()).await,
-            // A status message in a mirror topic goes like the primary one:
-            // with the status of when it goes, and a prompt of its topic
-            // drops a new one while it waits (TASK-063).
-            Work::Twin {
+            }
+            | Work::Twin {
                 status: Some(content),
                 ..
-            } => outbox.submit_status(op, content.clone()).await,
-            _ => outbox.submit(op).await,
+            } => Some(content.clone()),
+            _ => None,
         };
+        let priority = work.priority(&op);
+        let answer = outbox.submit_as(op, priority, status).await;
         let done = done.clone();
         tokio::spawn(async move {
             let delivery = answer.await.ok();
@@ -18769,7 +18821,7 @@ async fn dispatch_loop(
                     version,
                     delivery,
                 },
-                Work::Callback => Done::Callback(delivery),
+                Work::Callback | Work::Dismiss => Done::Callback(delivery),
                 Work::Resume { slot, number, chat } => Done::Resume {
                     slot,
                     number,
@@ -18777,7 +18829,9 @@ async fn dispatch_loop(
                     delivery,
                 },
                 Work::Block(job) => Done::Block { job, delivery },
-                Work::Stream { session, number } => Done::Stream {
+                Work::Stream {
+                    session, number, ..
+                } => Done::Stream {
                     session,
                     number,
                     chat,
@@ -35664,7 +35718,13 @@ again"
                     assert_eq!(op.place(), Some(Place::topic(owner, 700)));
                     seq = Some(before + 1 + n as u64);
                 }
-                Work::Twin { id, place, .. } => {
+                Work::Twin {
+                    id,
+                    place,
+                    priority,
+                    ..
+                } => {
+                    assert_eq!(priority, Priority::Prompt);
                     assert_eq!(place, Some(Place::topic(Chat::GROUP, 100)));
                     twin = Some((id, place));
                 }
@@ -36418,6 +36478,7 @@ again"
     #[test]
     fn a_stream_line_skipped_for_good_keeps_its_twin() {
         let stream = Work::Stream {
+            priority: Priority::Background,
             session: A.to_owned(),
             number: 1,
         };
@@ -37782,7 +37843,13 @@ again"
     fn streamed(slots: &mut Slots, handed: &[(Work, Op)]) -> String {
         let mut texts = Vec::new();
         for (index, (work, op)) in handed.iter().enumerate() {
-            if let (Work::Stream { session, number }, Op::Stream { text, .. }) = (work, op) {
+            if let (
+                Work::Stream {
+                    session, number, ..
+                },
+                Op::Stream { text, .. },
+            ) = (work, op)
+            {
                 texts.push(text.clone());
                 slots.on_stream_done(
                     session,
@@ -38095,6 +38162,14 @@ again"
             })
             .expect("the answer's twin");
         assert!(line_at < answer_at, "{handed:#?}");
+        let priority = |(work, op): &(Work, Op)| work.priority(op);
+        assert_eq!(priority(&handed[line_at]), Priority::Background);
+        assert_eq!(priority(&handed[answer_at]), Priority::Direct);
+        // Sound was off in the private chat, not priority.
+        assert!(handed.iter().any(
+            |(work, op)| matches!(op, Op::Stream { chat, notify: false, .. } if *chat == owner)
+                && work.priority(op) == Priority::Direct
+        ));
         // The other way round: the group sees only answers.
         let handed = run(menu::Settings {
             group: menu::Display {
@@ -39807,7 +39882,9 @@ again"
         let mut streamed = Vec::new();
         for (index, (work, op)) in handed.iter().enumerate() {
             if let (
-                Work::Stream { session, number },
+                Work::Stream {
+                    session, number, ..
+                },
                 Op::Stream {
                     text, html, into, ..
                 },
@@ -40511,7 +40588,10 @@ again"
         assert_eq!(group.len(), 1, "{handed:#?}");
         group_took(&mut slots, group[0].0, &group[0].1, 800);
         for (work, _) in &handed {
-            if let Work::Stream { session, number } = work {
+            if let Work::Stream {
+                session, number, ..
+            } = work
+            {
                 slots.on_stream_done(session, *number, None);
             }
         }
@@ -43528,6 +43608,7 @@ again"
         let dir = TempDir::new("slots-groups-twins");
         let (mut slots, mut work) = shared_in_b(&dir, private_only_options());
         let send = |place: Place| TwinCall {
+            priority: Priority::Direct,
             op: message_op(place, "x".into()),
             link: Link::None,
             status: None,

@@ -1,6 +1,9 @@
 //! Outbound scheduler: every Bot API write goes through one queue.
 //!
-//! Queues, checked in this order on every pick:
+//! Among ready queue heads, prompts and their keyboard edits precede direct
+//! work, then background updates. A retry competes again at its original
+//! priority. Topic dependencies, debounce and bounded fairness still apply.
+//! Within those constraints the lanes compete as follows:
 //! 1. a permission prompt from `Message` that has no older message of its topic
 //!    queued (stream lines do not count); metered. With a debounce, the
 //!    `merge` lines of its topic queued before it go first, at once, as one
@@ -24,7 +27,8 @@
 //!    background queue holds one edit per message and is served oldest
 //!    first: round-robin over the status messages, one slot cannot hog it.
 //! 5. `Message` - `sendMessage`, `sendDocument`, `sendPhoto`, `sendMediaGroup`
-//!    (one token per album) and transcript stream lines; metered, one FIFO. Permission prompts live here too, so they never
+//!    (one token per album) and transcript stream lines; metered, FIFO per
+//!    topic. Permission prompts live here too, so they never
 //!    overtake their own topic's ordinary messages; they do overtake its
 //!    stream lines, except its debounced ones (1.). A new status message of
 //!    their topic still queued ([`Outbox::submit_status`]) never holds them
@@ -103,7 +107,7 @@
 //! One scheduler paces one chat. With private chats on (TASK-063) the hub
 //! uses [`Outbox::per_chat`]: every chat gets a scheduler of its own, the
 //! group with [`Limits::for_group`], each private chat with
-//! [`Limits::private`], and callback answers one more; so a 429 pauses only
+//! [`Limits::for_private`], and callback answers one more; so a 429 pauses only
 //! the chat that got it, and each chat has its own budgets.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -828,7 +832,7 @@ pub const EDIT_BUCKET: BucketConfig = BucketConfig {
     min_gap: Duration::ZERO,
 };
 
-/// Maximum requests per half-open minute, across all topics of a forum.
+/// Maximum requests per half-open minute, across all topics of one chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupRate(u8);
 
@@ -883,44 +887,42 @@ pub struct Limits {
     pub debounce_max: Duration,
 }
 
-/// New messages into one private chat (TASK-063): one a second on average
-/// (the Bot API FAQ's limit per chat) with bursts of ten at most 2.5 a
-/// second. The live probe of TASK-055 sent 60 messages in 23 s (2.6/s) and
-/// 120 edits in 45 s (2.7/s) into a topic of a private chat without a 429.
+/// Per-class buckets remain in place, under the stricter aggregate below.
 pub const PRIVATE_MESSAGES: BucketConfig = BucketConfig {
     capacity: 10,
     refill_every: Duration::from_secs(1),
     min_gap: Duration::from_millis(400),
 };
 
-/// Edits, reactions and topic calls in one private chat (TASK-063): one a
-/// second on average, bursts of ten; [`PRIVATE_BUCKET`] holds both kinds
-/// together below the rate the probe measured for either alone.
+/// Edits, reactions and topic calls in one private chat.
 pub const PRIVATE_EDITS: BucketConfig = BucketConfig {
     capacity: 10,
     refill_every: Duration::from_secs(1),
     min_gap: Duration::ZERO,
 };
 
-/// Every request into one private chat together (TASK-063 on TASK-068):
-/// at most 10 + 120 in any 60 s, two a second, below the rate of either
-/// kind the probe measured alone. It is the chat's budget the way
-/// [`GROUP_BUCKET`] is the group's: its class order holds inside it, and a
-/// 429 in the chat halves its rate, which comes back as the group's does.
-pub const PRIVATE_BUCKET: BucketConfig = BucketConfig {
-    capacity: 10,
-    refill_every: Duration::from_millis(500),
-    min_gap: Duration::ZERO,
-};
+/// Local policy, not a Telegram guarantee. One immediate attempt, then a
+/// full interval between attempts across all topics, including after idle.
+pub const PRIVATE_BUCKET: BucketConfig = private_bucket(GroupRate::DEFAULT);
+
+const fn private_bucket(rate: GroupRate) -> BucketConfig {
+    BucketConfig {
+        capacity: 1,
+        refill_every: rate.min_gap(),
+        min_gap: rate.min_gap(),
+    }
+}
 
 impl Limits {
-    /// The pacing of one private chat (TASK-063); the debounce as in the
-    /// group.
     pub fn private() -> Self {
+        Self::for_private(GroupRate::DEFAULT)
+    }
+
+    pub fn for_private(rate: GroupRate) -> Self {
         Self {
             messages: PRIVATE_MESSAGES,
             edits: Some(PRIVATE_EDITS),
-            group: Some(PRIVATE_BUCKET),
+            group: Some(private_bucket(rate)),
             forum_rate: None,
             debounce: DEBOUNCE,
             debounce_max: DEBOUNCE_MAX,
@@ -1063,8 +1065,7 @@ impl LiveText {
         self.lock().current = (text, keyboard);
     }
 
-    /// What the last try sent, or what it is to show when none went; what
-    /// Telegram shows only once the call was accepted.
+    /// The accepted snapshot, or the current revision while not accepted.
     pub fn shown(&self) -> (String, Value) {
         let content = self.lock();
         content
@@ -1073,8 +1074,7 @@ impl LiveText {
             .unwrap_or_else(|| content.current.clone())
     }
 
-    /// It went to Telegram at least once (TASK-063: nothing left to keep
-    /// current).
+    /// Telegram accepted a revision: nothing left to keep current.
     pub fn went(&self) -> bool {
         self.lock().sent.is_some()
     }
@@ -1098,7 +1098,6 @@ impl LiveText {
 
     /// Puts the newest text and buttons into `op`, a `Send` or an `Edit`.
     fn fill(&self, op: &mut Op) {
-        let mut content = self.lock();
         if let Op::Send {
             text, reply_markup, ..
         }
@@ -1106,16 +1105,60 @@ impl LiveText {
             text, reply_markup, ..
         } = op
         {
-            let (current, keyboard) = content.current.clone();
-            text.clone_from(&current);
-            *reply_markup = Some(keyboard.clone());
-            content.sent = Some((current, keyboard));
+            let content = self.lock();
+            text.clone_from(&content.current.0);
+            *reply_markup = Some(content.current.1.clone());
+        }
+    }
+
+    /// Use the actual attempt, not `current`: it may have changed in flight.
+    fn finish(&self, op: &Op, result: &Delivery) {
+        let applied = matches!(result, Ok(Outcome::Sent(_) | Outcome::Done))
+            || matches!((op, result), (Op::Edit { .. }, Err(ApiError::Telegram {code: 400, description}))
+                if description.to_ascii_lowercase().contains("message is not modified"));
+        if applied
+            && let Op::Send {
+                text,
+                reply_markup: Some(keys),
+                ..
+            }
+            | Op::Edit {
+                text,
+                reply_markup: Some(keys),
+                ..
+            } = op
+        {
+            self.lock().sent = Some((text.clone(), keys.clone()));
+        } else {
+            self.cancel();
+        }
+    }
+}
+
+/// Scheduling purpose supplied by the producer, independent of sound,
+/// formatting and the text or keyboard sent to Telegram.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Priority {
+    Prompt,
+    Direct,
+    Background,
+}
+
+impl Priority {
+    pub(super) fn status(op: &Op) -> Self {
+        match op {
+            // An immediate edit after a stop press, not a periodic refresh.
+            Op::Edit {
+                background: false, ..
+            } => Self::Direct,
+            _ => Self::Background,
         }
     }
 }
 
 struct Job {
     op: Op,
+    priority: Priority,
     /// When it was handed over; the debounce counts from here.
     queued_at: Instant,
     reply: oneshot::Sender<Delivery>,
@@ -1133,6 +1176,23 @@ struct Job {
     /// Its rich form was refused (TASK-075): the message it makes is
     /// remembered in `Scheduler::rich_refused`.
     rich_refused: bool,
+}
+
+impl Job {
+    // Decisions are not replaceable revisions. A scheduler has just one
+    // author; Op::replaces also checks chat, message and operation kind.
+    fn replaces(&self, older: &Self) -> bool {
+        self.priority != Priority::Prompt
+            && older.priority != Priority::Prompt
+            && self.op.replaces(&older.op)
+    }
+
+    fn supersede(self) {
+        if let Some(status) = self.status {
+            status.cancel();
+        }
+        let _ = self.reply.send(Ok(Outcome::Superseded));
+    }
 }
 
 /// Cloneable handle that enqueues outbound operations.
@@ -1217,7 +1277,16 @@ impl Outbox {
     /// Enqueues `op`. The receiver resolves when Telegram answered; it errors
     /// only if the scheduler has stopped. Dropping it makes the op fire-and-forget.
     pub async fn submit(&self, op: Op) -> oneshot::Receiver<Delivery> {
-        self.submit_job(op, None).await
+        let priority = match op {
+            Op::Send {
+                permission: true, ..
+            } => Priority::Prompt,
+            Op::Edit {
+                background: true, ..
+            } => Priority::Background,
+            _ => Priority::Direct,
+        };
+        self.submit_as(op, priority, None).await
     }
 
     /// Enqueues a new status message, a `Send`, or an `Edit` of one
@@ -1226,10 +1295,16 @@ impl Outbox {
     /// back: when one comes while it waits, it is answered `Superseded` and
     /// its sender sends it again below the prompt.
     pub async fn submit_status(&self, op: Op, status: LiveText) -> oneshot::Receiver<Delivery> {
-        self.submit_job(op, Some(status)).await
+        let priority = Priority::status(&op);
+        self.submit_as(op, priority, Some(status)).await
     }
 
-    async fn submit_job(&self, op: Op, status: Option<LiveText>) -> oneshot::Receiver<Delivery> {
+    pub(super) async fn submit_as(
+        &self,
+        op: Op,
+        priority: Priority,
+        status: Option<LiveText>,
+    ) -> oneshot::Receiver<Delivery> {
         let (reply, receiver) = oneshot::channel();
         let tx = match &self.route {
             Route::One(tx) => tx.clone(),
@@ -1240,6 +1315,7 @@ impl Outbox {
         let _ = tx
             .send(Job {
                 op,
+                priority,
                 queued_at: Instant::now(),
                 reply,
                 merged: Vec::new(),
@@ -1374,7 +1450,7 @@ impl<T: Transport> Scheduler<T> {
                 continue;
             };
             let permission = match &job.op {
-                Op::Send { permission, .. } => *permission,
+                Op::Send { .. } => job.priority == Priority::Prompt,
                 Op::SendDocument { .. } | Op::SendPhoto { .. } | Op::SendAlbum { .. } => false,
                 // A write into a message above neither waits for a prompt
                 // nor holds it back.
@@ -1407,53 +1483,29 @@ impl<T: Transport> Scheduler<T> {
                 return;
             }
         }
-        if let Op::React { emoji, .. } = &job.op
-            && let Some(queued) = self.edit.iter_mut().find(|queued| {
-                matches!(queued.op, Op::React { .. }) && queued.op.message() == job.op.message()
-            })
+        if matches!(job.op, Op::React { .. } | Op::Edit { .. })
+            && let Some(queued) = self.edit.iter_mut().find(|queued| job.replaces(queued))
         {
-            if let Op::React {
-                emoji: queued_emoji,
-                ..
-            } = &mut queued.op
+            let mut latest = job;
+            latest.queued_at = queued.queued_at;
+            latest.priority = latest.priority.min(queued.priority);
+            if let (
+                Op::Edit { background, .. },
+                Op::Edit {
+                    background: old, ..
+                },
+            ) = (&mut latest.op, &queued.op)
             {
-                queued_emoji.clone_from(emoji);
+                *background &= *old;
             }
-            let superseded = std::mem::replace(&mut queued.reply, job.reply);
-            let _ = superseded.send(Ok(Outcome::Superseded));
+            // Reusing the live handle must not cancel the replacement.
+            if let (Some(old), Some(new)) = (&queued.status, &latest.status)
+                && old.is(new)
+            {
+                queued.status = None;
+            }
+            std::mem::replace(queued, latest).supersede();
             return;
-        }
-        if let Op::Edit {
-            text,
-            reply_markup,
-            background,
-            ..
-        } = &job.op
-        {
-            let pending = self.edit.iter_mut().find(|queued| {
-                matches!(queued.op, Op::Edit { .. }) && queued.op.message() == job.op.message()
-            });
-            if let Some(queued) = pending {
-                if let Op::Edit {
-                    text: queued_text,
-                    reply_markup: queued_markup,
-                    background: queued_background,
-                    ..
-                } = &mut queued.op
-                {
-                    queued_text.clone_from(text);
-                    queued_markup.clone_from(reply_markup);
-                    // Foreground when either one is: a ⏹ press must not
-                    // wait behind the refreshes it replaced.
-                    *queued_background &= *background;
-                }
-                // The newer one's text is read when it goes; one without
-                // (an old status message emptied) goes as it is.
-                queued.status = job.status;
-                let superseded = std::mem::replace(&mut queued.reply, job.reply);
-                let _ = superseded.send(Ok(Outcome::Superseded));
-                return;
-            }
         }
         if let Op::Stream {
             chat,
@@ -1466,24 +1518,20 @@ impl<T: Transport> Scheduler<T> {
             let target = Some(MessageKey::new(*chat, *message_id));
             let mut index = 0;
             while index < self.edit.len() {
-                if matches!(self.edit[index].op, Op::Edit { .. })
+                if (self.edit[index].status.is_some() || self.edit[index].op.background())
+                    && self.edit[index].priority != Priority::Prompt
                     && self.edit[index].op.message() == target
                     && let Some(old) = self.edit.remove(index)
                 {
-                    let _ = old.reply.send(Ok(Outcome::Superseded));
+                    old.supersede();
                 } else {
                     index += 1;
                 }
             }
         }
-        if let (
-            Op::Send {
-                origin: None,
-                permission: true,
-                ..
-            },
-            Some(place),
-        ) = (&job.op, job.op.place())
+        if job.priority == Priority::Prompt
+            && matches!(job.op, Op::Send { origin: None, .. })
+            && let Some(place) = job.op.place()
         {
             // A status message of the prompt's topic still queued would hold
             // it back (TASK-062): it goes again below the prompt. One put
@@ -1495,7 +1543,7 @@ impl<T: Transport> Scheduler<T> {
                     && self.message[index].op.place() == Some(place)
                     && let Some(old) = self.message.remove(index)
                 {
-                    let _ = old.reply.send(Ok(Outcome::Superseded));
+                    old.supersede();
                 } else {
                     index += 1;
                 }
@@ -1556,6 +1604,16 @@ impl<T: Transport> Scheduler<T> {
         {
             return Pick::Now(Lane::Message(index));
         }
+        // An edit removes or changes the controls on a question/prompt.
+        // Unlike a new prompt it has no earlier topic posts to wait for.
+        if edit_ready <= now
+            && let Some(index) = self
+                .edit
+                .iter()
+                .position(|job| job.priority == Priority::Prompt)
+        {
+            return Pick::Now(Lane::Edit(index));
+        }
         let message = self.next_message(now, message_ready, edit_ready);
         // With one budget for the group (TASK-068) turn content written into
         // a message is no new message here: it waits its turn below.
@@ -1582,13 +1640,22 @@ impl<T: Transport> Scheduler<T> {
         // messages, below.
         let shared = [content[0], content[1].filter(|_| self.group.is_none())];
         if let Some(lane) = self.next_edit(edit_ready <= now, shared, spare) {
-            // The group's token goes to a due new message or growing turn
-            // message before a status refresh, but for one in five.
-            if matches!(lane, Lane::Edit(index) if self.edit[index].op.background())
-                && self.since_refresh < MAX_CONSECUTIVE_UNMETERED
-                && let Some(index) = self.group_content(message, content[1], now)
-            {
-                return Pick::Now(Lane::Message(index));
+            // A background job must not consume the shared token ahead of
+            // direct content. Keep the existing one-in-five refresh turn.
+            if let Some(index) = self.group_content(message, content[1], now) {
+                let other = match lane {
+                    Lane::Message(i) => &self.message[i],
+                    Lane::Edit(i) => &self.edit[i],
+                    Lane::Topic => &self.topic[self.topic_index()],
+                };
+                let yield_token = if other.op.background() {
+                    self.since_refresh < MAX_CONSECUTIVE_UNMETERED
+                } else {
+                    other.priority > self.message[index].priority
+                };
+                if yield_token {
+                    return Pick::Now(Lane::Message(index));
+                }
             }
             return Pick::Now(lane);
         }
@@ -1606,9 +1673,8 @@ impl<T: Transport> Scheduler<T> {
         }
     }
 
-    /// With one budget for the group (TASK-068): the older of the due new
-    /// message `message` ([`Self::next_message`]) and the due growing turn
-    /// message `growing`; `None` without a group budget.
+    /// With a shared budget: compare the due new message and growing turn
+    /// by priority, then age. Neither can bypass its own queue head.
     fn group_content(
         &self,
         message: Option<(Instant, usize)>,
@@ -1621,7 +1687,7 @@ impl<T: Transport> Scheduler<T> {
             .map(|(_, index)| index)
             .into_iter()
             .chain(growing)
-            .min_by_key(|&index| self.message[index].queued_at)
+            .min_by_key(|&index| (self.message[index].priority, self.message[index].queued_at))
     }
 
     /// When the token the `Message` job at `index` takes is there: a new
@@ -1653,12 +1719,14 @@ impl<T: Transport> Scheduler<T> {
     /// growing one.
     fn due_content(&self, now: Instant, edit_ready: Instant, first: bool) -> Option<usize> {
         let mut queues = HashSet::new();
-        (0..self.message.len()).find(|&index| {
-            let job = &self.message[index];
-            queues.insert(job.op.queue())
-                && matches!(&job.op, Op::Stream { into: Some(_), merge, .. } if *merge != first)
-                && self.due(index).max(edit_ready) <= now
-        })
+        (0..self.message.len())
+            .filter(|&index| {
+                let job = &self.message[index];
+                queues.insert(job.op.queue())
+                    && matches!(&job.op, Op::Stream { into: Some(_), merge, .. } if *merge != first)
+                    && self.due(index).max(edit_ready) <= now
+            })
+            .min_by_key(|&index| self.message[index].priority)
     }
 
     /// The unmetered job to send: the oldest callback answer (no token), and
@@ -1682,15 +1750,23 @@ impl<T: Transport> Scheduler<T> {
         let foreground = self
             .edit
             .iter()
-            .position(|job| !job.op.background())
+            .position(|job| job.priority != Priority::Background)
             .map(Lane::Edit)
-            .or(content[0].map(Lane::Message));
+            .or(content[0]
+                .filter(|&i| self.message[i].priority != Priority::Background)
+                .map(Lane::Message));
         match (self.topic.is_empty(), foreground) {
-            (false, Some(lane)) if !self.topic_turn => Some(lane),
+            (false, Some(lane))
+                if !self.topic_turn
+                    || self.topic[self.topic_index()].priority == Priority::Background =>
+            {
+                Some(lane)
+            }
             (false, _) => Some(Lane::Topic),
             (true, Some(lane)) => Some(lane),
             // Turn content and status refreshes share what is left, oldest
             // first: neither starves the other.
+            (true, None) if content[0].is_some() => content[0].map(Lane::Message),
             (true, None) if spare && !self.edit.is_empty() => Some(Lane::Edit(0)),
             (true, None) => self
                 .edit
@@ -1705,9 +1781,8 @@ impl<T: Transport> Scheduler<T> {
         }
     }
 
-    /// The message to send next and when its debounce and its bucket allow
-    /// it: the first one that has no older job of its queue ([`Op::queue`])
-    /// queued and is due, else the one due soonest.
+    /// Consider only queue heads ([`Op::queue`]). Pick a due new message
+    /// by priority then FIFO, otherwise a due write or the earliest wake.
     fn next_message(
         &self,
         now: Instant,
@@ -1719,6 +1794,7 @@ impl<T: Transport> Scheduler<T> {
         // Turn content that is due goes only when no new message is: it
         // takes what the new messages leave of the message budget.
         let mut content = None;
+        let mut background = None;
         for (index, job) in self.message.iter().enumerate() {
             if !queues.insert(job.op.queue()) {
                 continue;
@@ -1727,16 +1803,18 @@ impl<T: Transport> Scheduler<T> {
                 .due(index)
                 .max(self.ready_at(index, message_ready, edit_ready));
             if due <= now && job.op.metered() {
-                return Some((due, index));
-            }
-            if due <= now {
-                content = content.or(Some((due, index)));
+                if job.priority != Priority::Background {
+                    return Some((due, index));
+                }
+                background.get_or_insert((due, index));
+            } else if due <= now {
+                content.get_or_insert((due, index));
             }
             if soonest.is_none_or(|(at, _)| due < at) {
                 soonest = Some((due, index));
             }
         }
-        content.or(soonest)
+        background.or(content).or(soonest)
     }
 
     /// When the message at `index`, the first of its queue ([`Op::queue`]),
@@ -1780,17 +1858,18 @@ impl<T: Transport> Scheduler<T> {
         (last + self.debounce).min(job.queued_at + self.debounce_max)
     }
 
+    // Creation precedes cleanup. Other mutations retain their relative order.
+    fn topic_index(&self) -> usize {
+        self.topic
+            .iter()
+            .position(|job| matches!(job.op, Op::CreateTopic { .. }))
+            .unwrap_or(0)
+    }
+
     async fn dispatch(&mut self, lane: Lane) {
         let index = match lane {
             Lane::Message(index) | Lane::Edit(index) => index,
-            // A new topic does not wait behind the deletes of old status
-            // messages (TASK-062); the other topic calls keep their order, so
-            // a delete never waits behind a stream of topic edits.
-            Lane::Topic => self
-                .topic
-                .iter()
-                .position(|job| matches!(job.op, Op::CreateTopic { .. }))
-                .unwrap_or(0),
+            Lane::Topic => self.topic_index(),
         };
         let Some(job) = self.lane_mut(lane).remove(index) else {
             return;
@@ -1929,7 +2008,7 @@ impl<T: Transport> Scheduler<T> {
                 );
                 // A newer edit of the message came while this one was out:
                 // it carries the newest text and must not be overwritten.
-                if let Some(newer) = self.edit.iter_mut().find(|q| q.op.replaces(&job.op)) {
+                if let Some(newer) = self.edit.iter_mut().find(|q| q.replaces(&job)) {
                     if let (
                         Op::Edit { background, .. },
                         Op::Edit {
@@ -1939,7 +2018,8 @@ impl<T: Transport> Scheduler<T> {
                     {
                         *background &= *old;
                     }
-                    let _ = job.reply.send(Ok(Outcome::Superseded));
+                    newer.priority = newer.priority.min(job.priority);
+                    job.supersede();
                     return;
                 }
                 // Safe for a prompt or a line taken from the middle: nothing
@@ -1948,6 +2028,9 @@ impl<T: Transport> Scheduler<T> {
                 self.lane_mut(lane).push_front(job);
             }
             result => {
+                if let Some(status) = &job.status {
+                    status.finish(&job.op, &result);
+                }
                 let accepted = result.is_ok();
                 if let (Op::Stream { chat, .. }, Ok(Outcome::Sent(message))) = (&job.op, &result)
                     && job.rich_refused
@@ -2033,6 +2116,7 @@ impl<T: Transport> Scheduler<T> {
                 }
                 Job {
                     op,
+                    priority: job.priority,
                     queued_at: job.queued_at,
                     reply: oneshot::channel().0,
                     merged: Vec::new(),
@@ -2522,7 +2606,8 @@ mod tests {
             }
             let status = LiveText::new("status".to_owned(), serde_json::json!({}));
             let old = outbox.submit_status(send(2, "old"), status.clone()).await;
-            let next = outbox.submit(send(3, "next")).await;
+            // Same topic: the direct send depends on the earlier status.
+            let next = outbox.submit(send(2, "next")).await;
             if cancel {
                 status.cancel();
             }
@@ -2550,24 +2635,175 @@ mod tests {
         assert_eq!(at(&cancelled, "next"), at(&calm, "status"), "{calm:?}");
     }
 
-    /// TASK-063: each chat has its own budget: ten messages into a private
-    /// chat go within 4 s, while the group keeps its 5 + one per 4 s.
+    /// Independent private chats can start together, but topics in one
+    /// private chat share the same gap from the very first attempt.
     #[tokio::test(start_paused = true)]
     async fn a_private_chat_has_its_own_message_budget() {
         let private = Chat::Private(crate::hub::chat::PrivateChat::of_user(77));
+        let other = Chat::Private(crate::hub::chat::PrivateChat::of_user(2));
         let fake = ChatFlood::new(Chat::Private(crate::hub::chat::PrivateChat::of_user(1)));
-        let outbox = Outbox::per_chat(fake.clone(), Limits::default(), Limits::private());
+        let outbox = Outbox::per_chat(
+            fake.clone(),
+            Limits::for_group(GroupRate::new(1).unwrap()),
+            Limits::private(),
+        );
         let mut answers = Vec::new();
         for n in 0..10 {
-            answers.push(outbox.submit(send_in(private, &format!("p{n}"))).await);
-            answers.push(outbox.submit(send_in(Chat::GROUP, &format!("g{n}"))).await);
+            for chat in [private, other, Chat::GROUP] {
+                answers.push(outbox.submit(in_chat(chat, send(n % 3, "text"))).await);
+            }
         }
         for answer in answers {
             assert!(matches!(answer.await, Ok(Ok(Outcome::Sent(_)))));
         }
-        let (private_at, group_at) = (fake.at(Some(private)), fake.at(Some(Chat::GROUP)));
-        assert!(private_at[9] <= Duration::from_secs(4), "{private_at:?}");
-        assert!(group_at[9] >= Duration::from_secs(19), "{group_at:?}");
+        let times = fake.at(Some(private));
+        assert_eq!(times.len(), 10);
+        assert_eq!(times[0], Duration::ZERO);
+        assert_eq!(times, fake.at(Some(other)));
+        let gap = Duration::from_nanos(3_333_333_334);
+        assert!(
+            times
+                .windows(2)
+                .all(|p| (gap..=gap + ms(2)).contains(&(p[1] - p[0]))),
+            "{times:?}"
+        );
+        assert_eq!(fake.at(Some(Chat::GROUP))[9], Duration::from_secs(540));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn private_status_retry_is_live_until_accepted_and_reenters_selection() {
+        let fake = Fake::with_delay(&[10], ms(500));
+        let (scheduler, outbox) = Scheduler::new(fake.clone(), Limits::private());
+        let (op, live) = status(1, "old");
+        let posted = outbox
+            .submit_status(in_chat(private(), op), live.clone())
+            .await;
+        let task = tokio::spawn(scheduler.run());
+        tokio::time::sleep(ms(750)).await;
+        assert_eq!(texts(&fake), ["old"]);
+        assert!(!live.went(), "429 is not a successful post");
+        let direct = outbox.submit(in_chat(private(), send(2, "reply"))).await;
+        live.set("latest".into(), serde_json::json!({"inline_keyboard": []}));
+        direct.await.unwrap().unwrap();
+        assert!(!live.went());
+        tokio::time::sleep(ms(6300)).await;
+        assert_eq!(texts(&fake), ["old", "reply", "latest"]);
+        live.set("after".into(), serde_json::json!({}));
+        posted.await.unwrap().unwrap();
+        assert!(live.went());
+        assert_eq!(live.shown().0, "latest");
+        let calls = fake.calls();
+        assert!(calls[1].at >= ms(10500));
+        assert!(calls[2].at - calls[1].at > Duration::from_secs(6));
+        drop(outbox);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn private_minute_counts_every_attempt_including_retry_across_topics() {
+        for rate in [1u8, 12, 18, 19] {
+            let gap = Duration::from_nanos(60_000_000_000u64.div_ceil(u64::from(rate)));
+            let limits = Limits::for_private(GroupRate::new(rate).unwrap());
+            let aggregate = limits.group.unwrap();
+            assert_eq!(aggregate.capacity, 1);
+            assert_eq!((aggregate.refill_every, aggregate.min_gap), (gap, gap));
+            let fake = Fake::new(&[1]);
+            let (scheduler, outbox) = Scheduler::new(fake.clone(), limits);
+            let task = tokio::spawn(scheduler.run());
+            outbox
+                .submit(in_chat(private(), send(1, "retry")))
+                .await
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(900)).await;
+            let resumed = fake.start.elapsed();
+            let (_, cancelled) = status(1, "cancelled");
+            cancelled.cancel();
+            let skip = outbox
+                .submit_status(in_chat(private(), send(1, "cancelled")), cancelled)
+                .await;
+            let mut replies = Vec::new();
+            for i in 0..10 {
+                for op in [
+                    in_chat(private(), send(i % 3, "answer")),
+                    in_chat(private(), edit(i, "edit")),
+                    Op::React {
+                        chat: private(),
+                        message_id: i,
+                        emoji: "👀".into(),
+                    },
+                    Op::Delete {
+                        chat: private(),
+                        message_id: 100 + i,
+                    },
+                ] {
+                    replies.push(outbox.submit(op).await);
+                }
+            }
+            drop(outbox);
+            task.await.unwrap();
+            assert!(matches!(skip.await, Ok(Ok(Outcome::Superseded))));
+            for reply in replies {
+                reply.await.unwrap().unwrap();
+            }
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 42);
+            assert_eq!(calls[0].at, Duration::ZERO);
+            assert_eq!(text_of(&calls[1].op), "retry");
+            assert_eq!(calls[2].at, resumed, "no charge for cancellation");
+            for pair in calls.windows(2) {
+                assert!(pair[1].at - pair[0].at >= gap, "{rate}: {pair:?}");
+            }
+            for window in calls.windows(usize::from(rate) + 1) {
+                assert!(window.last().unwrap().at - window[0].at >= Duration::from_secs(60));
+            }
+            if rate == 12 {
+                assert_eq!(calls[14].at - calls[2].at, Duration::from_secs(60));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_priority_preserves_dependencies_and_decisions() {
+        use Priority::*;
+        let fake = Fake::new(&[]);
+        let (scheduler, outbox) = Scheduler::new(fake.clone(), Limits::private());
+        let mut replies = Vec::new();
+        for (priority, op) in [
+            (Background, send(1, "mirror")),
+            (Background, edit(21, "refresh")),
+            (Direct, send(2, "reply")),
+            (Direct, send(1, "after mirror")),
+            (Direct, edit(22, "button")),
+            (Prompt, edit(23, "remove keys")),
+            // No sound or permission flag: the producer supplied the role.
+            (Prompt, send(3, "ask")),
+            (Prompt, edit(23, "decision")),
+        ] {
+            replies.push(
+                outbox
+                    .submit_as(in_chat(private(), op), priority, None)
+                    .await,
+            );
+        }
+        drop(outbox);
+        scheduler.run().await;
+        for reply in replies {
+            assert!(matches!(
+                reply.await,
+                Ok(Ok(Outcome::Done | Outcome::Sent(_)))
+            ));
+        }
+        let attempted = texts(&fake);
+        assert_eq!(&attempted[..3], ["ask", "remove keys", "decision"]);
+        let index = |text| attempted.iter().position(|v| v == text).unwrap();
+        for interactive in ["reply", "button"] {
+            for background in ["mirror", "refresh"] {
+                assert!(index(interactive) < index(background), "{attempted:?}");
+            }
+        }
+        assert!(index("mirror") < index("after mirror"));
     }
 
     /// TASK-069: every group has its own scheduler: a 429 of group A holds
@@ -3002,7 +3238,7 @@ mod tests {
     }
 
     /// TASK-062: a status message never holds a permission prompt of its
-    /// topic back; the one of another topic keeps its place.
+    /// topic back; another topic's status survives, behind direct sends.
     #[tokio::test(start_paused = true)]
     async fn a_permission_prompt_supersedes_the_queued_status_message_of_its_topic() {
         let fake = Fake::new(&[]);
@@ -3020,7 +3256,7 @@ mod tests {
         for sent in [m0, s3, m1, p2] {
             assert!(matches!(sent.await, Ok(Ok(Outcome::Sent(_)))));
         }
-        assert_eq!(texts(&fake), ["p2", "m0", "s3", "m1"]);
+        assert_eq!(texts(&fake), ["p2", "m0", "m1", "s3"]);
     }
 
     /// TASK-062: a status message goes with the text it holds when it goes,

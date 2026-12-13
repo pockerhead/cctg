@@ -19,7 +19,7 @@ use transcript::{SplitOptions, split_for_telegram};
 use super::api::{ApiError, Document};
 use super::chat::{Chat, Place};
 use super::registry::{Registry, SessionKind};
-use super::scheduler::{Op, Outbox, Outcome};
+use super::scheduler::{Op, Outbox, Outcome, Priority};
 use super::updates::Inbound;
 use crate::wire::TranscriptView;
 
@@ -397,7 +397,7 @@ pub enum DeliveryError {
 
 async fn submit(outbox: &Outbox, op: Op) -> Result<Outcome, DeliveryError> {
     outbox
-        .submit(op)
+        .submit_as(op, Priority::Direct, None)
         .await
         .await
         .map_err(|_| DeliveryError::Stopped)?

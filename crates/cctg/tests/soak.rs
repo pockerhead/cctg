@@ -548,15 +548,60 @@ fn private_kind(kind: &'static str) -> &'static str {
         "react" => "p_react",
         "delete" => "p_delete",
         "unpin" => "p_unpin",
+        "pin" => "p_pin",
+        "delete_topic" => "p_delete_topic",
         "create_topic" => "p_create_topic",
         "edit_topic" => "p_edit_topic",
-        other => other,
+        _ => panic!("unclassified private call"),
     }
 }
 
 /// A call of the private chat's kinds (`p_*`).
 fn private(kind: &str) -> bool {
     kind.starts_with("p_")
+}
+
+/// Two prompts plus the preceding debounced line, with the link/actor
+/// allowance described in phase 4. Both gates must admit each attempt.
+fn prompt_bound(limits: Limits) -> Duration {
+    let interval = |bucket: BucketConfig| bucket.refill_every.max(bucket.min_gap);
+    let messages = interval(limits.messages);
+    let slowest = limits
+        .group
+        .map_or(messages, |all| messages.max(interval(all)));
+    slowest * 3 + Duration::from_secs(3)
+}
+
+/// The capacity-one private gate has no burst allowance. For spacing d,
+/// at most ceil(window / d) starts fit in a half-open window. The fake
+/// records attempt starts, including refusals, not only delivered messages.
+fn private_attempts(calls: &[Call], bucket: BucketConfig) -> usize {
+    assert_eq!(bucket.capacity, 1);
+    let gap = bucket.min_gap.max(bucket.refill_every);
+    let minute = Duration::from_secs(60);
+    let allowed = minute.as_nanos().div_ceil(gap.as_nanos()) as usize;
+    let attempts: Vec<_> = calls.iter().filter(|call| private(call.kind)).collect();
+    assert!(!attempts.is_empty());
+    for (i, start) in attempts.iter().enumerate() {
+        if let Some(next) = attempts.get(i + 1)
+            && next.run == start.run
+        {
+            // Same recording jitter allowance as the group check below.
+            assert!(
+                next.at.duration_since(start.at) + Duration::from_millis(5) >= gap,
+                "private attempts closer than {gap:?}"
+            );
+        }
+        if let Some(end) = attempts.get(i + allowed)
+            && end.run == start.run
+        {
+            assert!(
+                end.at.duration_since(start.at) >= minute,
+                "more than {allowed} private attempts in 60 s"
+            );
+        }
+    }
+    attempts.len()
 }
 
 fn describe(op: &Op) -> (&'static str, Option<i64>, String, Option<i64>) {
@@ -2091,7 +2136,7 @@ async fn scenario(soak: &Soak, started: Instant) -> String {
     //   (answers and lines ride the stream), so from the later request's
     //   queueing at most three messages go up to the later prompt: A's
     //   prompt, A #2's debounced lines, A #2's prompt.
-    // So latency <= L + 3 x refill_every. L is taken as 3 s (a loaded
+    // So latency <= L + 3 x max(refill_every, min_gap) across gates. L is taken as 3 s (a loaded
     // machine): a heuristic for the manual run, not a guarantee; CI never
     // runs this (`#[ignore]`). Status mode: 3 x 4 s + 3 s = 15 s (it was
     // 128-172 s behind the topic's status move). There every request takes
@@ -2099,13 +2144,7 @@ async fn scenario(soak: &Soak, started: Instant) -> String {
     // first the same way: the slower of the two refills counts. The fake
     // answers no 429 below its limit, so the group's rate stays full.
     if !soak.live {
-        let refill = soak
-            .limits
-            .group
-            .map_or(soak.limits.messages.refill_every, |group| {
-                group.refill_every.max(soak.limits.messages.refill_every)
-            });
-        let bound = refill * 3 + Duration::from_secs(3);
+        let bound = prompt_bound(soak.limits);
         for (name, latency) in [("A", latency_a), ("A #2", latency_a2)] {
             assert!(
                 latency <= bound,
@@ -2115,9 +2154,9 @@ async fn scenario(soak: &Soak, started: Instant) -> String {
             );
         }
     }
-    // The same bound in the private chat's own budget (TASK-063).
+    // At 18/min the private aggregate dominates: 3 x 3.333333334 s + L.
     if let Some(latency) = private_latency {
-        let bound = Limits::private().messages.refill_every * 3 + Duration::from_secs(3);
+        let bound = prompt_bound(Limits::private());
         assert!(
             latency <= bound,
             "a private prompt went {} ms after its request (bound {} ms)",
@@ -2450,31 +2489,11 @@ async fn scenario(soak: &Soak, started: Instant) -> String {
         min_gap + Duration::from_millis(5) >= soak.limits.messages.min_gap,
         "sends closer than min_gap: {min_gap:?}"
     );
-    // The private chat within its own bucket (TASK-063).
     if soak.private {
-        let bucket = Limits::private().messages;
-        let sends: Vec<(usize, Instant)> = calls
-            .iter()
-            .filter(|call| {
-                matches!(
-                    call.kind,
-                    "p_send" | "p_permission" | "p_stream" | "p_document"
-                ) && call.outcome == "ok"
-            })
-            .map(|call| (call.run, call.at))
-            .collect();
-        for (i, (run, at)) in sends.iter().enumerate() {
-            let inside = sends[i..]
-                .iter()
-                .take_while(|(r, t)| r == run && t.duration_since(*at) < Duration::from_secs(60))
-                .count() as f64;
-            let allowed =
-                f64::from(bucket.capacity) + 60.0 / bucket.refill_every.as_secs_f64() + 1.0;
-            assert!(inside <= allowed, "{inside} private sends in 60 s");
-        }
+        let attempts =
+            private_attempts(&calls, Limits::private().group.expect("private aggregate"));
         notes.push(format!(
-            "private chat: {} sends, {} writes, {} edits, {} deletes; each 429 of the group paused the group only",
-            sends.len(),
+            "private chat: {attempts} attempts, {} writes, {} edits, {} deletes; each 429 of the group paused the group only",
             tg.count("p_write"),
             tg.count("p_edit"),
             tg.count("p_delete")
@@ -2818,9 +2837,7 @@ async fn scenario(soak: &Soak, started: Instant) -> String {
         let requests: Vec<(usize, Instant)> = calls
             .iter()
             .filter(|call| {
-                call.kind != "callback"
-                    && !matches!(call.outcome, "synthetic" | "429")
-                    && !private(call.kind)
+                call.kind != "callback" && call.outcome != "synthetic" && !private(call.kind)
             })
             .map(|call| (call.run, call.at))
             .collect();

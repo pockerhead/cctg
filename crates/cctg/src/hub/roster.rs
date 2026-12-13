@@ -45,7 +45,7 @@ use super::devices::{
 };
 use super::people;
 use super::qr;
-use super::scheduler::{Op, Outbox, Outcome};
+use super::scheduler::{Op, Outbox, Outcome, Priority};
 use super::updates::{CallbackInput, Inbound};
 use crate::tls::CertPin;
 use crate::wire::Role;
@@ -645,7 +645,7 @@ async fn on_join(
         reply_to: None,
         notify: false,
     };
-    let sent = match outbox.submit(op).await.await {
+    let sent = match outbox.submit_as(op, Priority::Direct, None).await.await {
         Ok(Ok(Outcome::Sent(message))) => Some(MessageKey::new(chat, message.message_id)),
         Ok(Ok(_)) => None,
         Ok(Err(error)) => {
@@ -746,7 +746,7 @@ async fn on_join_frontend(
 
 /// The message `op` made in `chat`, when it went out.
 async fn sent(outbox: &Outbox, chat: Chat, op: Op) -> Option<MessageKey> {
-    match outbox.submit(op).await.await {
+    match outbox.submit_as(op, Priority::Direct, None).await.await {
         Ok(Ok(Outcome::Sent(message))) => Some(MessageKey::new(chat, message.message_id)),
         Ok(Ok(_)) => None,
         Ok(Err(error)) => {
@@ -823,7 +823,7 @@ async fn on_press(outbox: &Outbox, devices: &Devices, input: CallbackInput) {
 }
 
 async fn submit(outbox: &Outbox, op: Op) {
-    match outbox.submit(op).await.await {
+    match outbox.submit_as(op, Priority::Direct, None).await.await {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => warn!(%error, "device list message not delivered"),
         Err(_) => warn!("device list message dropped: the scheduler stopped"),
