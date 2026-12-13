@@ -242,6 +242,20 @@ struct Body {
     _lease: Lease,
 }
 
+/// A single hand-off to the existing turn pipeline, not a second sender.
+/// Until independent dispatch each view gets one logical bundle (possibly
+/// several Telegram operations). A crash cannot safely replay any of them.
+pub struct StopBundle {
+    pub parts: Vec<Part>,
+    body: Arc<Body>,
+}
+
+impl StopBundle {
+    pub fn text(&self) -> &str {
+        &self.body.text
+    }
+}
+
 pub struct Dispatch {
     pub part: Part,
     body: Arc<Body>,
@@ -355,9 +369,44 @@ impl Store {
         retention: Retention,
         targets: &[Target],
     ) -> Result<Ack, Error> {
-        let result = self.insert(&mut permit, binding, text, retention, targets);
+        let result = self.insert(&mut permit, binding, text, retention, targets, false);
         permit.result = result;
         result
+    }
+
+    /// The hook supplies no clearance to write arbitrary assistant text.
+    /// Reserve RAM and commit the dedup key and in-flight markers in the SAME
+    /// write: there is no fallible second start between acceptance and handoff.
+    pub fn admit_stop(
+        &mut self,
+        mut permit: Permit,
+        binding: Binding,
+        text: String,
+        targets: &[Target],
+    ) -> Result<Option<StopBundle>, Error> {
+        if permit.key.is_reply() || targets.iter().any(|t| t.parts != 1) {
+            return Err(Error::Invalid);
+        }
+        let result = self.insert(&mut permit, binding, text, Retention::Memory, targets, true);
+        permit.result = result;
+        if result? == Ack::Duplicate {
+            return Ok(None);
+        }
+        let entry = self.entries.last().expect("inserted Stop");
+        Ok(Some(StopBundle {
+            body: entry.memory.clone().expect("RAM-only Stop"),
+            parts: entry
+                .pending
+                .copies
+                .iter()
+                .map(|copy| Part {
+                    key: permit.key,
+                    target: copy.target,
+                    index: 0,
+                    attempt: copy.attempt,
+                })
+                .collect(),
+        }))
     }
 
     fn insert(
@@ -367,6 +416,7 @@ impl Store {
         text: String,
         retention: Retention,
         targets: &[Target],
+        handoff: bool,
     ) -> Result<Ack, Error> {
         permit.check(&self.pool, binding, text.capacity())?;
         if text.trim().is_empty() {
@@ -395,8 +445,12 @@ impl Store {
                 .map(|&target| CopyState {
                     target,
                     confirmed: 0,
-                    state: State::Ready,
-                    attempt: 0,
+                    state: if handoff {
+                        State::InFlight
+                    } else {
+                        State::Ready
+                    },
+                    attempt: u64::from(handoff),
                 })
                 .collect(),
         };

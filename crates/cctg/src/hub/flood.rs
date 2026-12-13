@@ -305,6 +305,10 @@ impl Gate {
         self.state().failed
     }
 
+    pub fn bot_key(&self) -> BotKey {
+        self.bot
+    }
+
     pub fn matches(&self, id: i64) -> bool {
         id > 0 && id as u64 == self.bot.0
     }

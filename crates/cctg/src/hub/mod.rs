@@ -1,6 +1,6 @@
 //! `cctg hub`: Telegram side of the bridge.
 
-// Internal admission API; the ingress and Slots consumers follow in A.5.
+// Reply negotiation and independent dispatch follow in A.5.
 #[allow(dead_code)]
 mod answers;
 pub mod api;
@@ -523,7 +523,14 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         floods: Some(api.floods()),
         ..slots::Options::default()
     };
+    let state_dir = config.state_dir.clone();
+    let bot = api.gate.bot_key();
+    let answers = tokio::task::spawn_blocking(move || answers::Store::open(&state_dir, bot))
+        .await
+        .context("answer store worker stopped")?
+        .map_err(|_| anyhow::anyhow!("cannot open pending answer store"))?;
     let mut slots = Slots::new(registry, registry_store, outbox.clone(), options);
+    let answer_pool = slots.stop_admission(answers);
     let permission_asks = slots.permission_asks();
     let question_asks = slots.question_asks();
     let transcript_asks = slots.transcript_asks();
@@ -580,17 +587,17 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         agents_tx,
         front.clone(),
     ));
-    tokio::spawn(ingress::serve_hooks_and_asks(
+    tokio::spawn(ingress::serve_admitted(
         hook_listener,
         devices.clone(),
         hooks_tx,
-        permission_asks,
-        question_asks,
+        answer_pool,
+        Some((permission_asks, question_asks)),
     ));
     if let Some(ws) = &config.front_ws {
         serve_front_ws(ws, &config.state_dir, front, web).await?;
     }
-    let actor = tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
+    let actor = tokio::spawn(slots.run_admitted(agents_rx, hooks_rx, control_rx));
 
     let mut stop = std::pin::pin!(stop_requested(stop_on_stdin));
     let serve = async {

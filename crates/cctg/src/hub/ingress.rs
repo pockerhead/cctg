@@ -39,6 +39,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use super::answers::pool::{Lane, Lease, Pool};
 use super::devices::{Devices, JoinError, Who};
 use super::front::{self, Front, Out};
 use crate::tls::{Acceptor, Incoming, ReadTask, Stream};
@@ -814,6 +815,7 @@ pub struct Dedup {
     ttl: Duration,
     max: usize,
     seen: HashSet<EventId>,
+    pending: HashMap<EventId, watch::Sender<Option<Status>>>,
     order: VecDeque<(Instant, EventId)>,
 }
 
@@ -823,6 +825,7 @@ impl Dedup {
             ttl,
             max,
             seen: HashSet::new(),
+            pending: HashMap::new(),
             order: VecDeque::new(),
         }
     }
@@ -943,7 +946,7 @@ pub async fn serve_hooks(
     auth: impl Into<Devices>,
     events: mpsc::Sender<HookPost>,
 ) {
-    serve(listener.into(), auth.into(), events, None).await;
+    serve(listener.into(), auth.into(), HookSink::Plain(events), None).await;
 }
 
 /// [`serve_hooks`] plus `POST /v1/permission`: each such request goes to
@@ -961,7 +964,13 @@ pub async fn serve_hooks_and_permissions(
         questions: None,
         waiting: Arc::new(Semaphore::new(MAX_PERMISSION_WAITS)),
     };
-    serve(listener.into(), auth.into(), events, Some(waits)).await;
+    serve(
+        listener.into(),
+        auth.into(),
+        HookSink::Plain(events),
+        Some(waits),
+    )
+    .await;
 }
 
 /// [`serve_hooks_and_permissions`] plus `POST /v1/question`: each such
@@ -980,13 +989,88 @@ pub async fn serve_hooks_and_asks(
         questions: Some(questions),
         waiting: Arc::new(Semaphore::new(MAX_PERMISSION_WAITS)),
     };
-    serve(listener.into(), auth.into(), events, Some(waits)).await;
+    serve(
+        listener.into(),
+        auth.into(),
+        HookSink::Plain(events),
+        Some(waits),
+    )
+    .await;
+}
+
+/// The production hook FIFO. A Stop stays ordered with lifecycle hooks;
+/// only the HTTP task waits for acceptance, never the actor or another link.
+pub(super) struct HookInput {
+    pub post: HookPost,
+    pub stop: Option<StopAck>,
+}
+
+impl From<HookPost> for HookInput {
+    fn from(post: HookPost) -> Self {
+        Self { post, stop: None }
+    }
+}
+
+#[derive(Clone)]
+enum HookSink {
+    Plain(mpsc::Sender<HookPost>),
+    Actor(mpsc::Sender<HookInput>, Pool),
+}
+
+pub(super) struct StopAck {
+    id: EventId,
+    dedup: Arc<Mutex<Dedup>>,
+    accepted: bool,
+    _staging: Lease,
+}
+
+impl StopAck {
+    pub fn complete(mut self, accepted: bool) {
+        self.accepted = accepted;
+    }
+}
+
+impl Drop for StopAck {
+    fn drop(&mut self) {
+        // Dropping an unprocessed proposal is a refusal, not a consumed id.
+        let mut book = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(result) = book.pending.remove(&self.id) {
+            let status = if self.accepted {
+                book.insert(self.id.clone(), Instant::now());
+                Status::NoContent
+            } else {
+                Status::Unavailable
+            };
+            result.send_replace(Some(status));
+        }
+    }
+}
+
+pub(super) async fn serve_admitted(
+    listener: impl Into<Listener>,
+    auth: impl Into<Devices>,
+    events: mpsc::Sender<HookInput>,
+    pool: Pool,
+    asks: Option<(mpsc::Sender<PermissionAsk>, mpsc::Sender<QuestionAsk>)>,
+) {
+    let waits = asks.map(|(asks, questions)| PermissionWaits {
+        asks,
+        questions: Some(questions),
+        waiting: Arc::new(Semaphore::new(MAX_PERMISSION_WAITS)),
+    });
+    serve(
+        listener.into(),
+        auth.into(),
+        HookSink::Actor(events, pool),
+        waits,
+    )
+    .await;
 }
 
 async fn serve(
     listener: Listener,
     devices: Devices,
-    events: mpsc::Sender<HookPost>,
+    events: HookSink,
     waits: Option<PermissionWaits>,
 ) {
     let Listener {
@@ -1059,8 +1143,8 @@ async fn hook_request(
     mut stream: Stream,
     peer: SocketAddr,
     devices: &Devices,
-    dedup: &Mutex<Dedup>,
-    events: &mpsc::Sender<HookPost>,
+    dedup: &Arc<Mutex<Dedup>>,
+    events: &HookSink,
     waits: Option<&PermissionWaits>,
     permit: OwnedSemaphorePermit,
     pre_auth: PreAuth,
@@ -1078,7 +1162,17 @@ async fn hook_request(
             debug!(%peer, "hook request of a revoked device");
             Status::Unauthorized
         }
-        Ok(Ok((Route::Hook, body, who))) => accept_hook(&body, who, dedup, events),
+        Ok(Ok((Route::Hook, body, who))) => {
+            let reply = accept_hook(&body, who, dedup, events);
+            drop(body);
+            match reply {
+                HookReply::Now(status) => status,
+                HookReply::Wait(mut result, _lease) => {
+                    let _ = result.changed().await;
+                    (*result.borrow()).unwrap_or(Status::Unavailable)
+                }
+            }
+        }
         // `cctg doctor`: the secret matched; nothing else happens.
         Ok(Ok((Route::Ping, _, _))) => {
             debug!(%peer, "ping answered");
@@ -1342,26 +1436,31 @@ async fn join_request(
     }
 }
 
+enum HookReply {
+    Now(Status),
+    Wait(watch::Receiver<Option<Status>>, Option<Lease>),
+}
+
 fn accept_hook(
     body: &[u8],
     who: Option<Who>,
-    dedup: &Mutex<Dedup>,
-    events: &mpsc::Sender<HookPost>,
-) -> Status {
+    book: &Arc<Mutex<Dedup>>,
+    events: &HookSink,
+) -> HookReply {
     let mut post = match wire::decode_hook(body) {
         Ok(post) => post,
         Err(error) => {
             debug!(%error, "hook body rejected");
-            return Status::BadRequest;
+            return HookReply::Now(Status::BadRequest);
         }
     };
-    let Ok(mut dedup) = dedup.lock() else {
-        return Status::Unavailable;
+    let Ok(mut dedup) = book.lock() else {
+        return HookReply::Now(Status::Unavailable);
     };
     let now = Instant::now();
     if dedup.contains(&post.event_id, now) {
         debug!(event = post.event.kind(), "repeated hook event dropped");
-        return Status::NoContent;
+        return HookReply::Now(Status::NoContent);
     }
     note_hook_version(post.client_version.as_deref());
     // Whose device it is decides whose private chat a new slot shows in
@@ -1370,6 +1469,54 @@ fn accept_hook(
         Some(Who::Device(id)) => Some(id),
         Some(Who::Shared | Who::Frontend { .. }) | None => None,
     };
+    if let HookSink::Actor(tx, pool) = events {
+        if let Some(result) = dedup.pending.get(&post.event_id) {
+            if result.receiver_count() >= 9 {
+                return HookReply::Now(Status::Unavailable);
+            }
+            let Ok(lease) = pool.charge(Lane::Admission, 0) else {
+                return HookReply::Now(Status::Unavailable);
+            };
+            return HookReply::Wait(result.subscribe(), Some(lease));
+        }
+        if let HookEvent::Stop {
+            last_assistant_message: Some(text),
+            prompt_id,
+        } = &post.event
+            && !text.trim().is_empty()
+        {
+            let Ok(slot) = tx.try_reserve() else {
+                return HookReply::Now(Status::Unavailable);
+            };
+            // No raw JSON or unused fields travel with the pending writer ack.
+            post.live_claude_pids = None;
+            post.client_version = None;
+            post.cwd = String::new();
+            let bytes = text.capacity()
+                + post.host.capacity()
+                + post.session_id.capacity()
+                + post.transcript_path.capacity()
+                + prompt_id.as_ref().map_or(0, String::capacity);
+            let Ok(staging) = pool.charge(Lane::Admission, bytes) else {
+                return HookReply::Now(Status::Unavailable);
+            };
+            let (result, rx) = watch::channel(None);
+            let id = post.event_id.clone();
+            dedup.pending.insert(id.clone(), result);
+            drop(dedup);
+            let stop = StopAck {
+                id,
+                dedup: book.clone(),
+                accepted: false,
+                _staging: staging,
+            };
+            slot.send(HookInput {
+                post,
+                stop: Some(stop),
+            });
+            return HookReply::Wait(rx, None);
+        }
+    }
     let (id, kind, session, frequent) = (
         post.event_id.clone(),
         post.event.kind(),
@@ -1391,8 +1538,12 @@ fn accept_hook(
         },
         _ => "",
     };
-    match events.try_send(post) {
-        Ok(()) => {
+    let sent = match events {
+        HookSink::Plain(tx) => tx.try_send(post).is_ok(),
+        HookSink::Actor(tx, _) => tx.try_send(post.into()).is_ok(),
+    };
+    match sent {
+        true => {
             // Remembered only once handed over, so a 503 can be re-sent.
             dedup.insert(id, now);
             if frequent {
@@ -1400,9 +1551,9 @@ fn accept_hook(
             } else {
                 info!(event = kind, session, source, "hook event accepted");
             }
-            Status::NoContent
+            HookReply::Now(Status::NoContent)
         }
-        Err(_) => Status::Unavailable,
+        false => HookReply::Now(Status::Unavailable),
     }
 }
 
@@ -2135,6 +2286,58 @@ mod tests {
 
     fn body(post: &HookPost) -> Vec<u8> {
         serde_json::to_vec(post).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stop_admission_duplicates_wait_for_one_result_without_blocking_other_hooks() {
+        let listener = bind(loopback()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let pool = crate::hub::answers::pool::Pool::default();
+        let server = tokio::spawn(serve_admitted(listener, secret(), tx, pool.clone(), None));
+        let auth = format!("Bearer {SECRET}");
+        let raw = request(
+            Some(&auth),
+            &body(&post(HookEvent::Stop {
+                last_assistant_message: Some("turn".into()),
+                prompt_id: None,
+            })),
+        );
+        let send = || {
+            let raw = raw.clone();
+            tokio::spawn(async move { exchange(addr, &raw).await })
+        };
+        let first = send();
+        let leader = within(rx.recv()).await.unwrap();
+        let second = send();
+        within(async {
+            while pool.usage().0 < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(!first.is_finished() && !second.is_finished());
+        assert_eq!(
+            exchange(addr, &request(Some(&auth), &body(&post(start())))).await,
+            204
+        );
+        assert!(within(rx.recv()).await.unwrap().stop.is_none());
+        assert!(rx.try_recv().is_err());
+        leader.stop.unwrap().complete(false);
+        assert_eq!(within(first).await.unwrap(), 503);
+        assert_eq!(within(second).await.unwrap(), 503);
+        let retry = send();
+        within(rx.recv())
+            .await
+            .unwrap()
+            .stop
+            .unwrap()
+            .complete(true);
+        assert_eq!(within(retry).await.unwrap(), 204);
+        assert_eq!(exchange(addr, &raw).await, 204);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(pool.usage(), (0, 0));
+        server.abort();
     }
 
     #[tokio::test]

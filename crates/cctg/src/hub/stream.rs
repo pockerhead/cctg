@@ -900,6 +900,7 @@ pub fn take_parts(stream: &mut Stream, key: MessageKey) -> Vec<MessageKey> {
 /// A turn answer held until the stream lines before it are handed out.
 #[derive(Debug)]
 pub struct Held {
+    pub(crate) stop: Option<super::answers::Key>,
     pub origin: Option<super::scheduler::AnswerOrigin>,
     /// A Stop received before the transcript read. Cleared before the first send.
     pub prompt: Option<String>,
@@ -1460,7 +1461,9 @@ impl Live {
                 ..
             } = entry
             {
-                if state == Answer::Accepted {
+                // An admitted Stop belongs to the answer journal. Re-reading
+                // this line cannot establish that its HTTP send did not happen.
+                if state == Answer::Accepted || answer.stop.is_some() {
                     answered_ends.extend(answer.end.filter(read_again));
                 } else {
                     // Not in the topic: the debt it left when it went is not
@@ -1880,6 +1883,7 @@ mod tests {
     fn a_rewind_holds_again_the_answers_not_in_the_topic_before_the_held_ones() {
         let now = Instant::now();
         let held = |answer: &str| Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -1935,6 +1939,7 @@ mod tests {
     fn an_answer_gone_by_its_timeout_keeps_its_turn_end() {
         let now = Instant::now();
         let held = |answer: &str| Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -1981,6 +1986,7 @@ mod tests {
         let now = Instant::now();
         let mut live = Live::new(Some(0), Vec::new());
         live.held.push_back(Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -2000,6 +2006,7 @@ mod tests {
         assert!(live.stuck());
         live.rewind(Some(0), Vec::new(), now, Duration::ZERO);
         live.held.push_back(Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -2027,6 +2034,7 @@ mod tests {
         let now = Instant::now();
         let mut live = Live::new(Some(0), Vec::new());
         live.held.push_back(Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),
@@ -2116,6 +2124,7 @@ mod tests {
 
     fn unpaired(answer: &str, now: Instant) -> Held {
         Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(Chat::GROUP, 100),

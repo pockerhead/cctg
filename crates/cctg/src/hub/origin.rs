@@ -86,6 +86,11 @@ impl Origins {
         }
     }
 
+    /// Admission may fail; only the accepted turn consumes this evidence.
+    pub fn peek(&self, prompt: &str) -> Option<AnswerOrigin> {
+        self.bound.iter().find(|(id, _)| id == prompt)?.1
+    }
+
     pub fn take(&mut self, prompt: &str) -> Option<AnswerOrigin> {
         let at = self.bound.iter().position(|(id, _)| id == prompt)?;
         self.bound.remove(at)?.1

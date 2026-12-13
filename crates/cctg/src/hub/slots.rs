@@ -392,6 +392,7 @@
 //! text; never a path, a folder, a title, a chat id, message text, a file
 //! name or a caption.
 
+mod stops;
 mod unread;
 pub use unread::{UnreadAsk, UnreadFeed};
 
@@ -410,6 +411,7 @@ use transcript::{
     split_markdown_for_telegram, telegram_len,
 };
 
+use super::answers::Key as StopKey;
 use super::api::{ApiError, ChatInfo, ChatMember, Document, FLOOD_WINDOW, Floods};
 use super::buffer::{self, Attachment, Parked, ResumeNote, Voice, VoiceState};
 use super::chat::{Chat, GroupChat, MessageKey, Place, PrivateChat};
@@ -420,6 +422,7 @@ use super::devices::{Devices, Revoked};
 use super::fetch::{self, Fetch, Fetched};
 use super::fleet;
 use super::groups::{self, GroupLookup, KnownGroups, Membership, Missing, PickAction, PickRow};
+use super::ingress::HookInput;
 use super::ingress::{
     AgentEvent, CancelledFiles, MAX_PERMISSION_WAITS, PermissionAsk, QuestionAsk,
 };
@@ -1098,6 +1101,7 @@ pub enum Control {
 
 #[derive(Debug)]
 enum Done {
+    StopWritten(stops::Written),
     Bootstrap(Box<super::bootstrap::Verified>, oneshot::Sender<()>),
     /// A new message for `place` was answered (TASK-062), before its own
     /// `Done`: its id when Telegram took it as a message of its own.
@@ -1783,7 +1787,7 @@ struct OriginRead {
     conn: u64,
     until: Instant,
     // Stops sharing this read are released in ingress order.
-    waiting: Vec<(Option<String>, String)>,
+    waiting: Vec<(Option<String>, String, Option<StopKey>)>,
     stage: OriginStage,
 }
 
@@ -2073,12 +2077,24 @@ struct Choosing {
 enum TextKind {
     Reply,
     Answer(Option<AnswerOrigin>),
+    Admitted(Option<AnswerOrigin>, StopKey),
 }
 impl TextKind {
+    fn turn(origin: Option<AnswerOrigin>, stop: Option<StopKey>) -> Self {
+        stop.map_or(Self::Answer(origin), |key| Self::Admitted(origin, key))
+    }
+
+    fn stop(self) -> Option<StopKey> {
+        match self {
+            Self::Admitted(_, key) => Some(key),
+            _ => None,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Reply => "reply",
-            Self::Answer(_) => "answer",
+            Self::Answer(_) | Self::Admitted(..) => "answer",
         }
     }
 }
@@ -2090,7 +2106,7 @@ impl TextKind {
 fn text_ops(place: Place, session: &str, text: &str, kind: TextKind, rich: bool) -> Vec<Op> {
     let (notify, origin) = match kind {
         TextKind::Reply => (false, None),
-        TextKind::Answer(origin) => (true, origin),
+        TextKind::Answer(origin) | TextKind::Admitted(origin, _) => (true, origin),
     };
     let kind = kind.name();
     let document = || Document {
@@ -2447,6 +2463,7 @@ impl Bootstrap {
 }
 
 pub struct Slots {
+    stops: Option<stops::Stops>,
     verifying_bot: bool,
     startup_gate: Option<super::flood::Gate>,
     registry: Registry,
@@ -2824,6 +2841,7 @@ impl Slots {
         tokio::spawn(dispatch_loop(outbox, work, done_tx.clone()));
         let now = Instant::now();
         let slots = Self {
+            stops: None,
             verifying_bot: false,
             startup_gate: None,
             registry,
@@ -3235,9 +3253,18 @@ impl Slots {
     /// handled and the last registry snapshot is on disk before it returns;
     /// waiting `PermissionRequest` and question hooks get no decision.
     pub async fn run(
+        self,
+        agents: mpsc::Receiver<AgentEvent>,
+        hooks: mpsc::Receiver<HookPost>,
+        control: mpsc::UnboundedReceiver<Control>,
+    ) {
+        self.run_admitted(agents, hooks, control).await;
+    }
+
+    pub(super) async fn run_admitted(
         mut self,
         mut agents: mpsc::Receiver<AgentEvent>,
-        mut hooks: mpsc::Receiver<HookPost>,
+        mut hooks: mpsc::Receiver<impl Into<HookInput>>,
         mut control: mpsc::UnboundedReceiver<Control>,
     ) {
         let mut done = self.done_rx.take().expect("run once");
@@ -3296,7 +3323,7 @@ impl Slots {
             };
             tokio::select! {
                 Some(event) = agents.recv() => self.on_agent(event),
-                Some(post) = hooks.recv() => self.on_hook(&post),
+                Some(post) = hooks.recv() => self.accept_input(post.into()),
                 Some(ask) = ask => self.on_permission_ask(ask),
                 Some(ask) = question_ask => self.on_question_ask(ask),
                 Some(ask) = transcript_ask => self.on_transcript_ask(ask),
@@ -3321,11 +3348,12 @@ impl Slots {
         hooks.close();
         agents.close();
         while let Ok(post) = hooks.try_recv() {
-            self.on_hook(&post);
+            self.accept_input(post.into());
         }
         while let Ok(event) = agents.try_recv() {
             self.on_agent(event);
         }
+        self.drain_admissions(&mut done).await;
         // Waiting hooks get no decision (their answers are dropped), and
         // their prompts lose the buttons if Telegram still takes the edit.
         drop(asks);
@@ -3350,8 +3378,12 @@ impl Slots {
         self.send_after_separator(true);
         self.pump();
         let save_task = self.save_task.take();
+        let stop_worker = self.stops.take().map(|stops| stops.worker);
         // Closes the save channel: the task writes the last snapshot and ends.
         drop(self);
+        if let Some(task) = stop_worker {
+            let _ = task.await;
+        }
         if let Some(task) = save_task {
             let _ = task.await;
         }
@@ -4017,7 +4049,7 @@ impl Slots {
         {
             // Kept in the registry, so a restart before the run ends keeps it.
             self.registry.set_nested_answer(session, answer);
-            self.on_turn_answer(session, answer, prompt_id.as_deref());
+            self.on_turn_answer(session, answer, prompt_id.as_deref(), None);
         }
         match &post.event {
             HookEvent::SubagentStart {
@@ -7881,12 +7913,18 @@ impl Slots {
     /// Sends the final answer of a turn (from the `Stop` hook) to the topic
     /// of its session, like an agent reply, so the answer reaches Telegram
     /// whether or not the model called `reply`.
-    fn on_turn_answer(&mut self, session: &str, answer: &str, prompt: Option<&str>) {
+    fn on_turn_answer(
+        &mut self,
+        session: &str,
+        answer: &str,
+        prompt: Option<&str>,
+        stop: Option<StopKey>,
+    ) {
         let prompt = prompt.filter(|p| !p.is_empty() && p.len() <= crate::wire::MAX_PROMPT_ID);
         if let Some(read) = self.origin_reads.get_mut(session) {
             if read.waiting.len() < stream::MAX_HELD && Instant::now() < read.until {
                 read.waiting
-                    .push((prompt.map(str::to_owned), answer.to_owned()));
+                    .push((prompt.map(str::to_owned), answer.to_owned(), stop));
                 return;
             }
             self.finish_origin_read(session);
@@ -7896,14 +7934,20 @@ impl Slots {
             && !answer.trim().is_empty()
             && self.stream_target(session).is_none()
             && let Some(prompt) = prompt
-            && self.start_origin_read(session, prompt, answer)
+            && self.start_origin_read(session, prompt, answer, stop)
         {
             return;
         }
-        self.deliver_turn_answer(session, answer, prompt, origin);
+        self.deliver_turn_answer(session, answer, prompt, origin, stop);
     }
 
-    fn start_origin_read(&mut self, session: &str, prompt: &str, answer: &str) -> bool {
+    fn start_origin_read(
+        &mut self,
+        session: &str,
+        prompt: &str,
+        answer: &str,
+        stop: Option<StopKey>,
+    ) -> bool {
         let Some(slot) = self.current_slot(session) else {
             return false;
         };
@@ -7957,7 +8001,7 @@ impl Slots {
             OriginRead {
                 place: self.registry.place(slot),
                 conn,
-                waiting: vec![(Some(prompt.to_owned()), answer.to_owned())],
+                waiting: vec![(Some(prompt.to_owned()), answer.to_owned(), stop)],
                 until,
                 stage,
             },
@@ -7969,17 +8013,17 @@ impl Slots {
         let Some(read) = self.origin_reads.remove(session) else {
             return;
         };
-        for (prompt, answer) in read.waiting {
+        for (prompt, answer, stop) in read.waiting {
             let origin = prompt
                 .as_deref()
                 .and_then(|id| self.origins.get_mut(session)?.take(id));
             if self.current_slot(session).is_none() {
                 // A concurrent start reaped this run while the optional read was out.
                 if let Some(place) = read.place {
-                    self.send_text(place, session, &answer, TextKind::Answer(None));
+                    self.send_text(place, session, &answer, TextKind::turn(None, stop));
                 }
             } else {
-                self.deliver_turn_answer(session, &answer, None, origin);
+                self.deliver_turn_answer(session, &answer, None, origin, stop);
             }
         }
     }
@@ -8035,6 +8079,7 @@ impl Slots {
         answer: &str,
         prompt: Option<&str>,
         origin: Option<AnswerOrigin>,
+        stop: Option<StopKey>,
     ) {
         // A streamed session's blank answer still takes its turn end.
         let streamed = self.stream_target(session).is_some();
@@ -8050,6 +8095,10 @@ impl Slots {
         };
         let ordinal = self.ordinal(slot);
         let Some(place) = self.registry.place(slot) else {
+            if stop.is_some() {
+                self.end_stop_send(stop);
+                return;
+            }
             if streamed
                 || answer.trim().is_empty()
                 || !self.wait_for_topic(slot, session, answer, TextKind::Answer(origin))
@@ -8065,6 +8114,7 @@ impl Slots {
         if let Some(live) = self.streams.get_mut(session).filter(|_| streamed) {
             let now = Instant::now();
             let mut held = Held {
+                stop,
                 origin,
                 prompt: prompt
                     .filter(|p| {
@@ -8105,10 +8155,10 @@ impl Slots {
             return;
         }
         if self.behind_drain(slot, Instant::now()) {
-            self.hold_after_separator(slot, place, session, answer, TextKind::Answer(origin));
+            self.hold_after_separator(slot, place, session, answer, TextKind::turn(origin, stop));
             return;
         }
-        if let Some(parts) = self.send_text(place, session, answer, TextKind::Answer(origin)) {
+        if let Some(parts) = self.send_text(place, session, answer, TextKind::turn(origin, stop)) {
             info!(
                 ordinal,
                 session = short(session),
@@ -8123,13 +8173,14 @@ impl Slots {
     /// earlier, refused or not; so does the answer of a session that left
     /// its slot while its stream still sends (TASK-024).
     fn release(&mut self, session: &str, held: Held) {
+        let stop = held.stop;
         let streamed =
             self.stream_target(session).is_some() || self.current_slot(session).is_none();
         let room = MAX_QUEUED_MESSAGES.saturating_sub(self.queued_for(self.stream_chat(session)));
         let held = match self.streams.get_mut(session).filter(|_| streamed) {
             Some(live) => match answer_ops(live, held, room, session) {
                 Ok(ops) => {
-                    self.stream_answer(session, ops);
+                    self.stream_answer(session, ops, stop);
                     return;
                 }
                 Err(held) => *held,
@@ -8143,15 +8194,27 @@ impl Slots {
             held.place,
             session,
             &held.answer,
-            TextKind::Answer(held.origin),
+            TextKind::turn(held.origin, stop),
         ) {
             info!(session = short(session), parts, "turn answer queued");
         }
     }
 
     /// Hands the stream messages of a turn answer to the dispatch task.
-    fn stream_answer(&mut self, session: &str, ops: Vec<(u64, Op)>) {
+    fn stream_answer(&mut self, session: &str, ops: Vec<(u64, Op)>, stop: Option<StopKey>) {
         if ops.is_empty() {
+            return;
+        }
+        if let Some(place) = ops[0].1.posts()
+            && !self.begin_stop_send(stop, place, ops.len())
+        {
+            // No dispatch means no future Done. Do not strand the barrier
+            // on a rewind or after a change of publication.
+            if let Some(live) = self.streams.get_mut(session) {
+                for (number, _) in ops {
+                    live.answered(number, true);
+                }
+            }
             return;
         }
         let parts = ops.len();
@@ -8166,6 +8229,7 @@ impl Slots {
                 op,
             );
         }
+        self.end_stop_send(stop);
         info!(session = short(session), parts, "turn answer queued");
     }
 
@@ -8497,6 +8561,7 @@ impl Slots {
             }
             self.uncount_queued(Some(held.chat), held.parts);
             if !current {
+                self.end_stop_send(held.kind.stop());
                 debug!(
                     session = short(&held.session),
                     kind = held.kind.name(),
@@ -8505,6 +8570,7 @@ impl Slots {
                 continue;
             }
             let Some(place) = self.registry.place(held.slot) else {
+                self.end_stop_send(held.kind.stop());
                 debug!(
                     session = short(&held.session),
                     "held text for a slot without a topic now; not sent"
@@ -8535,7 +8601,7 @@ impl Slots {
         } = chunk;
         enum Action {
             Stream(u64, Op),
-            Answer(Vec<(u64, Op)>),
+            Answer(Vec<(u64, Op)>, Option<StopKey>),
             Release(Held),
             React(MessageKey),
             /// A call of a mirror topic's own turn stream (TASK-078).
@@ -8747,6 +8813,7 @@ impl Slots {
         let mut queued = queued_start;
         // Answers held again whose turn end this read starts after go first.
         for held in live.overdue(from) {
+            let stop = held.stop;
             let answered = match answer_ops(
                 live,
                 held,
@@ -8759,7 +8826,7 @@ impl Slots {
                         rolling.posted += ops.len();
                     }
                     let n = ops.len();
-                    actions.push(Action::Answer(ops));
+                    actions.push(Action::Answer(ops, stop));
                     n
                 }
                 Err(held) => {
@@ -8915,6 +8982,7 @@ impl Slots {
                     // The held answer goes right after the lines of its turn.
                     Step::TurnEnd => {
                         if let Some(held) = live.turn_end(line.end) {
+                            let stop = held.stop;
                             let room = MAX_QUEUED_MESSAGES.saturating_sub(queued);
                             let answered = match answer_ops(live, held, room, session) {
                                 Ok(ops) => {
@@ -8923,7 +8991,7 @@ impl Slots {
                                         rolling.posted += ops.len();
                                     }
                                     let n = ops.len();
-                                    actions.push(Action::Answer(ops));
+                                    actions.push(Action::Answer(ops, stop));
                                     n
                                 }
                                 Err(held) => {
@@ -9027,7 +9095,7 @@ impl Slots {
                         op,
                     );
                 }
-                Action::Answer(ops) => self.stream_answer(session, ops),
+                Action::Answer(ops, stop) => self.stream_answer(session, ops, stop),
                 Action::Release(held) => self.release(session, held),
                 Action::React(message_id) => self.react(message_id, stream::WORKING),
                 Action::Mirror(place, op) => {
@@ -9279,8 +9347,12 @@ impl Slots {
     ) -> Option<usize> {
         let ops = text_ops(place, session, text, kind, self.rich_anywhere(place));
         let parts = ops.len();
-        self.queue_messages(|| Work::Content, false, ops)
-            .then_some(parts)
+        if !self.begin_stop_send(kind.stop(), place, parts) {
+            return None;
+        }
+        let sent = self.queue_messages(|| Work::Content, false, ops);
+        self.end_stop_send(kind.stop());
+        sent.then_some(parts)
     }
 
     /// Remembers a relayed permission request; [`Self::send_prompts`] puts it
@@ -13851,6 +13923,9 @@ impl Slots {
             );
         }
         let mut twins = self.twin_calls(&work, &op);
+        if let Some(stops) = &self.stops {
+            twins.retain(|call| call.op.posts().is_none_or(|place| stops.allows(place)));
+        }
         if let Some(old) = again {
             let kept = self.mirror.kept_chats(old);
             twins.retain(|twin| twin.op.chat().is_none_or(|chat| !kept.contains(&chat)));
@@ -13868,6 +13943,9 @@ impl Slots {
         }
         self.handed += 1;
         let seq = self.handed;
+        if let (Some(stops), Some(place)) = (&mut self.stops, posts) {
+            stops.track(false, seq, place);
+        }
         if let Some(old) = again {
             self.mirror.carry(old, seq);
         }
@@ -14284,6 +14362,9 @@ impl Slots {
             return false;
         }
         self.handed += 1;
+        if let (Some(stops), Some(id), Some(place)) = (&mut self.stops, id, posts) {
+            stops.track(true, id, place);
+        }
         if let Some(place) = posts {
             *self.twin_posts.entry(place.chat).or_default() += 1;
             self.bottoms.entry(place).or_default().posting += 1;
@@ -17654,6 +17735,7 @@ impl Slots {
 
     fn on_done(&mut self, done: Done) {
         match done {
+            Done::StopWritten(result) => self.stop_written(result),
             Done::Posted { place, message_id } => {
                 let bottom = self.bottoms.entry(place).or_default();
                 bottom.posting = bottom.posting.saturating_sub(1);
@@ -17668,6 +17750,9 @@ impl Slots {
                 gone,
                 closed,
             } => {
+                if let Some(stops) = &mut self.stops {
+                    stops.answered(false, seq, matches!(landed, Landed::Message(_)));
+                }
                 let text = self.unlanded.remove(&seq);
                 let twinned = self.mirror.twinned(seq);
                 let slot = self.registry.slot_by_topic(place);
@@ -17711,7 +17796,16 @@ impl Slots {
                 place,
                 turn,
                 delivery,
-            } => self.on_twin_done(id, place, turn, delivery),
+            } => {
+                if let (Some(stops), Some(id)) = (&mut self.stops, id) {
+                    stops.answered(
+                        true,
+                        id,
+                        matches!(&delivery, Some(Ok(Outcome::Sent(m))) if m.message_id != 0),
+                    );
+                }
+                self.on_twin_done(id, place, turn, delivery);
+            }
             Done::Retire { retire, delivery } => self.on_retire_done(retire, delivery),
             Done::Topic { job, delivery } => self.on_topic_done(job, delivery),
             Done::Delete(delivery) => match delivery {
@@ -18138,6 +18232,7 @@ impl Slots {
             }
         }
         self.follow_primaries();
+        self.admit_new_topics();
         self.send_lost_messages();
         self.release_kept();
         self.send_after_separator(false);
@@ -19043,6 +19138,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 #[cfg(test)]
 mod tests {
     mod delivery_isolation;
+    mod stop_admission;
     mod unread_actor;
 
     use std::collections::HashSet;
@@ -41159,6 +41255,7 @@ again"
         let owner = private_owner();
         let mut live = Live::new(Some(0), Vec::new());
         let held = Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(owner, 700),
@@ -41843,6 +41940,7 @@ again"
         let mut live = Live::new(Some(0), Vec::new());
         live.restart = true;
         let held = Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(private_owner(), 700),
@@ -41879,6 +41977,7 @@ again"
     async fn a_streamed_answer_keeps_its_rich_form_for_a_rich_mirror() {
         let owner = private_owner();
         let held = |answer: &str| Held {
+            stop: None,
             origin: None,
             prompt: None,
             place: Place::topic(owner, 700),
@@ -41934,6 +42033,7 @@ again"
         for rich in [true, false] {
             let mut live = Live::new(Some(0), Vec::new());
             let held = Held {
+                stop: None,
                 origin: None,
                 prompt: None,
                 place: Place::topic(owner, 700),
@@ -44490,7 +44590,7 @@ again"
         let ops: Vec<(u64, Op)> = (0..STREAM_QUEUE as u64)
             .map(|number| (number, message_op(b_200(), format!("line {number}"))))
             .collect();
-        slots.stream_answer(A, ops);
+        slots.stream_answer(A, ops, None);
         assert_eq!(slots.queued_messages, base, "B counts apart");
         assert_eq!(slots.queued_for(Some(group_b())), STREAM_QUEUE);
         assert!(slots.queued_for(Some(private_owner())) < STREAM_QUEUE);
@@ -48886,6 +48986,7 @@ again"
         }
         fn held(answer: &str, rich: bool) -> Held {
             Held {
+                stop: None,
                 origin: Some(origin()),
                 prompt: None,
                 place: origin().place,
