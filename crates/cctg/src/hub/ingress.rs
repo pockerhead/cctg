@@ -3476,6 +3476,7 @@ mod tests {
             cap: Arc::new(Semaphore::new(front::MAX_FRONT_LINKS)),
             uploads: Arc::default(),
             heartbeat: Heartbeat::default(),
+            unread: None,
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,
             watches: Default::default(),

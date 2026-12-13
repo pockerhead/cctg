@@ -149,6 +149,8 @@ impl Hub {
             outbox,
             Options {
                 grace: Duration::ZERO,
+                devices: Some(devices.clone()),
+                allowlist: [OWNER_FIXTURE].into_iter().collect(),
                 ..Options::default()
             },
         );
@@ -163,6 +165,7 @@ impl Hub {
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
             heartbeat: wire::Heartbeat::default(),
             items: slots.item_asks(),
+            unread: Some(slots.unread_asks()),
             watches: slots.watches(),
             live: slots.live_pages(),
             counters: slots.item_counters(),

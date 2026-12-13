@@ -392,6 +392,9 @@
 //! text; never a path, a folder, a title, a chat id, message text, a file
 //! name or a caption.
 
+mod unread;
+pub use unread::{UnreadAsk, UnreadFeed};
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2374,6 +2377,8 @@ pub struct Slots {
     pulses_on: bool,
     /// TASK-102: frontend item reads, see [`Slots::item_asks`].
     item_asks: Option<mpsc::Receiver<ItemsAsk>>,
+    unread_asks: Option<mpsc::Receiver<UnreadAsk>>,
+    unread: unread::Unread,
     /// TASK-107: frontend actions, see [`Slots::action_asks`].
     action_asks: Option<mpsc::Receiver<ActionAsk>>,
     /// The action dedup book by (frontend record id, op): a repeated op
@@ -2729,6 +2734,8 @@ impl Slots {
             pulses: HashMap::new(),
             pulses_on: false,
             item_asks: None,
+            unread_asks: None,
+            unread: unread::Unread::default(),
             action_asks: None,
             actions: HashMap::new(),
             action_seq: 0,
@@ -3062,6 +3069,7 @@ impl Slots {
                 "fleet events"
             );
         }
+        self.publish_unread();
     }
 
     fn on_fleet_ask(&mut self, ask: fleet::FleetAsk) {
@@ -3087,6 +3095,7 @@ impl Slots {
         let mut transcript_asks = self.transcript_asks.take();
         let mut fleet_asks = self.fleet_asks.take();
         let mut item_asks = self.item_asks.take();
+        let mut unread_asks = self.unread_asks.take();
         let mut action_asks = self.action_asks.take();
         self.pump();
         self.publish_fleet();
@@ -3116,6 +3125,12 @@ impl Slots {
                     None => std::future::pending().await,
                 }
             };
+            let unread_ask = async {
+                match unread_asks.as_mut() {
+                    Some(asks) => asks.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             let item_ask = async {
                 match item_asks.as_mut() {
                     Some(asks) => asks.recv().await,
@@ -3136,6 +3151,7 @@ impl Slots {
                 Some(ask) = transcript_ask => self.on_transcript_ask(ask),
                 Some(ask) = fleet_ask => self.on_fleet_ask(ask),
                 Some(ask) = item_ask => self.on_items_ask(ask),
+                Some(ask) = unread_ask => self.on_unread_ask(ask),
                 Some(ask) = action_ask => self.on_action_ask(ask),
                 Some(control) = control.recv() => {
                     if control == Control::Stop {
@@ -3309,6 +3325,7 @@ impl Slots {
             .map(|hearing| hearing.until)
             .chain(self.showing.values().map(|showing| showing.until))
             .fold(deadline, Instant::min);
+        let deadline = self.unread.deadline(deadline);
         // The next pulse read while a frontend is attached (TASK-101): it
         // must not wait for Telegram or a hook.
         let deadline = self
@@ -3887,6 +3904,8 @@ impl Slots {
             _ => {}
         }
         self.track_activity(session, &post.event);
+        self.unread
+            .hook(session, &post.event, self.options.hold_answer);
         self.track_agents(session, &post.event);
         // Every way a session ends (its SessionEnd, `/clear`, a reused pid,
         // the reaper) drops what it did.
@@ -4748,6 +4767,9 @@ impl Slots {
                 self.on_pulse_page(&session, page);
             }
             (Purpose::Items { key, waiters }, SessionAnswer::Items(page)) => {
+                if key.agent.is_none() && page.reset {
+                    self.unread.page(&key.session, &page, Some(&key));
+                }
                 let page = Arc::new(page);
                 for waiter in waiters {
                     let _ = waiter.send(ItemsReply::Page(page.clone()));
@@ -4945,6 +4967,7 @@ impl Slots {
     /// their results end, an interrupt note ends the turn as in the Telegram
     /// stream.
     fn on_pulse_page(&mut self, session: &str, page: transcript::ItemPage) {
+        self.unread.page(session, &page, None);
         // TASK-102: first, so a page read before the session ended still
         // reaches the windows. Nobody listening is fine.
         if self.watches.is_watched(session) && !page.missing && (page.to > page.from || page.reset)
@@ -17955,6 +17978,7 @@ impl Slots {
         self.pump_origin_reads();
         self.pump_streams();
         self.pump_pulses();
+        self.pump_unread();
         self.pump_item_reads();
         self.warn_outdated();
         self.pump_updates();
@@ -18828,6 +18852,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 
 #[cfg(test)]
 mod tests {
+    mod unread_actor;
 
     use std::collections::HashSet;
     use std::sync::Mutex;

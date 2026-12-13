@@ -73,7 +73,7 @@ use super::items::{
     Watch, Watches,
 };
 use super::people::NO_NAME;
-use super::slots::{Action, ActionAsk, MAX_SUBMIT_TEXT};
+use super::slots::{Action, ActionAsk, MAX_SUBMIT_TEXT, UnreadAsk, UnreadFeed};
 use super::updates::Routed;
 use crate::fleet::{Cursor, Snapshot};
 use crate::tls::Stream;
@@ -145,6 +145,8 @@ pub struct Front {
     pub heartbeat: Heartbeat,
     /// TASK-102: item pages (`Slots::item_asks`).
     pub items: mpsc::Sender<ItemsAsk>,
+    /// Personal replacements; absent on fleet-only responders.
+    pub unread: Option<mpsc::Sender<UnreadAsk>>,
     /// TASK-107: frontend actions (`Slots::action_asks`).
     pub actions: mpsc::Sender<ActionAsk>,
     /// Concurrent file-upload assemblies now (TASK-112); at most
@@ -323,6 +325,7 @@ struct Link {
     /// The client announced [`CAP_FILES`]: uploads are accepted and
     /// `file_progress` goes out (TASK-112).
     accepts_files: bool,
+    unread: Option<UnreadFeed>,
     /// The link's one open upload (TASK-112).
     upload: Option<Upload>,
 }
@@ -593,6 +596,18 @@ impl Link {
         self.send_bytes(frame).await
     }
 
+    async fn send_unread(&mut self, front: &Front, who: &Who) -> bool {
+        let Some(feed) = &mut self.unread else {
+            return true;
+        };
+        let msg = feed.borrow_and_update().clone();
+        if let Some(reason) = access_denied(front, who) {
+            self.bye(reason).await;
+            return false;
+        }
+        self.send(&msg).await
+    }
+
     async fn error(&mut self, code: ErrorCode, about: Option<String>) -> bool {
         self.send(&HubFrontMsg::Error { code, about }).await
     }
@@ -658,6 +673,38 @@ impl Link {
     }
 }
 
+fn access_denied(front: &Front, who: &Who) -> Option<Bye> {
+    if !front.devices.is_active(who) {
+        return Some(Bye::Revoked);
+    }
+    match who {
+        Who::Frontend { owner, .. } if front.allowlist.is_owner(owner.expose()) => None,
+        _ => Some(Bye::NotOwner),
+    }
+}
+
+async fn subscribe(tx: &mpsc::Sender<UnreadAsk>, who: &Who) -> Option<UnreadFeed> {
+    let (reply, rx) = oneshot::channel();
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        tx.send(UnreadAsk::Subscribe {
+            who: who.clone(),
+            reply,
+        })
+        .await
+        .ok()?;
+        rx.await.ok()
+    })
+    .await
+    .ok()?
+}
+
+async fn unread_changed(feed: &mut Option<UnreadFeed>) -> bool {
+    match feed {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
 /// Asks the slots actor for a feed after `since`; `None`: the hub stops.
 async fn attach(front: &Front, since: Option<Cursor>) -> Option<Attached> {
     let (reply, rx) = oneshot::channel();
@@ -695,14 +742,15 @@ pub async fn run_link(
         liveness: Liveness::new(Some(front.heartbeat)),
         tagged_limits: false,
         accepts_files: false,
+        unread: None,
         upload: None,
     };
-    let since = match tokio::time::timeout_at(deadline, up.recv()).await {
+    let (since, wants_unread) = match tokio::time::timeout_at(deadline, up.recv()).await {
         Ok(Some(Up::Frame(frame))) => match proto::decode_up(&frame) {
             Ok(FrontMsg::AttachFrontend { since, caps, .. }) => {
                 link.tagged_limits = caps.iter().any(|cap| cap == CAP_LIMIT_WINDOWS);
                 link.accepts_files = caps.iter().any(|cap| cap == CAP_FILES);
-                since
+                (since, proto::supports_unread(&caps))
             }
             Err(FrameError::Version) => {
                 link.bye(Bye::Version).await;
@@ -724,13 +772,8 @@ pub async fn run_link(
         Ok(Some(Up::Closed) | None) | Err(_) => return,
     };
     link.liveness.heard();
-    if !front.devices.is_active(&who) {
-        link.bye(Bye::Revoked).await;
-        return link.out.close().await;
-    }
-    if !front.allowlist.is_owner(owner.expose()) {
-        info!(conn, "frontend of a person who is no owner; closed");
-        link.bye(Bye::NotOwner).await;
+    if let Some(reason) = access_denied(&front, &who) {
+        link.bye(reason).await;
         return link.out.close().await;
     }
     let Some(attached) = attach(&front, since).await else {
@@ -752,12 +795,24 @@ pub async fn run_link(
     if link.accepts_files {
         caps.push(CAP_FILES.to_owned());
     }
+    if wants_unread && let Some(tx) = &front.unread {
+        let Some(feed) = subscribe(tx, &who).await else {
+            link.bye(access_denied(&front, &who).unwrap_or(Bye::Stopping))
+                .await;
+            return link.out.close().await;
+        };
+        link.unread = Some(feed);
+        caps.push(proto::CAP_UNREAD.to_owned());
+    }
     let attached = HubFrontMsg::Attached {
         caps,
         frontend_id: id.clone(),
         display_name: display_name(&front, id, *owner),
     };
-    if !link.send(&attached).await || !link.start(start, &front.devices).await {
+    if !link.send(&attached).await
+        || !link.start(start, &front.devices).await
+        || !link.send_unread(&front, &who).await
+    {
         return link.out.close().await;
     }
     info!(conn, %peer, "frontend attached");
@@ -804,7 +859,17 @@ async fn relay(
                             link.error(ErrorCode::AlreadyAttached, None).await
                         }
                         Ok(FrontMsg::Redeem { .. }) => link.error(ErrorCode::Unsupported, None).await,
-                        Ok(FrontMsg::Viewed { .. }) => link.error(ErrorCode::Unsupported, None).await,
+                        Ok(FrontMsg::Viewed { epoch, slot, session, generation, ids }) => {
+                            if let Some(tx) = front.unread.as_ref().filter(|_| link.unread.is_some()) {
+                                let ask = UnreadAsk::Viewed { who: who.clone(), epoch, slot, session, generation, ids };
+                                if !matches!(tokio::time::timeout(WRITE_TIMEOUT, tx.send(ask)).await, Ok(Ok(()))) {
+                                    return link.bye(Bye::Stopping).await;
+                                }
+                                true
+                            } else {
+                                link.error(ErrorCode::Unsupported, None).await
+                            }
+                        }
                         Ok(FrontMsg::ReadItems { req, session, agent, at }) => {
                             if well_named(&session, agent.as_deref()) {
                                 items.read(front, req, session, agent, at, &mut out).await;
@@ -956,12 +1021,16 @@ async fn relay(
                     };
                     let (start, next) = Feed::start(attached, Viewer::Owner);
                     feed = next;
-                    if !link.start(start, &front.devices).await {
+                    if !link.start(start, &front.devices).await || !link.send_unread(front, who).await {
                         return;
                     }
                 }
                 FeedItem::Closed => return link.bye(Bye::Stopping).await,
             },
+            open = unread_changed(&mut link.unread) => {
+                if !open { return link.bye(Bye::Stopping).await; }
+                if !link.send_unread(front, who).await { return; }
+            }
             page = live.recv(), if live_open => match page {
                 Ok(page) => items.on_live(front, &page, &mut out).await,
                 Err(LiveError::Lagged(_)) => items.on_lagged(front, &mut out).await,
@@ -1414,6 +1483,7 @@ mod tests {
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
             uploads: Arc::default(),
             heartbeat: Heartbeat::default(),
+            unread: None,
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,
             watches: Watches::default(),
@@ -1452,17 +1522,28 @@ mod tests {
         }
         let feed = Feed::from_parts(Viewer::Owner, rx, 0);
         let (client, hub) = tokio::io::duplex(1 << 16);
+        let code = devices.mint_frontend_code(anna(), "reader").unwrap();
+        let joined = devices
+            .join_as(&code, "desk", wire::Role::Frontend)
+            .unwrap();
+        let replacement = HubFrontMsg::Unread {
+            cursor: Cursor { epoch: 1, seq: 0 },
+            revision: 1,
+            topics: vec![],
+        };
+        let (_sender, unread) = watch::channel(Arc::new(replacement.clone()));
         let mut link = Link {
             conn: 1,
             out: Out::Tcp(Box::new(hub)),
             liveness: Liveness::new(Some(Heartbeat::default())),
             tagged_limits: false,
             accepts_files: false,
+            unread: Some(unread),
             upload: None,
         };
         let (_up_tx, mut up) = mpsc::channel(4);
         let who = Who::Frontend {
-            id: "0a1b2c3d".into(),
+            id: joined.id,
             owner: anna(),
         };
         let mut changes = devices.subscribe();
@@ -1481,6 +1562,8 @@ mod tests {
             next(&mut lines).await,
             HubFrontMsg::Snapshot { .. }
         ));
+        // An unchanged watch value is still required after every resync.
+        assert_eq!(next(&mut lines).await, replacement);
         relay.abort();
         drop(tx);
     }
@@ -1556,6 +1639,7 @@ mod tests {
                     liveness: Liveness::new(Some(Heartbeat::default())),
                     tagged_limits,
                     accepts_files: false,
+                    unread: None,
                     upload: None,
                 },
             )
@@ -1632,6 +1716,7 @@ mod tests {
             liveness: Liveness::new(Some(Heartbeat::default())),
             tagged_limits: false,
             accepts_files: true,
+            unread: None,
             upload: None,
         };
         // The happy path: start, two chunks, one Action::File.
@@ -1868,6 +1953,7 @@ mod tests {
                 cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
                 uploads: Arc::default(),
                 heartbeat: Heartbeat::default(),
+                unread: None,
                 items: mpsc::channel(1).0,
                 actions: mpsc::channel(1).0,
                 watches: Watches::default(),
@@ -1943,6 +2029,7 @@ mod tests {
             cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
             uploads: Arc::default(),
             heartbeat: Heartbeat::default(),
+            unread: None,
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,
             watches: Watches::default(),
@@ -2092,6 +2179,7 @@ mod tests {
             liveness: Liveness::new(Some(Heartbeat::default())),
             tagged_limits: false,
             accepts_files: false,
+            unread: None,
             upload: None,
         };
         let sent = tokio::spawn(async move { link.snapshot(snapshot, &devices).await });
@@ -2171,6 +2259,7 @@ mod tests {
             liveness: Liveness::new(Some(Heartbeat::default())),
             tagged_limits: false,
             accepts_files: false,
+            unread: None,
             upload: None,
         };
         let (up, mut up_rx) = mpsc::channel(16);
@@ -2333,6 +2422,7 @@ mod tests {
             liveness: Liveness::new(Some(Heartbeat::default())),
             tagged_limits: false,
             accepts_files: false,
+            unread: None,
             upload: None,
         };
         let mut msg = HubFrontMsg::Unread {
@@ -2612,6 +2702,7 @@ mod tests {
             liveness: Liveness::new(Some(Heartbeat::default())),
             tagged_limits: false,
             accepts_files: false,
+            unread: None,
             upload: None,
         };
         let (up, mut up_rx) = mpsc::channel(16);

@@ -18,7 +18,8 @@ use front::*;
 #[tokio::test]
 async fn the_real_exchange_negotiates_the_files_capability() {
     let book = book("client-files-cap");
-    let hub = bare_hub(&book.devices, |_| {}).await;
+    // Exercise the real capability set, including opt-in services backed by Slots.
+    let hub = slots_hub(&book.devices, "client-files-cap").await;
     let saved = Saved::from_redeemed(
         Target::Tcp(TcpTarget {
             agent: hub.addr.to_string(),

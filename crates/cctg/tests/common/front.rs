@@ -131,13 +131,11 @@ impl Transport for Fake {
             return Err(ApiError::RetryAfter(Duration::from_secs(600)));
         }
         let id = 1000 + self.next_id.fetch_add(1, Ordering::SeqCst);
-        if matches!(op, Op::CreateTopic { .. }) {
-            self.created.fetch_add(1, Ordering::SeqCst);
-        }
+
         self.log.lock().unwrap().push((op.clone(), id));
         match op {
             Op::CreateTopic { name, .. } => Ok(Outcome::Topic(ForumTopic {
-                message_thread_id: THREAD,
+                message_thread_id: THREAD + self.created.fetch_add(1, Ordering::SeqCst) as i64,
                 name: name.clone(),
                 icon_custom_emoji_id: None,
             })),
@@ -220,6 +218,7 @@ pub fn front_of(devices: &Devices, fleet: mpsc::Sender<FleetAsk>, allowlist: All
         links: Arc::default(),
         cap: Arc::new(Semaphore::new(MAX_FRONT_LINKS)),
         heartbeat: Heartbeat::default(),
+        unread: None,
         items: mpsc::channel(1).0,
         actions: mpsc::channel(1).0,
         watches: Default::default(),
@@ -283,7 +282,10 @@ pub async fn bare_hub(devices: &Devices, change: impl FnOnce(&mut Front)) -> Hub
 
 /// A hub whose fleet is the real slots actor.
 pub async fn slots_hub(devices: &Devices, name: &str) -> Hub {
-    let state = Dir::new(&format!("{name}-state"));
+    slots_hub_in(devices, Dir::new(&format!("{name}-state")), owners()).await
+}
+
+pub async fn slots_hub_in(devices: &Devices, state: Dir, allowlist: Allowlist) -> Hub {
     let fake = Arc::new(Fake::default());
     let bucket = BucketConfig {
         capacity: 1000,
@@ -296,6 +298,8 @@ pub async fn slots_hub(devices: &Devices, name: &str) -> Hub {
     let registry = store.load(GroupChat::of(GROUP_ID)).unwrap();
     let options = Options {
         grace: Duration::ZERO,
+        devices: Some(devices.clone()),
+        allowlist: allowlist.clone(),
         stream_every: Duration::from_millis(50),
         stream_retry: Duration::from_millis(200),
         ..Options::default()
@@ -306,12 +310,14 @@ pub async fn slots_hub(devices: &Devices, name: &str) -> Hub {
     let (items, watches) = (slots.item_asks(), slots.watches());
     let (live, counters) = (slots.live_pages(), slots.item_counters());
     let actions = slots.action_asks();
+    let unread = slots.unread_asks();
     let questions = slots.question_asks();
     let (agents_tx, agents_rx) = mpsc::channel(64);
     let (hooks, hooks_rx) = mpsc::channel(64);
     let (control, control_rx) = mpsc::unbounded_channel::<Control>();
     let actor = tokio::spawn(slots.run(agents_rx, hooks_rx, control_rx));
-    let mut front = front_of(devices, fleet, owners());
+    let mut front = front_of(devices, fleet, allowlist);
+    front.unread = Some(unread);
     front.links = links;
     front.items = items;
     front.watches = watches;

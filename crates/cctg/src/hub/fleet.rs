@@ -68,6 +68,15 @@ static EMPTY: Projection = Projection {
 };
 
 impl Projection {
+    /// Visible current sessions only; child views are never separate topics.
+    pub(super) fn roots_for(&self, viewer: Viewer) -> impl Iterator<Item = &str> {
+        self.slots.values().filter_map(move |slot| {
+            let id = slot.current_session.as_deref()?;
+            (sees(viewer, Some(slot.slot)) && self.sessions.get(id)?.slot == slot.slot)
+                .then_some(id)
+        })
+    }
+
     /// What `viewer` sees of it, as of `cursor`.
     pub fn snapshot_for(&self, viewer: Viewer, cursor: Cursor) -> Snapshot {
         Snapshot {

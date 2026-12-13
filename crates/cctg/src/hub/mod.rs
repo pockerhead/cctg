@@ -584,6 +584,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         heartbeat: crate::wire::Heartbeat::default(),
         // TASK-102: transcript reads and watches.
         items: slots.item_asks(),
+        unread: Some(slots.unread_asks()),
         watches: slots.watches(),
         live: slots.live_pages(),
         counters: slots.item_counters(),
