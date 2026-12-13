@@ -1,5 +1,8 @@
 //! `cctg hub`: Telegram side of the bridge.
 
+// Internal admission API; the ingress and Slots consumers follow in A.5.
+#[allow(dead_code)]
+mod answers;
 pub mod api;
 mod bootstrap;
 pub mod buffer;
