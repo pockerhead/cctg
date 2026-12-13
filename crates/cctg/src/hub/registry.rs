@@ -753,6 +753,9 @@ pub struct Registry {
     pub slots: Vec<Slot>,
     #[serde(default)]
     pub sessions: BTreeMap<String, SessionEntry>,
+    /// Personal indexes for owners who negotiated unread counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) readers: Vec<super::unread::ReaderState>,
     #[serde(default)]
     pub subagents: BTreeMap<String, SubagentEntry>,
     /// `"<host>/<claude pid>"` -> session id; filled on SessionStart, cleared
@@ -895,6 +898,7 @@ impl Default for Registry {
             seq: 0,
             slots: Vec::new(),
             sessions: BTreeMap::new(),
+            readers: Vec::new(),
             subagents: BTreeMap::new(),
             pids: BTreeMap::new(),
             recent_clears: BTreeMap::new(),
@@ -1547,6 +1551,7 @@ impl Registry {
         let entry = self.sessions.get_mut(session).expect("current session");
         entry.slot = Some(to);
         entry.deferred_slot_heal = false;
+        self.bind_unread(session, to, false);
         self.dirty = true;
         true
     }
@@ -1581,6 +1586,7 @@ impl Registry {
                 continue;
             }
             entry.slot = Some(SlotId(*keep));
+            self.bind_unread(&session, SlotId(*keep), false);
             for &index in rest {
                 self.release_split(index);
                 released += 1;
@@ -1728,6 +1734,10 @@ impl Registry {
                 .and_then(|parent| self.sessions.get(parent))
                 .and_then(|entry| entry.slot),
         };
+        // A replayed startup or a promotion can already have a history, even
+        // without a stream or an unread index for this owner.
+        let new_file =
+            matches!(source, Some("startup" | "clear")) && !self.sessions.contains_key(session);
         let seen = self.touch();
         let entry = self
             .sessions
@@ -1800,7 +1810,9 @@ impl Registry {
         self.prune();
         match kind {
             SessionKind::TopLevel => {
-                SlotOrParent::Own(slot.expect("top-level sessions get a slot"))
+                let id = slot.expect("top-level sessions get a slot");
+                self.bind_unread(session, id, new_file);
+                SlotOrParent::Own(id)
             }
             SessionKind::Nested { .. } => SlotOrParent::Parent(slot),
         }
@@ -2469,6 +2481,9 @@ impl Registry {
             .map(|(_, id)| id)
             .collect();
         self.sessions.retain(|id, _| !gone.contains(id));
+        for reader in &mut self.readers {
+            reader.prune(&gone);
+        }
         self.subagents
             .retain(|_, agent| !gone.contains(&agent.parent_session));
         self.pids.retain(|_, session| !gone.contains(session));
@@ -2569,6 +2584,9 @@ impl Registry {
         let slot = &mut self.slots[id.0];
         slot.views = vec![view];
         slot.archived = false;
+        if let Some(session) = slot.current_session.clone() {
+            self.bind_unread(&session, id, false);
+        }
         self.dirty = true;
         self.settle_version();
         Some(id)
@@ -3058,6 +3076,7 @@ impl RegistryStore {
                 .any(|topic| bad_slot(Some(topic.slot)))
             || duplicate_slot
             || duplicate_group
+            || !registry.valid_readers()
         {
             return Err(LoadError::Invalid);
         }
@@ -5452,7 +5471,10 @@ mod tests {
     #[test]
     fn old_ended_sessions_are_pruned_but_current_ones_stay() {
         let mut registry = Registry::default();
+        let reader = PrivateChat::of_user(7);
+        registry.register_reader(reader);
         registry.apply_hook(&start(A, CWD, Some(1), None));
+        assert!(registry.unread_stamp(reader, A).is_some());
         registry.apply_hook(&end(A));
         for i in 0..MAX_SESSIONS + 5 {
             let session = format!("s{i:05}");
@@ -5463,6 +5485,8 @@ mod tests {
         let current = registry.slots[0].current_session.clone().unwrap();
         assert!(registry.sessions.contains_key(&current));
         assert!(!registry.sessions.contains_key(A));
+        assert!(registry.unread_stamp(reader, &current).is_some());
+        assert!(registry.valid_readers(), "no orphaned unread indexes");
     }
 
     #[test]

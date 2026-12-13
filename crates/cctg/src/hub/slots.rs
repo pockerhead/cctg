@@ -2658,6 +2658,7 @@ impl Slots {
             .collect();
         registry.lose_blocks(&ended);
         registry.private = options.owners.is_some();
+        registry.retain_readers(|owner| options.allowlist.is_owner(owner.expose()));
         // TASK-081: a member who became an owner, and a repeated one, go.
         let mut seen = HashSet::new();
         registry.retain_members(|member| {
@@ -44874,6 +44875,42 @@ again"
         slots.on_control(press_by(owner_chat(), 1203, &format!("menu:pa:{token}")));
         let _ = all_work(&mut work);
         assert!(slots.options.allowlist.contains(GUEST));
+    }
+
+    #[tokio::test]
+    async fn unread_shutdown_saves_initial_zero_and_removes_former_owners() {
+        let dir = TempDir::new("slots-unread");
+        let store = RegistryStore::open(dir.path()).unwrap();
+        let mut registry = store.load(GroupChat::UNIT).unwrap();
+        registry.register_reader(owner_chat());
+        registry.register_reader(member_chat());
+        store.save(&RegistryStore::encode(&registry)).unwrap();
+        let (scheduler, outbox) = Scheduler::new(Arc::new(Fake::default()), FAST);
+        let runner = tokio::spawn(scheduler.run());
+        let slots = Slots::new(
+            store.load(GroupChat::UNIT).unwrap(),
+            store.clone(),
+            outbox,
+            people_options(),
+        );
+        assert!(slots.registry.dirty);
+        assert_eq!(
+            slots.registry.unread_owners().collect::<Vec<_>>(),
+            [owner_chat()]
+        );
+        let (_agents, agents_rx) = mpsc::channel(1);
+        let (hooks, hooks_rx) = mpsc::channel(1);
+        let (control, control_rx) = mpsc::unbounded_channel();
+        hooks.try_send(start(A, 1)).unwrap();
+        control.send(Control::Stop).unwrap();
+        slots.run(agents_rx, hooks_rx, control_rx).await;
+        runner.await.unwrap();
+
+        let mut back = store.load(GroupChat::UNIT).unwrap();
+        assert_eq!(back.unread_owners().collect::<Vec<_>>(), [owner_chat()]);
+        back.register_reader(owner_chat());
+        assert_eq!(back.unread_stamp(owner_chat(), A).unwrap().next, Some(0));
+        assert!(back.unread_stamp(member_chat(), A).is_none());
     }
 
     /// TASK-081: at start the saved members count; one who is an owner now

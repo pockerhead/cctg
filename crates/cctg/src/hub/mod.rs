@@ -33,6 +33,7 @@ pub mod stream;
 pub mod subagents;
 #[cfg(test)]
 pub(crate) mod testdir;
+pub mod unread;
 pub mod updates;
 pub mod voice;
 
