@@ -16,10 +16,20 @@ const BLOCK: usize = 65_535;
 /// The QR code of `text` as a PNG; `None` when the text does not fit a QR
 /// code.
 pub fn png(text: &str) -> Option<Vec<u8>> {
+    bounded_png(text, |_| true)
+}
+
+/// Reserve the scanlines, zlib buffer and complete PNG before allocating
+/// any of them. The symbol is bounded by the maximum QR version.
+pub(super) fn bounded_png(text: &str, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<u8>> {
     let code = QrCode::encode_text(text, QrCodeEcc::Medium).ok()?;
     let modules = usize::try_from(code.size()).ok()?;
     let side = (modules + 2 * QUIET) * SCALE;
-    let mut raw = Vec::with_capacity(side * (side + 1));
+    let size = side * (side + 1);
+    if !reserve(3 * size + (128 << 10)) {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(size);
     for y in 0..side {
         raw.push(0); // filter: none
         let module_y = (y / SCALE) as i32 - QUIET as i32;
@@ -40,7 +50,8 @@ pub fn png(text: &str) -> Option<Vec<u8>> {
     // Bit depth 8, grayscale, deflate, no filter set, no interlace.
     header.extend_from_slice(&[8, 0, 0, 0, 0]);
 
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / BLOCK * 5 + 128);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     chunk(&mut out, b"IHDR", &header);
     chunk(&mut out, b"IDAT", &zlib_stored(&raw));
     chunk(&mut out, b"IEND", &[]);

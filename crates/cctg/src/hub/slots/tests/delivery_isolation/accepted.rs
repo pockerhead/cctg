@@ -11,6 +11,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+mod heap;
+
 struct Running {
     pool: answers::pool::Pool,
     probe: Arc<DispatchProbe>,

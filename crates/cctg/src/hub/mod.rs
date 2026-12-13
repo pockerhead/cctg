@@ -17,6 +17,7 @@ mod flood;
 pub mod front;
 pub mod frontws;
 pub mod groups;
+mod handoff;
 pub mod ingress;
 pub mod items;
 pub mod mention;
@@ -102,8 +103,8 @@ pub fn check_topic_rights(member: &ChatMember) -> Result<(), RightsError> {
 /// the allowlist); group membership changes and `/connect` go to the slot
 /// actor.
 fn route_inbound<'a>(
-    commands: &'a mpsc::UnboundedSender<Inbound>,
-    roster: &'a mpsc::UnboundedSender<roster::Input>,
+    commands: &'a impl handoff::Sink<Inbound>,
+    roster: &'a impl handoff::Sink<roster::Input>,
     control: &'a mpsc::UnboundedSender<Control>,
     bot_id: i64,
     default_group: GroupChat,
@@ -112,7 +113,7 @@ fn route_inbound<'a>(
     move |routed| match routed {
         Routed::Input(input) if input.control_text().is_some() && commands::is_command(&input) => {
             if commands.send(input).is_err() {
-                warn!("command worker stopped; command dropped");
+                warn!("command worker full or stopped; command dropped");
             }
         }
         Routed::Input(input)
@@ -121,12 +122,12 @@ fn route_inbound<'a>(
                 && roster::is_command(&input) =>
         {
             if roster.send(roster::Input::Command(input)).is_err() {
-                warn!("device list worker stopped; command dropped");
+                warn!("device list worker full or stopped; command dropped");
             }
         }
         Routed::Callback(input) if roster::is_callback(&input) => {
             if roster.send(roster::Input::Press(input)).is_err() {
-                warn!("device list worker stopped; button press dropped");
+                warn!("device list worker full or stopped; button press dropped");
             }
         }
         Routed::Input(input) => {
@@ -483,7 +484,14 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     // While verification is pending keep the persisted private views
     // usable locally. No new fallback or topic until the actor has getMe.
     let private = identity.as_ref().is_none_or(|id| id.me.has_topics_enabled);
-    let outbox = Outbox::per_chat(api.clone(), group_limits, private_limits);
+    let state_dir = config.state_dir.clone();
+    let bot = api.gate.bot_key();
+    let answers = tokio::task::spawn_blocking(move || answers::Store::open(&state_dir, bot))
+        .await
+        .context("answer store worker stopped")?
+        .map_err(|_| anyhow::anyhow!("cannot open pending answer store"))?;
+    let mut outbox = Outbox::per_chat(api.clone(), group_limits, private_limits);
+    outbox.pool = answers.pool();
     let owners = config
         .allowlist
         .first()
@@ -498,7 +506,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     let groups = groups::KnownGroups::default();
     // Before the actor: the menu's «➕ Добавить устройство» asks the roster
     // worker too (TASK-074).
-    let (roster_tx, roster_rx) = mpsc::unbounded_channel();
+    let (roster_tx, roster_rx) = handoff::channel(outbox.pool.clone());
     let options = slots::Options {
         icons,
         can_delete,
@@ -523,12 +531,6 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         floods: Some(api.floods()),
         ..slots::Options::default()
     };
-    let state_dir = config.state_dir.clone();
-    let bot = api.gate.bot_key();
-    let answers = tokio::task::spawn_blocking(move || answers::Store::open(&state_dir, bot))
-        .await
-        .context("answer store worker stopped")?
-        .map_err(|_| anyhow::anyhow!("cannot open pending answer store"))?;
     let mut slots = Slots::new(registry, registry_store, outbox.clone(), options);
     let answer_pool = slots.stop_admission(answers);
     let permission_asks = slots.permission_asks();
@@ -578,7 +580,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         slots.look_up_groups(Arc::new(groups::BotLookup::new(api.clone(), id.me.id)));
     }
     let (control_tx, control_rx) = mpsc::unbounded_channel();
-    let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+    let (commands_tx, commands_rx) = handoff::channel(outbox.pool.clone());
     let (agents_tx, agents_rx) = mpsc::channel(256);
     let (hooks_tx, hooks_rx) = mpsc::channel(256);
     tokio::spawn(ingress::serve_reply_agents(
@@ -640,13 +642,13 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
                 "the bot has no topics in private chats (Threaded Mode in @BotFather); sessions show in the group only"
             );
         }
-        tokio::spawn(commands::serve(
+        tokio::spawn(commands::serve_queued(
             commands_rx,
             outbox.clone(),
             Arc::new(commands::Asks(transcript_asks, Some(control_tx.clone()))),
             me.username.clone(),
         ));
-        tokio::spawn(roster::serve(
+        tokio::spawn(roster::serve_queued(
             roster_rx,
             outbox,
             devices.clone(),

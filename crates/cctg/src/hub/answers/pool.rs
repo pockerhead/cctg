@@ -10,6 +10,7 @@ use tokio::sync::watch;
 // 8 MiB total: 2 multipart, 1 writer body, 1 index + codec, 4 shared.
 // A writer can have one temporary message; keep its slot out of the pool.
 pub const SHARED_BYTES: usize = 4 << 20;
+const BACKGROUND_CHAT_BYTES: usize = 1 << 20;
 const SLOTS: usize = MAX_QUEUED_MESSAGES - 1;
 const OVERHEAD: usize = 1024; // lease, admission key, waiter/channel, bookkeeping
 
@@ -24,6 +25,8 @@ pub enum Lane {
 #[derive(Default)]
 struct Usage {
     count: usize,
+    #[cfg(test)]
+    peak: (usize, usize),
     bytes: usize,
     background: HashMap<Chat, (usize, usize)>,
     joining: HashMap<Key, Joining>,
@@ -42,11 +45,68 @@ pub struct Pool(Arc<Mutex<Usage>>);
 pub struct Lease {
     pool: Pool,
     bytes: usize,
+    slots: usize,
     lane: Lane,
     volatile: bool,
 }
 
+impl std::fmt::Debug for Pool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pool")
+    }
+}
+
+/// Shared by the producer, its scheduler permit (including fallback parts)
+/// and the owner of the terminal event. No early refund on task cancellation.
+#[derive(Clone)]
+pub struct Ticket(Arc<Mutex<Lease>>);
+
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ticket")
+    }
+}
+
+impl Ticket {
+    pub fn new(lease: Lease) -> Self {
+        Self(Arc::new(Mutex::new(lease)))
+    }
+
+    /// Distinguish an intrinsically oversized command from temporary
+    /// contention for a chat's share. Include the old buffer during growth.
+    pub fn fits_command(bytes: usize) -> bool {
+        bytes <= BACKGROUND_CHAT_BYTES - OVERHEAD
+    }
+
+    /// Grow before allocating, shrink only after releasing the old buffer.
+    pub fn resize(&self, bytes: usize) -> Result<(), Error> {
+        let mut lease = self.0.lock().expect("ticket");
+        let bytes = bytes
+            .checked_add(OVERHEAD * lease.slots)
+            .ok_or(Error::Full)?;
+        let mut usage = lease.pool.0.lock().expect("answer quota");
+        if bytes > lease.bytes {
+            usage.add(lease.lane, 0, bytes - lease.bytes)?;
+        } else {
+            usage.remove(lease.lane, 0, lease.bytes - bytes);
+        }
+        drop(usage);
+        lease.bytes = bytes;
+        Ok(())
+    }
+}
+
 impl Pool {
+    #[cfg(test)]
+    pub fn peak(&self) -> (usize, usize) {
+        self.0.lock().expect("answer quota").peak
+    }
+
+    pub fn ticket(&self, lane: Lane, slots: usize, bytes: usize) -> Result<Ticket, Error> {
+        let mut usage = self.0.lock().expect("answer quota");
+        self.reserve(&mut usage, lane, slots, bytes)
+            .map(Ticket::new)
+    }
     pub fn usage(&self) -> (usize, usize) {
         let usage = self.0.lock().expect("answer quota");
         (usage.count, usage.bytes)
@@ -60,8 +120,34 @@ impl Pool {
     }
 
     fn charge_locked(&self, usage: &mut Usage, lane: Lane, bytes: usize) -> Result<Lease, Error> {
-        let bytes = bytes.checked_add(OVERHEAD).ok_or(Error::Full)?;
-        let (slots, ceiling) = match lane {
+        self.reserve(usage, lane, 1, bytes)
+    }
+
+    fn reserve(
+        &self,
+        usage: &mut Usage,
+        lane: Lane,
+        slots: usize,
+        bytes: usize,
+    ) -> Result<Lease, Error> {
+        if !(1..=SLOTS).contains(&slots) {
+            return Err(Error::Full);
+        }
+        let bytes = bytes.checked_add(OVERHEAD * slots).ok_or(Error::Full)?;
+        usage.add(lane, slots, bytes)?;
+        Ok(Lease {
+            pool: self.clone(),
+            bytes,
+            slots,
+            lane,
+            volatile: false,
+        })
+    }
+}
+
+impl Usage {
+    fn add(&mut self, lane: Lane, slots: usize, bytes: usize) -> Result<(), Error> {
+        let (limit, ceiling) = match lane {
             Lane::Background(_) => (SLOTS - 48, 1536 << 10),
             Lane::Admission => (
                 SLOTS - 16,
@@ -70,26 +156,41 @@ impl Pool {
             Lane::Delivery(_) => (SLOTS - 8, SHARED_BYTES - (128 << 10)),
             Lane::Interactive(_) => (SLOTS, SHARED_BYTES),
         };
-        if usage.count >= slots || bytes > ceiling.saturating_sub(usage.bytes) {
+        if self.count + slots > limit || bytes > ceiling.saturating_sub(self.bytes) {
             return Err(Error::Full);
         }
         if let Lane::Background(chat) = lane {
-            let (n, used) = usage.background.get(&chat).copied().unwrap_or_default();
-            if n >= MAX_QUEUED_MESSAGES / 2 || used + bytes > 1 << 20 {
+            let (n, used) = self.background.get(&chat).copied().unwrap_or_default();
+            if n + slots > MAX_QUEUED_MESSAGES / 2 || used + bytes > BACKGROUND_CHAT_BYTES {
                 return Err(Error::Full);
             }
-            usage.background.insert(chat, (n + 1, used + bytes));
+            self.background.insert(chat, (n + slots, used + bytes));
         }
-        usage.count += 1;
-        usage.bytes += bytes;
-        Ok(Lease {
-            pool: self.clone(),
-            bytes,
-            lane,
-            volatile: false,
-        })
+        self.count += slots;
+        self.bytes += bytes;
+        #[cfg(test)]
+        {
+            self.peak.0 = self.peak.0.max(self.count);
+            self.peak.1 = self.peak.1.max(self.bytes);
+        }
+        Ok(())
     }
 
+    fn remove(&mut self, lane: Lane, slots: usize, bytes: usize) {
+        self.count -= slots;
+        self.bytes -= bytes;
+        if let Lane::Background(chat) = lane {
+            let item = self.background.get_mut(&chat).expect("leased");
+            item.0 -= slots;
+            item.1 -= bytes;
+            if item.0 == 0 {
+                self.background.remove(&chat);
+            }
+        }
+    }
+}
+
+impl Pool {
     /// Called before transferring the body. Concurrent duplicates consume
     /// bounded waiter slots but never allocate another body at this boundary.
     pub fn begin(
@@ -192,16 +293,7 @@ impl Drop for Lease {
             usage.volatile.0 -= 1;
             usage.volatile.1 -= self.bytes;
         }
-        usage.count -= 1;
-        usage.bytes -= self.bytes;
-        if let Lane::Background(chat) = self.lane {
-            let (n, bytes) = usage.background.get_mut(&chat).expect("leased");
-            *n -= 1;
-            *bytes -= self.bytes;
-            if *n == 0 {
-                usage.background.remove(&chat);
-            }
-        }
+        usage.remove(self.lane, self.slots, self.bytes);
     }
 }
 

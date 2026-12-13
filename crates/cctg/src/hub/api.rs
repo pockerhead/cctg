@@ -331,7 +331,7 @@ pub struct Document {
 // 1024-character captions (<= 60 KiB JSON-escaped), ten 1 KiB names and
 // small fixed fields, with room for JSON growth, headers and transport
 // staging. The source files have their own reservation in Slots.
-const MULTIPART_BYTES: usize = 2 << 20;
+pub(super) const MULTIPART_BYTES: usize = 2 << 20;
 const FORM_BYTES: usize = 512 << 10;
 const FILE_FRAME: usize = 16 << 10;
 static FORMS: tokio::sync::Semaphore =

@@ -1,6 +1,6 @@
 //! One blocking writer for admission and per-destination transitions. The
 //! actor owns routing and ordering, never a second copy of the input text.
-mod parts;
+pub(super) mod parts;
 use super::*;
 use crate::hub::answers::{
     self, Ack, Binding, Key, Part, Store, Target,
@@ -75,7 +75,7 @@ fn writer(mut store: Store, mut rx: mpsc::Receiver<Write>, done: mpsc::Unbounded
 }
 
 pub(super) struct Stops {
-    pool: Pool,
+    pub(super) pool: Pool,
     writes: mpsc::Sender<Write>,
     pub(super) worker: JoinHandle<()>,
     copies: VecDeque<Copy>,
@@ -87,6 +87,7 @@ pub(super) struct Stops {
 impl Slots {
     pub(in crate::hub) fn stop_admission(&mut self, store: Store) -> Pool {
         let pool = store.pool();
+        self.mirror.pool = Some(pool.clone());
         let (writes, rx) = mpsc::channel(MAX_QUEUED_MESSAGES);
         let done = self.done_tx.clone();
         let worker = tokio::task::spawn_blocking(move || writer(store, rx, done));
@@ -355,9 +356,18 @@ impl Slots {
             place,
             key,
         });
+        // Keep the masks, origin/stream holds and barriers charged until the
+        // last copy retires, including waits behind a previous answer.
+        let Ok(metadata) = stops.pool.ticket(
+            crate::hub::answers::pool::Lane::Admission,
+            1,
+            targets.len() * 1536,
+        ) else {
+            return;
+        };
         let copies: Vec<_> = targets
             .iter()
-            .map(|&target| Copy::held(key, target, binding.slot, &session_name))
+            .map(|&target| Copy::held(key, target, binding.slot, &session_name, metadata.clone()))
             .collect();
         if stops
             .writes

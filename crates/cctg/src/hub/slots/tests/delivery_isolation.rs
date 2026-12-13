@@ -101,8 +101,12 @@ impl Bench {
     // No periodic pump in this harness. Advance past scheduler debounce on
     // paused time and feed back every actual completion, including edits.
     async fn settle(&mut self) {
+        self.settle_for(Duration::from_secs(5)).await;
+    }
+
+    async fn settle_for(&mut self, quiet: Duration) {
         let mut rx = self.slots.done_rx.take().unwrap();
-        while let Ok(done) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+        while let Ok(done) = tokio::time::timeout(quiet, rx.recv()).await {
             let done = done.expect("dispatch stopped");
             match event_of(&done) {
                 Done::Posted {
@@ -122,6 +126,168 @@ impl Bench {
         }
         self.slots.done_rx = Some(rx);
     }
+}
+
+#[tokio::test]
+async fn large_charged_command_is_exact_or_explicitly_refused_before_delivery() {
+    use crate::hub::{
+        answers::pool::Lane,
+        handoff::{Sink, channel},
+    };
+    use crate::reads::PIECE;
+    let dir = TempDir::new("charged-transcript");
+    let mut b = Bench::new(&dir, private_owner());
+    let mut reader = connect_reader(&mut b.slots, 8, A);
+    let outbox = Outbox::per_chat(b.transport.clone(), FAST.into(), FAST.into());
+    let pool = outbox.pool.clone();
+    for (parts, busy) in [(4, false), (9, false), (4, true), (4, false)] {
+        let held = busy.then(|| {
+            pool.charge(Lane::Background(Chat::GROUP), 640 << 10)
+                .unwrap()
+        });
+        let (tx, rx) = channel(pool.clone());
+        let (asks, mut requests) = mpsc::channel(1);
+        let worker = tokio::spawn(commands::serve_queued(
+            rx,
+            outbox.clone(),
+            Arc::new(commands::Asks(asks, None)),
+            None,
+        ));
+        let Control::Message(command) = say(Some(100), 1, Some("/full")) else {
+            panic!()
+        };
+        tx.send(command).unwrap();
+        drop(tx);
+        b.slots.on_transcript_ask(requests.recv().await.unwrap());
+        let Ok(HubMsg::SessionRead {
+            read_id,
+            ask: SessionAsk::Render { .. },
+            ..
+        }) = reader.try_recv()
+        else {
+            panic!("expected render")
+        };
+        for i in 0..parts {
+            b.slots.on_session_answer(
+                8,
+                read_id,
+                SessionAnswer::Text {
+                    text: char::from(b'a' + i).to_string().repeat(PIECE),
+                    more: i + 1 < parts,
+                },
+            );
+        }
+        worker.await.unwrap();
+        drop(held);
+        let ops = std::mem::take(&mut *b.transport.fake.ops.lock().unwrap());
+        assert_eq!(ops.len(), 1, "no partial output");
+        assert_eq!(ops[0].posts(), Some(group_topic()));
+        match &ops[0] {
+            Op::SendDocument { document, .. } if !busy && parts == 4 => {
+                assert_eq!(document.bytes.len(), 4 * PIECE);
+                for (i, chunk) in document.bytes.chunks(PIECE).enumerate() {
+                    assert!(chunk.iter().all(|c| *c == b'a' + i as u8));
+                }
+            }
+            Op::Send { text, .. } if busy => {
+                assert!(text.contains("очеред"), "not a source size error")
+            }
+            Op::Send { text, .. } if parts == 9 => assert!(text.contains("слишком большой")),
+            _ => panic!("unexpected delivery"),
+        }
+        assert!(b.slots.reads.is_empty());
+        assert_eq!(pool.usage(), (0, 0));
+    }
+}
+
+// The dedicated blocking Store writer prevents paused-time auto-advance.
+#[tokio::test]
+async fn shared_high_water_includes_actor_barriers_workers_and_undrained_done() {
+    use crate::hub::{
+        answers::{
+            Store,
+            pool::{Lane, SHARED_BYTES},
+        },
+        flood::BotKey,
+        handoff::{Sink, channel},
+    };
+    let dir = TempDir::new("delivery-shared");
+    let mut b = Bench::new(&dir, private_owner());
+    let pool = b
+        .slots
+        .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    let (commands, requests) = channel(pool.clone());
+    let (roster, inputs) = channel(pool.clone());
+    let Control::Message(mut command) = say(Some(100), 1, Some("/brief")) else {
+        panic!()
+    };
+    command.chat = group_b();
+    commands.send(command).unwrap();
+    roster
+        .send(roster::Input::Join(PrivateChat::of_user(7)))
+        .unwrap();
+    let staging = pool.charge(Lane::Admission, 32 << 10).unwrap();
+    assert_eq!(pool.usage().0, 3);
+    let place = Place::topic(private_owner(), 701);
+    assert!(
+        b.slots
+            .send_as(true, vec![message_op(place, "first".into())])
+    );
+    b.settle_for(Duration::from_millis(150)).await;
+    b.slots.dispatch.barrier(place, Some(0));
+    for i in 0..MAX_QUEUED_MESSAGES {
+        if !b
+            .slots
+            .send_as(true, vec![message_op(place, format!("queued {i}"))])
+        {
+            break;
+        }
+    }
+    let held = pool.usage();
+    assert!(held.0 > 100 && held.0 < MAX_QUEUED_MESSAGES);
+    assert_eq!(b.slots.queued_for(Some(place.chat)), held.0 - 3);
+    assert!(
+        b.slots
+            .send_as(true, vec![message_op(group_topic(), "healthy".into())])
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(b.sends("healthy"), [group_topic()]);
+    assert_eq!(pool.usage().0, held.0 + 1, "Done is not yet consumed");
+    b.settle_for(Duration::from_millis(150)).await;
+    assert_eq!(held, pool.usage());
+    let _agent = connect_typing(&mut b.slots, 1);
+    b.slots.on_agent(permission(1, "abcde", "test"));
+    b.slots.send_prompts();
+    b.settle_for(Duration::from_millis(150)).await;
+    assert!(b.calls().iter().any(|op| op.posts() == Some(group_topic())
+        && matches!(
+            op,
+            Op::Send {
+                permission: true,
+                ..
+            }
+        )));
+    let peak = pool.peak();
+    assert!(peak.0 < MAX_QUEUED_MESSAGES && peak.1 <= SHARED_BYTES);
+    b.slots.dispatch.cancel(place.chat, Some(place));
+    b.settle_for(Duration::from_millis(150)).await;
+    assert_eq!(
+        b.slots.queued_for(Some(place.chat)),
+        1,
+        "only HTTP still held"
+    );
+    b.slots.dispatch.barrier(place, None);
+    drop((requests, inputs, staging));
+    b.transport.release.notify_one();
+    b.settle_for(Duration::from_millis(150)).await;
+    assert_eq!(pool.usage(), (0, 0));
+    assert!(
+        !b.calls()
+            .iter()
+            .any(|op| matches!(op,Op::Send{text,..} if text.starts_with("queued ")))
+    );
+    let worker = b.slots.stops.take().unwrap().worker;
+    worker.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

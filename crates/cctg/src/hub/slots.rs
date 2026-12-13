@@ -402,6 +402,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
+use super::handoff::Sink;
 use cctg_front::proto::{ActionOutcome, QuestionReply, ReadError, RefusalKind};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -823,7 +824,7 @@ pub struct Options {
     pub devices: Option<Devices>,
     /// The roster worker (TASK-074): «➕ Добавить устройство» asks it for a
     /// `/join` line; `None`: the button says to use `/join`.
-    pub roster: Option<mpsc::UnboundedSender<roster::Input>>,
+    pub roster: Option<super::handoff::Sender<roster::Input>>,
     /// The 429 count of the Bot API client, for the hub tab (TASK-074);
     /// `None`: it shows 0.
     pub floods: Option<Floods>,
@@ -1986,6 +1987,13 @@ impl Work {
     }
 }
 
+/// Frozen addresses only. The source operation is borrowed until each
+/// destination has secured its own credit, even for an immediate edit.
+enum TwinTarget {
+    New(Place, Link),
+    Existing(MessageKey),
+}
+
 /// A call for a mirror topic (TASK-063).
 struct TwinCall {
     priority: Priority,
@@ -2049,6 +2057,7 @@ enum Again {
 /// into the same chat's new topic when it was deleted (`gone`), else (403)
 /// into the slot's primary topic.
 struct LostMessage {
+    ticket: Option<super::answers::pool::Ticket>,
     slot: SlotId,
     chat: Chat,
     gone: bool,
@@ -2061,6 +2070,7 @@ const MAX_LOST_MESSAGES: usize = 64;
 /// A turn answer or reply of a slot's new session held back until the
 /// slot's separator is out (TASK-024, [`Slots::behind_drain`]).
 struct AfterSeparator {
+    ticket: Option<super::answers::pool::Ticket>,
     slot: SlotId,
     session: String,
     text: String,
@@ -4895,6 +4905,33 @@ impl Slots {
         let Some(pending) = self.reads.get_mut(&read_id) else {
             return;
         };
+        if let (Purpose::Command { ask, text, .. }, SessionAnswer::Text { text: piece, .. }) =
+            (&mut pending.purpose, &answer)
+            && let Some(ticket) = &ask.ticket
+        {
+            let needed = text.len() + piece.len();
+            // Charge the old and new allocations across reallocation. Large
+            // transcripts go straight into an immutable document after assembly.
+            let workspace = 8192 + text.capacity() + needed;
+            if ask.answer.is_closed() {
+                self.reads.remove(&read_id);
+                return;
+            }
+            if needed > MAX_READ_TEXT || ticket.resize(workspace).is_err() {
+                let why = if needed > MAX_READ_TEXT
+                    || !super::answers::pool::Ticket::fits_command(workspace)
+                {
+                    Unavailable::TooLarge
+                } else {
+                    Unavailable::Busy
+                };
+                if let Some(pending) = self.reads.remove(&read_id) {
+                    self.read_failed(pending.purpose, why);
+                }
+                return;
+            }
+            text.reserve_exact(piece.len());
+        }
         if let (
             Purpose::Command { text, .. }
             | Purpose::Body { text, .. }
@@ -8566,8 +8603,24 @@ impl Slots {
             kind = kind.name(),
             "waits behind the separator of its slot"
         );
+        let ticket = if let Some(stops) = &self.stops
+            && parts != 0
+        {
+            let Ok(ticket) = stops.pool.ticket(
+                super::answers::pool::Lane::Background(place.chat),
+                parts,
+                text.len() + session.len(),
+            ) else {
+                warn!("separator backlog full");
+                return;
+            };
+            Some(ticket)
+        } else {
+            None
+        };
         self.count_queued(Some(place.chat), parts);
         self.after_separator.push(AfterSeparator {
+            ticket,
             slot,
             session: session.to_owned(),
             text: text.to_owned(),
@@ -8593,6 +8646,7 @@ impl Slots {
                 self.after_separator.push(held);
                 continue;
             }
+            drop(held.ticket);
             self.uncount_queued(Some(held.chat), held.parts);
             if !current {
                 if let Some(key) = held.kind.stop() {
@@ -10404,7 +10458,19 @@ impl Slots {
     }
 
     /// Keeps a lost reply, notice or echo to send again (TASK-063).
-    fn keep_lost(&mut self, lost: LostMessage) {
+    fn keep_lost(&mut self, mut lost: LostMessage) {
+        if let Some(stops) = &self.stops {
+            let (n, bytes) = super::handoff::weight(&lost.op, false);
+            let Ok(ticket) =
+                stops
+                    .pool
+                    .ticket(super::answers::pool::Lane::Background(lost.chat), n, bytes)
+            else {
+                warn!("lost message backlog full");
+                return;
+            };
+            lost.ticket = Some(ticket);
+        }
         if self.lost_messages.len() >= MAX_LOST_MESSAGES {
             self.lost_messages.pop_front();
             warn!("too many messages lost in private chats wait; the oldest is dropped");
@@ -10437,6 +10503,7 @@ impl Slots {
         let nowhere = Place::new(self.registry.default_chat(), None);
         for op in text_ops(nowhere, session, text, kind, true) {
             self.keep_lost(LostMessage {
+                ticket: None,
                 slot,
                 chat: nowhere.chat,
                 gone: false,
@@ -10469,6 +10536,7 @@ impl Slots {
                 self.lost_messages.push_back(lost);
                 continue;
             };
+            drop(lost.ticket);
             let mut op = lost.op;
             if let Op::Send {
                 chat, thread_id, ..
@@ -13858,7 +13926,7 @@ impl Slots {
                 None => shared_fits,
             })
             .collect();
-        let all = ops.len() == wanted;
+        let mut all = ops.len() == wanted;
         if !all && !self.overflow_warned {
             self.overflow_warned = true;
             warn!(
@@ -13872,13 +13940,11 @@ impl Slots {
             *self.queued_apart.entry(chat).or_default() += count;
         }
         for op in ops {
-            let work = work();
-            // A text for a private topic is sent again if it is lost there
-            // (TASK-063).
-            let text = (matches!(op, Op::Send { .. }) && op.chat().is_some_and(|c| c.is_private()))
-                .then(|| op.clone());
-            if let (Some(seq), Some(text)) = (self.hand_off(work, op), text) {
-                self.unlanded.insert(seq, (text, answer));
+            if self
+                .dispatch_primary(work(), op, None, Some(answer))
+                .is_none()
+            {
+                all = false;
             }
         }
         all
@@ -13951,6 +14017,16 @@ impl Slots {
     /// was lost as dispatch number `again` (TASK-063): the twins kept of
     /// that send take this one, and no new twin goes to their chats.
     fn hand_off_again(&mut self, work: Work, op: Op, again: Option<u64>) -> Option<u64> {
+        self.dispatch_primary(work, op, again, None)
+    }
+
+    fn dispatch_primary(
+        &mut self,
+        work: Work,
+        op: Op,
+        again: Option<u64>,
+        retry: Option<bool>,
+    ) -> Option<u64> {
         let posts = op.posts();
         if let Some(place) = posts {
             self.bottoms.entry(place).or_default().posting += 1;
@@ -13962,26 +14038,85 @@ impl Slots {
                 matches!(work, Work::Topic(TopicJob::Separator { .. })),
             );
         }
-        let mut twins = self.twin_calls(&work, &op);
-        if let Some(old) = again {
-            let kept = self.mirror.kept_chats(old);
-            twins.retain(|twin| twin.op.chat().is_none_or(|chat| !kept.contains(&chat)));
-        }
-        // After the twins, which take the rich form for their own views.
-        let op = self.in_own_view(op);
-        // After the twins: the group sounds as before (TASK-073).
-        let op = self.voiced(&work, op);
+        let twins = self.twin_calls(&work, &op);
+        let kept = again.map(|old| self.mirror.kept_chats(old));
         self.handed += 1;
         let seq = self.handed;
-        let urgent = work.priority(&op) == Priority::Prompt || matches!(work, Work::Query(_));
-        if !self.dispatch.room(op.chat(), urgent) {
-            // Healthy copies still get their own offer. Make the links
-            // before settling the unsent primary with this same id.
-            if let Some(old) = again {
-                self.mirror.carry(old, seq);
+        let priority = work.priority(&op);
+        let shared_file = matches!(work, Work::File { .. } | Work::Album { .. });
+        let ticket = self.reserve_dispatch(
+            op.chat(),
+            &op,
+            priority == Priority::Prompt || matches!(work, Work::Query(_)),
+            shared_file,
+            matches!(work, Work::Status { .. }),
+        );
+        // Retain the original form for private topic repair only after admission.
+        if ticket.is_ok()
+            && let Some(answer) = retry
+            && matches!(
+                op,
+                Op::Send {
+                    chat: Chat::Private(_),
+                    ..
+                }
+            )
+        {
+            self.unlanded.insert(seq, (op.clone(), answer));
+        }
+        // Keep primary-first dispatch order. Only admitted payloads can be
+        // retained here. Each view takes its own rich form and keyboard.
+        let mut admitted = Vec::new();
+        for (target, status) in twins {
+            let chat = match target {
+                TwinTarget::New(to, _) => to.chat,
+                TwinTarget::Existing(key) => key.chat,
+            };
+            if kept.as_ref().is_some_and(|kept| kept.contains(&chat)) {
+                continue;
             }
-            for twin in twins {
-                self.hand_twin(seq, twin);
+            let Ok(credit) = self.reserve_dispatch(
+                Some(chat),
+                &op,
+                priority == Priority::Prompt,
+                shared_file,
+                status.is_some(),
+            ) else {
+                if let TwinTarget::New(to, _) = target {
+                    self.gaps.insert(to);
+                }
+                continue;
+            };
+            let (op, link) = match target {
+                TwinTarget::New(to, link) => (self.as_new_twin(&op, to), link),
+                TwinTarget::Existing(key) => (self.as_twin(op.clone(), key), Link::None),
+            };
+            if let Some(op) = op {
+                admitted.push((
+                    TwinCall {
+                        priority,
+                        op,
+                        link,
+                        status,
+                        turn: None,
+                    },
+                    credit,
+                ));
+            }
+        }
+        if let Some(old) = again {
+            self.mirror.carry(old, seq);
+        }
+        let Ok(ticket) = ticket else {
+            if !self.overflow_warned && matches!(work, Work::Message | Work::Content | Work::Answer)
+            {
+                self.overflow_warned = true;
+                warn!(
+                    "too many messages wait for Telegram; new replies, turn answers and notices are dropped"
+                );
+            }
+            for (call, credit) in admitted {
+                self.dispatch_twin(seq, call, credit);
             }
             // Refuse locally through the same accounting path, without
             // creating a waiter or inventing a Telegram error.
@@ -13989,14 +14124,12 @@ impl Slots {
                 delivery::result(seq, work, posts, op.chat(), None, |done| self.on_done(done));
             self.on_done(event);
             return None;
-        }
+        };
+        let op = self.voiced(&work, self.in_own_view(op));
         let place = op.place();
-        self.dispatch.push(seq, work, op, place);
-        if let Some(old) = again {
-            self.mirror.carry(old, seq);
-        }
-        for twin in twins {
-            self.hand_twin(seq, twin);
+        self.dispatch.push(seq, work, op, place, ticket);
+        for (call, credit) in admitted {
+            self.dispatch_twin(seq, call, credit);
         }
         Some(seq)
     }
@@ -14039,7 +14172,7 @@ impl Slots {
     /// service message deletes and reactions stay in their topic, and of
     /// the stream only turn answers are twinned: a mirror topic has its own
     /// turn stream (TASK-078).
-    fn twin_calls(&mut self, work: &Work, op: &Op) -> Vec<TwinCall> {
+    fn twin_calls(&mut self, work: &Work, op: &Op) -> Vec<(TwinTarget, Option<SlotId>)> {
         if !self.registry.private
             || matches!(
                 work,
@@ -14078,14 +14211,15 @@ impl Slots {
             return mirrors
                 .into_iter()
                 .filter_map(|to| {
-                    let op = self.as_new_twin(op, to)?;
-                    Some(TwinCall {
-                        priority: work.priority(&op),
-                        op,
-                        link: Link::Seq { ghost, lasting },
-                        status,
-                        turn: None,
-                    })
+                    if let Op::Send {
+                        chat,
+                        reply_to: Some(id),
+                        ..
+                    } = op
+                    {
+                        self.mirror.twin(MessageKey::new(*chat, *id), to.chat)?;
+                    }
+                    Some((TwinTarget::New(to, Link::Seq { ghost, lasting }), status))
                 })
                 .collect();
         }
@@ -14114,16 +14248,8 @@ impl Slots {
         };
         let mut calls = Vec::new();
         for write in writes {
-            if let Write::Now(twin) = write
-                && let Some(op) = self.as_twin(op, twin)
-            {
-                calls.push(TwinCall {
-                    priority: work.priority(&op),
-                    op,
-                    link: Link::None,
-                    status,
-                    turn: None,
-                });
+            if let Write::Now(twin) = write {
+                calls.push((TwinTarget::Existing(twin), status));
             }
         }
         calls
@@ -14296,8 +14422,7 @@ impl Slots {
     }
 
     /// `op`, a call about a primary message, for its twin `twin`.
-    fn as_twin(&self, op: &Op, twin: MessageKey) -> Option<Op> {
-        let mut op = op.clone();
+    fn as_twin(&self, mut op: Op, twin: MessageKey) -> Option<Op> {
         match &mut op {
             Op::Edit {
                 chat,
@@ -14329,6 +14454,27 @@ impl Slots {
     /// stream nor its status closes the topic's turn message, except while
     /// `on_chunk` hands out what it decided.
     fn hand_twin(&mut self, seq: u64, call: TwinCall) -> bool {
+        let Ok(ticket) = self.reserve_dispatch(
+            call.op.chat(),
+            &call.op,
+            call.priority == Priority::Prompt,
+            false,
+            call.status.is_some(),
+        ) else {
+            if let Some(place) = call.op.posts() {
+                self.gaps.insert(place);
+            }
+            return false;
+        };
+        self.dispatch_twin(seq, call, ticket)
+    }
+
+    fn dispatch_twin(
+        &mut self,
+        seq: u64,
+        call: TwinCall,
+        ticket: Option<super::answers::pool::Ticket>,
+    ) -> bool {
         // Nothing goes to a group the bot left (TASK-069), not even an edit
         // or a delete of a twin there.
         if let Some(chat @ Chat::Group(_)) = call.op.chat()
@@ -14344,6 +14490,17 @@ impl Slots {
                 ..
             }
         );
+        // Deferred edits and a batch of already charged twins still have to
+        // fit the dispatch inbox at the instant they are handed over.
+        if !self
+            .dispatch
+            .room(call.op.chat(), call.priority == Priority::Prompt)
+        {
+            if let Some(place) = posts {
+                self.gaps.insert(place);
+            }
+            return false;
+        }
         if let Some(place) = posts
             && self.twin_posts_in(place.chat) >= MAX_TWIN_POSTS
             && !asks
@@ -14356,12 +14513,6 @@ impl Slots {
         let to = posts.unwrap_or_else(|| {
             Place::new(call.op.chat().unwrap_or(self.registry.default_chat()), None)
         });
-        if !self
-            .dispatch
-            .room(call.op.chat(), call.priority == Priority::Prompt)
-        {
-            return false;
-        }
         let id = match call.link {
             Link::Seq { ghost, lasting } => self.mirror.send(seq, to, ghost, lasting),
             Link::Of(primary) => self.mirror.send_for(primary, to),
@@ -14420,7 +14571,8 @@ impl Slots {
                 }
                 op => op.message().and_then(|key| self.mirror.place_of(key)),
             });
-        self.dispatch.push(self.handed, work, call.op, place);
+        self.dispatch
+            .push(self.handed, work, call.op, place, ticket);
         if let Some(place) = posts {
             *self.twin_posts.entry(place.chat).or_default() += 1;
             self.bottoms.entry(place).or_default().posting += 1;
@@ -14597,14 +14749,26 @@ impl Slots {
     fn follow(&mut self, follows: Vec<Follow>) {
         for follow in follows {
             let call = match follow {
-                Follow::Write { twin, op, priority } => {
-                    self.as_twin(&op, twin).map(|op| TwinCall {
-                        priority,
-                        op,
-                        link: Link::None,
-                        status: None,
-                        turn: None,
-                    })
+                Follow::Write {
+                    twin,
+                    op,
+                    priority,
+                    ticket,
+                } => {
+                    if let Some(op) = self.as_twin(op, twin) {
+                        self.dispatch_twin(
+                            0,
+                            TwinCall {
+                                priority,
+                                op,
+                                link: Link::None,
+                                status: None,
+                                turn: None,
+                            },
+                            ticket,
+                        );
+                    }
+                    continue;
                 }
                 Follow::Delete(twin) => Some(TwinCall {
                     priority: Priority::Background,
@@ -17856,6 +18020,7 @@ impl Slots {
                         "message lost in a private chat; it goes again"
                     );
                     self.keep_lost(LostMessage {
+                        ticket: None,
                         slot,
                         chat: place.chat,
                         gone,
@@ -24585,6 +24750,7 @@ again"
     ) -> oneshot::Receiver<Prepared> {
         let (answer, answered) = oneshot::channel();
         slots.on_transcript_ask(TranscriptAsk {
+            ticket: None,
             place: Place::new(Chat::GROUP, None),
             command: commands::TranscriptCommand {
                 view,
@@ -45876,7 +46042,7 @@ again"
     async fn the_devices_tab_revokes_and_adds_devices() {
         let dir = TempDir::new("slots-074-devices");
         let (devices, laptop, mac) = two_devices(&dir);
-        let (roster_tx, mut roster_rx) = mpsc::unbounded_channel();
+        let (roster_tx, mut roster_rx) = super::super::handoff::channel(Default::default());
         let options = Options {
             devices: Some(devices.clone()),
             roster: Some(roster_tx),

@@ -2,14 +2,18 @@
 //! jobs waiting locally, in a scheduler, merged, or waiting in done_rx.
 //! No task is spawned for an offer that did not fit.
 use super::*;
+use crate::hub::answers::pool::{Lane, Ticket};
+use crate::hub::handoff::weight;
 use crate::hub::scheduler::{Fence, Permit, QUEUE_CAPACITY};
 
 // Even one stalled chat with a full message, mirror and reaction backlog
 // cannot take every credit. Reserve the last slots for interactive jobs.
 const PER_CHAT: usize = QUEUE_CAPACITY / 2;
 const INTERACTIVE: usize = 32;
+pub(super) const LIVE_BYTES: usize = 96 << 10;
 
 struct Active {
+    _ticket: Option<Ticket>,
     chat: Option<Chat>,
     place: Option<Place>,
     fence: Fence,
@@ -29,6 +33,7 @@ pub(super) struct Dispatch {
 }
 
 struct Request {
+    ticket: Option<Ticket>,
     seq: u64,
     order: u64,
     work: Work,
@@ -70,47 +75,68 @@ impl Dispatch {
         });
     }
 
-    pub(super) fn push_answer(&mut self, seq: u64, order: u64, op: Op, fence: Fence) {
-        self.enqueue(seq, order, Work::Content, op.place(), op, fence);
-    }
-
-    // Called only after checking room, on the one actor thread.
-    pub(super) fn push(&mut self, seq: u64, work: Work, op: Op, place: Option<Place>) {
-        self.enqueue(seq, seq, work, place, op, Fence::default());
-    }
-
-    fn enqueue(
+    pub(super) fn push_answer(
         &mut self,
         seq: u64,
         order: u64,
-        work: Work,
-        place: Option<Place>,
         op: Op,
         fence: Fence,
+        ticket: Ticket,
     ) {
+        self.enqueue(
+            op.place(),
+            Request {
+                seq,
+                order,
+                work: Work::Content,
+                op,
+                fence,
+                ticket: Some(ticket),
+            },
+        );
+    }
+
+    pub(super) fn push(
+        &mut self,
+        seq: u64,
+        work: Work,
+        op: Op,
+        place: Option<Place>,
+        ticket: Option<Ticket>,
+    ) {
+        self.enqueue(
+            place,
+            Request {
+                seq,
+                order: seq,
+                work,
+                op,
+                fence: Fence::default(),
+                ticket,
+            },
+        );
+    }
+
+    fn enqueue(&mut self, place: Option<Place>, request: Request) {
+        let seq = request.seq;
         #[cfg(test)]
         if let Some(capture) = &self.capture {
-            let _ = capture.send((work, op));
+            let _ = capture.send((request.work, request.op));
             return;
         }
-        let chat = op.chat();
+        let chat = request.op.chat();
         self.active.insert(
             seq,
             Active {
+                _ticket: request.ticket.clone(),
                 chat,
                 place,
-                fence: fence.clone(),
+                fence: request.fence.clone(),
             },
         );
         *self.counts.entry(chat).or_default() += 1;
         // Channel capacity is covered by active; only shutdown can fail.
-        if let Err(error) = self.tx.try_send(Request {
-            seq,
-            order,
-            work,
-            op,
-            fence,
-        }) {
+        if let Err(error) = self.tx.try_send(request) {
             let job = error.into_inner();
             complete(&self.done, seq, job.work, job.op.posts(), chat, None);
         }
@@ -154,8 +180,43 @@ impl Dispatch {
     }
 }
 
+impl Slots {
+    // The production actor always has Stop admission installed. Standalone
+    // legacy actors have no Store or additional producers sharing its pool.
+    pub(super) fn reserve_dispatch(
+        &self,
+        chat: Option<Chat>,
+        op: &Op,
+        urgent: bool,
+        shared_file: bool,
+        live: bool,
+    ) -> Result<Option<Ticket>, ()> {
+        if !self.dispatch.room(chat, urgent) {
+            return Err(());
+        }
+        let Some(stops) = &self.stops else {
+            return Ok(None);
+        };
+        let chat = chat.unwrap_or(self.registry.default_chat());
+        let lane = if urgent {
+            Lane::Interactive(chat)
+        } else {
+            Lane::Background(chat)
+        };
+        let (slots, bytes) = weight(op, shared_file);
+        // LiveText can replace the queued revision up to the physical call.
+        let bytes = if live { bytes.max(LIVE_BYTES) } else { bytes };
+        stops
+            .pool
+            .ticket(lane, slots, bytes)
+            .map(Some)
+            .map_err(|_| ())
+    }
+}
+
 impl Request {
-    fn offer(self, outbox: &Outbox, permit: Permit, done: mpsc::UnboundedSender<Done>) {
+    fn offer(self, outbox: &Outbox, mut permit: Permit, done: mpsc::UnboundedSender<Done>) {
+        permit.ticket = self.ticket;
         let status = match &self.work {
             Work::Status {
                 job:

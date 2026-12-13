@@ -121,6 +121,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{info, warn};
 
+use super::answers::pool::{Pool, Ticket};
 use super::api::{ApiError, BotApi, Document, ForumTopic, Message};
 use super::chat::{Chat, MessageKey, Place};
 use super::config::FloodScope;
@@ -1226,6 +1227,7 @@ struct Capacity {
 }
 
 pub(super) struct Permit {
+    pub(super) ticket: Option<Ticket>,
     capacity: Arc<Capacity>,
     chat: Option<Chat>,
 }
@@ -1355,6 +1357,8 @@ impl Job {
 /// Cloneable handle that enqueues outbound operations.
 #[derive(Clone, Debug)]
 pub struct Outbox {
+    pub(super) pool: Pool,
+    ticket: Option<Ticket>,
     route: Route,
     capacity: Arc<Capacity>,
 }
@@ -1456,11 +1460,29 @@ impl Outbox {
             }
         });
         Self {
+            pool: Pool::default(),
+            ticket: None,
             capacity,
             route: Route::Chats(Arc::new(Chats {
                 start,
                 workers: Mutex::default(),
             })),
+        }
+    }
+
+    /// Match the physical worker topology: a legacy single-worker queue
+    /// preserves one FIFO, while production has a separate callback lane.
+    pub(super) fn delivery_lane(&self, chat: Option<Chat>) -> Option<Chat> {
+        match self.route {
+            Route::One(_) => None,
+            Route::Chats(_) => chat,
+        }
+    }
+
+    pub(super) fn charged(&self, ticket: Ticket) -> Self {
+        Self {
+            ticket: Some(ticket),
+            ..self.clone()
         }
     }
 
@@ -1488,6 +1510,7 @@ impl Outbox {
         used.total += 1;
         *used.chats.entry(chat).or_default() += 1;
         Some(Permit {
+            ticket: self.ticket.clone(),
             capacity: self.capacity.clone(),
             chat,
         })
@@ -1667,6 +1690,8 @@ impl<T: Transport> Scheduler<T> {
             message: VecDeque::new(),
         };
         let outbox = Outbox {
+            pool: Pool::default(),
+            ticket: None,
             capacity,
             route: Route::One(tx),
         };

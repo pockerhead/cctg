@@ -247,7 +247,7 @@ struct Body {
 pub struct Dispatch {
     pub part: Part,
     body: Arc<Body>,
-    _dispatch: Lease,
+    pub(super) ticket: pool::Ticket,
 }
 
 struct FileBody(Arc<Body>);
@@ -518,7 +518,7 @@ impl Store {
         Ok(Dispatch {
             part,
             body,
-            _dispatch: dispatch,
+            ticket: pool::Ticket::new(dispatch),
         })
     }
 

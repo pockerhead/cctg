@@ -37,14 +37,17 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use super::answers::pool::{Lane, Ticket};
 use super::api::Document;
 use super::chat::{Chat, MessageKey, PrivateChat};
 use super::config::{Allowlist, PublicAddrs};
 use super::devices::{
     CODE_TTL, Devices, Listed, MAX_CODES, MAX_FRONTENDS_PER_OWNER, MintError, SharedState, code_key,
 };
+use super::handoff::{Handoff, Inbox, weight};
 use super::people;
 use super::qr;
+use super::scheduler::Fence;
 use super::scheduler::{Op, Outbox, Outcome, Priority};
 use super::updates::{CallbackInput, Inbound};
 use crate::tls::CertPin;
@@ -376,172 +379,332 @@ fn is_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// A `/join` or `/join client` message whose code is not used yet.
+/// Record ownership at mint, not after Telegram replies: use can race even
+/// the first HTTP acknowledgement. Only the roster worker mutates this map.
 struct Waiting {
-    message: MessageKey,
-    /// When its code expires.
-    until: Instant,
-    /// Who asked for the code.
     owner: PrivateChat,
-    /// A frontend code (TASK-097).
     frontend: bool,
-    /// The QR photo under a frontend code's message.
+    until: Instant,
+    ticket: Ticket,
+    fence: Fence,
+    delivered: Option<Option<Post>>,
+    closed: Option<String>,
+}
+
+struct Post {
+    message: MessageKey,
     photo: Option<MessageKey>,
 }
 
-impl Waiting {
-    fn new(message: MessageKey, owner: PrivateChat) -> Self {
-        Self {
-            message,
-            until: Instant::now() + CODE_TTL,
-            owner,
-            frontend: false,
-            photo: None,
-        }
-    }
+enum Report {
+    Done,
+    Link(String, Option<Post>),
 }
 
-/// Serves `/devices`, its buttons and `/join` until `inputs` closes and
-/// every `/join` message got its used or expired edit.
+struct Worker {
+    outbox: Outbox,
+    devices: Devices,
+    join: JoinInfo,
+    bot: Option<String>,
+    allowlist: Allowlist,
+    waiting: HashMap<String, Waiting>,
+    deliveries: Handoff<Report>,
+}
+
 pub async fn serve(
-    mut inputs: mpsc::UnboundedReceiver<Input>,
+    inputs: mpsc::UnboundedReceiver<Input>,
     outbox: Outbox,
     devices: Devices,
     join: JoinInfo,
     bot_username: Option<String>,
     allowlist: Allowlist,
 ) {
+    serve_queued(
+        Inbox::Legacy(inputs),
+        outbox,
+        devices,
+        join,
+        bot_username,
+        allowlist,
+    )
+    .await;
+}
+
+pub(super) async fn serve_queued(
+    mut inputs: Inbox<Input>,
+    outbox: Outbox,
+    devices: Devices,
+    join: JoinInfo,
+    bot: Option<String>,
+    allowlist: Allowlist,
+) {
     let mut spent = devices.spent();
-    // Code key -> the `/join` message, when its code expires and who asked
-    // for it. At most MAX_CODES: minting refuses beyond that.
-    let mut waiting: HashMap<String, Waiting> = HashMap::new();
-    let mut inputs_open = true;
+    let mut worker = Worker {
+        outbox,
+        devices,
+        join,
+        bot,
+        allowlist,
+        waiting: HashMap::new(),
+        deliveries: Handoff::new(),
+    };
+    let mut open = true;
     let mut spent_open = true;
-    while inputs_open || !waiting.is_empty() {
-        let next = waiting.values().map(|entry| entry.until).min();
+    while open || !worker.waiting.is_empty() || !worker.deliveries.idle() {
+        let next = worker
+            .waiting
+            .values()
+            .filter(|w| w.closed.is_none())
+            .map(|w| w.until)
+            .min();
         tokio::select! {
-            input = inputs.recv(), if inputs_open => match input {
-                None => inputs_open = false,
-                Some(Input::Command(input)) => {
-                    if addressed_elsewhere(input.text.as_deref(), bot_username.as_deref()) {
-                        continue;
-                    }
-                    if !allowlist.is_owner(input.sender.expose()) {
-                        let refusal = Op::Send {
-                            origin: None,
-                            chat: input.chat,
-                            thread_id: None,
-                            text: OWNERS_ONLY.to_owned(),
-                            html: None,
-                            rich: None,
-                            reply_markup: None,
-                            permission: false,
-                            reply_to: None,
-                            notify: false,
-                        };
-                        submit(&outbox, refusal).await;
-                        continue;
-                    }
-                    if command_name(&input) == Some("join") && wants_frontend(&input) {
-                        // A client is bound to who asked: only their own chat.
-                        if input.chat != Chat::Private(input.sender) {
-                            submit(&outbox, plain(input.chat, FRONTEND_PRIVATE_ONLY.to_owned())).await;
-                        } else if let Some((key, entry)) = on_join_frontend(
-                            &outbox,
-                            &devices,
-                            &join,
-                            input.sender,
-                            input.display_name.clone(),
-                        )
-                        .await
-                        {
-                            waiting.insert(key, entry);
-                        }
-                        continue;
-                    }
-                    if command_name(&input) == Some("join") {
-                        if let Some((key, message)) = on_join(&outbox, &devices, &join, input.chat).await {
-                            waiting.insert(key, Waiting::new(message, input.sender));
-                        }
-                        continue;
-                    }
-                    let (text, keyboard) = list(&devices, None);
-                    submit(
-                        &outbox,
-                        Op::Send { origin: None, chat: input.chat, thread_id: None, text, html: None, rich: None, reply_markup: keyboard,
-                            permission: false,
-                            reply_to: None,
-                            notify: false,
-                        },
-                    )
-                    .await;
-                }
-                Some(Input::Join(owner)) => {
-                    // The menu refused a member already.
-                    if !allowlist.is_owner(owner.expose()) {
-                        continue;
-                    }
-                    if let Some((key, message)) = on_join(&outbox, &devices, &join, Chat::Private(owner)).await {
-                        waiting.insert(key, Waiting::new(message, owner));
-                    }
-                }
-                Some(Input::JoinFrontend { owner, name }) => {
-                    // The menu refused a member already.
-                    if !allowlist.is_owner(owner.expose()) {
-                        continue;
-                    }
-                    if let Some((key, entry)) = on_join_frontend(&outbox, &devices, &join, owner, name).await {
-                        waiting.insert(key, entry);
-                    }
-                }
-                Some(Input::Press(press)) if !allowlist.is_owner(press.sender.expose()) => {
-                    let answer = Op::AnswerCallback {
-                        query_id: press.query_id,
-                        text: Some(OWNERS_ONLY.to_owned()),
-                    };
-                    submit_from(&outbox, answer, press.chat).await;
-                }
-                Some(Input::Press(press)) => on_press(&outbox, &devices, press).await,
+            item = inputs.recv(&worker.outbox.pool), if open => match item {
+                Some((input,ticket)) => worker.prepare(input,ticket).await,
+                None => open = false,
             },
+            result = worker.deliveries.next(), if !worker.deliveries.idle() => {
+                if let Report::Link(key,post) = result && let Some(w) = worker.waiting.get_mut(&key) {
+                    w.delivered = Some(post);
+                    worker.settle(&key);
+                }
+            }
             used = spent.recv(), if spent_open => match used {
                 Ok(used) => {
-                    if let Some(entry) = waiting.remove(&used.key) {
+                    if let Some(w) = worker.waiting.get_mut(&used.key) && w.closed.is_none() {
                         info!(device_id = used.id, "join message marked used");
-                        if used.role == Role::Frontend {
-                            // Enrolled with its owner already.
-                            edit(&outbox, entry.message, used_frontend_text(&used.id, &used.name)).await;
+                        w.closed = Some(if used.role == Role::Frontend {
+                            used_frontend_text(&used.id,&used.name)
                         } else {
-                            own(&devices, &used.id, entry.owner).await;
-                            edit(&outbox, entry.message, used_text(&used.id, &used.name)).await;
-                        }
-                        if let Some(photo) = entry.photo {
-                            delete(&outbox, photo).await;
-                        }
+                            own(&worker.devices,&used.id,w.owner).await;
+                            used_text(&used.id,&used.name)
+                        });
+                        worker.settle(&used.key);
                     }
                 }
-                // Missed ones get the expiry edit.
                 Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => spent_open = false,
             },
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                 let now = Instant::now();
-                let due: Vec<String> = waiting
-                    .iter()
-                    .filter(|(_, entry)| entry.until <= now)
-                    .map(|(key, _)| key.clone())
-                    .collect();
+                let due: Vec<_> = worker.waiting.iter().filter(|(_,w)| w.closed.is_none() && w.until <= now).map(|(key,_)| key.clone()).collect();
                 for key in due {
-                    if let Some(entry) = waiting.remove(&key) {
-                        let text = if entry.frontend { EXPIRED_FRONTEND } else { EXPIRED };
-                        edit(&outbox, entry.message, text.to_owned()).await;
-                        if let Some(photo) = entry.photo {
-                            delete(&outbox, photo).await;
-                        }
-                    }
+                    let w = worker.waiting.get_mut(&key).expect("due");
+                    w.closed = Some(if w.frontend { EXPIRED_FRONTEND } else { EXPIRED }.to_owned());
+                    worker.settle(&key);
                 }
             }
         }
     }
+}
+
+impl Worker {
+    fn settle(&mut self, key: &str) {
+        let Some(w) = self.waiting.get(key) else {
+            return;
+        };
+        if w.closed.is_none() {
+            return;
+        }
+        // Cancel only unsent work. If the HTTP request is already in flight
+        // its real id must still come back for the closing edit.
+        w.fence.cancel();
+        self.outbox.invalidate();
+        if w.delivered.is_none() {
+            return;
+        }
+        let w = self.waiting.remove(key).expect("closed");
+        if let (Some(Some(post)), Some(text)) = (w.delivered, w.closed) {
+            let outbox = self.outbox.charged(w.ticket);
+            self.deliveries
+                .push(outbox.delivery_lane(Some(post.message.chat)), async move {
+                    edit(&outbox, post.message, text).await;
+                    if let Some(photo) = post.photo {
+                        delete(&outbox, photo).await;
+                    }
+                    Report::Done
+                });
+        }
+    }
+
+    fn queue(&mut self, ticket: Ticket, op: Op, source: Option<Chat>) {
+        if ticket.resize(weight(&op, false).1).is_err() {
+            warn!("device list delivery backlog full");
+            return;
+        }
+        let outbox = self.outbox.charged(ticket);
+        self.deliveries
+            .push(outbox.delivery_lane(op.chat()), async move {
+                submit_from(&outbox, op, source).await;
+                Report::Done
+            });
+    }
+
+    async fn prepare(&mut self, input: Input, ticket: Ticket) {
+        let (owner, chat, frontend, name) = match input {
+            Input::Press(press) => {
+                let source = press.chat;
+                let (answer, edit) = if self.allowlist.is_owner(press.sender.expose()) {
+                    let Some(pair) = on_press(&self.devices, press).await else {
+                        return;
+                    };
+                    pair
+                } else {
+                    (
+                        Op::AnswerCallback {
+                            query_id: press.query_id,
+                            text: Some(OWNERS_ONLY.to_owned()),
+                        },
+                        None,
+                    )
+                };
+                self.queue(ticket, answer, source);
+                if let Some(edit) = edit
+                    && let Some(chat) = edit.chat()
+                {
+                    match self
+                        .outbox
+                        .pool
+                        .ticket(Lane::Background(chat), 1, weight(&edit, false).1)
+                    {
+                        Ok(ticket) => self.queue(ticket, edit, None),
+                        Err(_) => warn!("device list edit backlog full"),
+                    }
+                }
+                return;
+            }
+            Input::Command(input) => {
+                if addressed_elsewhere(input.text.as_deref(), self.bot.as_deref()) {
+                    return;
+                }
+                if !self.allowlist.is_owner(input.sender.expose()) {
+                    self.queue(ticket, plain(input.chat, OWNERS_ONLY.to_owned()), None);
+                    return;
+                }
+                if command_name(&input) != Some("join") {
+                    let (text, keyboard) = list(&self.devices, None);
+                    let mut op = plain(input.chat, text);
+                    if let Op::Send { reply_markup, .. } = &mut op {
+                        *reply_markup = keyboard;
+                    }
+                    self.queue(ticket, op, None);
+                    return;
+                }
+                (
+                    input.sender,
+                    input.chat,
+                    wants_frontend(&input),
+                    input.display_name,
+                )
+            }
+            Input::Join(owner) => (owner, Chat::Private(owner), false, None),
+            Input::JoinFrontend { owner, name } => (owner, Chat::Private(owner), true, name),
+        };
+        if !self.allowlist.is_owner(owner.expose()) {
+            return;
+        }
+        if frontend && chat != Chat::Private(owner) {
+            self.queue(ticket, plain(chat, FRONTEND_PRIVATE_ONLY.to_owned()), None);
+            return;
+        }
+        if frontend && self.devices.frontends_of(owner) >= MAX_FRONTENDS_PER_OWNER {
+            self.queue(ticket, plain(chat, owner_full_text()), None);
+            return;
+        }
+        // Reserve before mint. Never queue a new code without room for its
+        // pending result and its eventual used/expired cleanup.
+        if self.waiting.len() >= MAX_CODES || ticket.resize(64 << 10).is_err() {
+            self.queue(ticket, plain(chat, mint_error_text(&MintError::Full)), None);
+            return;
+        }
+        let devices = self.devices.clone();
+        let until = Instant::now() + CODE_TTL;
+        let minted = tokio::task::spawn_blocking(move || {
+            if frontend {
+                devices.mint_frontend_code(owner, name.as_deref().unwrap_or(people::NO_NAME))
+            } else {
+                devices.mint_code()
+            }
+        })
+        .await
+        .unwrap_or(Err(MintError::NoHub));
+        let code = match minted {
+            Ok(code) => code,
+            Err(error) => {
+                warn!(%error,"no join code for /join");
+                self.queue(ticket, plain(chat, mint_error_text(&error)), None);
+                return;
+            }
+        };
+        let Some(key) = code_key(&code) else { return };
+        let (text, html) = if frontend {
+            frontend_message(&self.join, &code)
+        } else {
+            join_message(&self.join, &code)
+        };
+        let link = frontend.then(|| self.join.frontend_link(&code));
+        let mut op = plain(chat, text);
+        if let Op::Send { html: body, .. } = &mut op {
+            *body = Some(html);
+        }
+        if ticket
+            .resize((weight(&op, false).1 + 8192).max(32 << 10))
+            .is_err()
+        {
+            warn!("join message exceeds reserved space");
+            return;
+        }
+        let fence = Fence::default();
+        let outbox = self.outbox.charged(ticket.clone());
+        self.waiting.insert(
+            key.clone(),
+            Waiting {
+                owner,
+                frontend,
+                until,
+                ticket,
+                fence: fence.clone(),
+                delivered: None,
+                closed: None,
+            },
+        );
+        self.deliveries
+            .push(outbox.delivery_lane(Some(chat)), async move {
+                let post = if let Some(message) = sent(&outbox, chat, op, &fence).await {
+                    let photo = match link {
+                        Some(link) if !fence.cancelled() => {
+                            send_qr(&outbox, chat, &link, &fence).await
+                        }
+                        _ => None,
+                    };
+                    Some(Post { message, photo })
+                } else {
+                    None
+                };
+                Report::Link(key, post)
+            });
+    }
+}
+
+async fn send_qr(outbox: &Outbox, chat: Chat, link: &str, fence: &Fence) -> Option<MessageKey> {
+    let Ok(ticket) = outbox.pool.ticket(Lane::Delivery(chat), 1, 128 << 10) else {
+        return None;
+    };
+    let Some(bytes) = qr::bounded_png(link, |size| ticket.resize(size).is_ok()) else {
+        warn!("frontend QR exceeds available space");
+        return None;
+    };
+    ticket.resize(bytes.capacity() + 8192).ok()?;
+    let op = Op::SendPhoto {
+        chat,
+        thread_id: None,
+        document: Document {
+            file_name: "cctg-join.png".into(),
+            bytes: bytes.into(),
+            caption: Some(QR_CAPTION.into()),
+        },
+        notify: false,
+    };
+    sent(&outbox.charged(ticket), chat, op, fence).await
 }
 
 /// Device `id` belongs to `owner` now, the user whose `/join` enrolled it.
@@ -607,59 +770,6 @@ fn addressed_elsewhere(text: Option<&str>, bot: Option<&str>) -> bool {
     matches!((target, bot), (Some(target), Some(bot)) if !target.eq_ignore_ascii_case(bot))
 }
 
-/// `/join`: a new code in a new message of `chat`; `Some((code key, message))`
-/// when the line went out ([`serve`] edits the message later). A failed
-/// mint is answered with why, never with a line.
-async fn on_join(
-    outbox: &Outbox,
-    devices: &Devices,
-    join: &JoinInfo,
-    chat: Chat,
-) -> Option<(String, MessageKey)> {
-    let minting = devices.clone();
-    let minted = tokio::task::spawn_blocking(move || minting.mint_code())
-        .await
-        .unwrap_or(Err(MintError::NoHub));
-    let mut key = None;
-    let (text, html) = match minted {
-        Ok(code) => {
-            info!("join code minted from Telegram");
-            key = code_key(&code);
-            let (text, html) = join_message(join, &code);
-            (text, Some(html))
-        }
-        Err(error) => {
-            warn!(%error, "no join code for /join");
-            (mint_error_text(&error), None)
-        }
-    };
-    let op = Op::Send {
-        origin: None,
-        chat,
-        thread_id: None,
-        text,
-        html,
-        rich: None,
-        reply_markup: None,
-        permission: false,
-        reply_to: None,
-        notify: false,
-    };
-    let sent = match outbox.submit_as(op, Priority::Direct, None).await.await {
-        Ok(Ok(Outcome::Sent(message))) => Some(MessageKey::new(chat, message.message_id)),
-        Ok(Ok(_)) => None,
-        Ok(Err(error)) => {
-            warn!(%error, "join message not delivered");
-            None
-        }
-        Err(_) => {
-            warn!("join message dropped: the scheduler stopped");
-            None
-        }
-    };
-    key.zip(sent)
-}
-
 /// Why a code was not minted, for the person who asked.
 fn mint_error_text(error: &MintError) -> String {
     match error {
@@ -672,81 +782,26 @@ fn mint_error_text(error: &MintError) -> String {
     }
 }
 
-/// `/join client` of `owner` (TASK-097): a frontend code bound to them, its
-/// link in a message of their private chat and the link's QR as a photo
-/// under it. `Some((code key, message))` when the link went out; an owner
-/// with [`MAX_FRONTENDS_PER_OWNER`] clients or a failed mint is told why.
-async fn on_join_frontend(
-    outbox: &Outbox,
-    devices: &Devices,
-    join: &JoinInfo,
-    owner: PrivateChat,
-    name: Option<String>,
-) -> Option<(String, Waiting)> {
-    let chat = Chat::Private(owner);
-    if devices.frontends_of(owner) >= MAX_FRONTENDS_PER_OWNER {
-        submit(outbox, plain(chat, owner_full_text())).await;
-        return None;
-    }
-    let minting = devices.clone();
-    let owner_name = name.unwrap_or_else(|| people::NO_NAME.to_owned());
-    let minted =
-        tokio::task::spawn_blocking(move || minting.mint_frontend_code(owner, &owner_name))
-            .await
-            .unwrap_or(Err(MintError::NoHub));
-    let code = match minted {
-        Ok(code) => code,
-        Err(error) => {
-            warn!(%error, "no join code for /join client");
-            submit(outbox, plain(chat, mint_error_text(&error))).await;
+/// The message `op` made in `chat`, when it went out.
+async fn sent(outbox: &Outbox, chat: Chat, op: Op, fence: &Fence) -> Option<MessageKey> {
+    let mut capacity = outbox.capacity_changes();
+    let receiver = loop {
+        if fence.cancelled() {
             return None;
         }
-    };
-    info!("frontend join code minted from Telegram");
-    let (text, html) = frontend_message(join, &code);
-    let op = Op::Send {
-        origin: None,
-        chat,
-        thread_id: None,
-        text,
-        html: Some(html),
-        rich: None,
-        reply_markup: None,
-        permission: false,
-        reply_to: None,
-        notify: false,
-    };
-    let message = sent(outbox, chat, op).await?;
-    let photo = match qr::png(&join.frontend_link(&code)) {
-        Some(bytes) => {
-            let op = Op::SendPhoto {
-                chat,
-                thread_id: None,
-                document: Document {
-                    file_name: "cctg-join.png".into(),
-                    bytes: bytes.into(),
-                    caption: Some(QR_CAPTION.into()),
-                },
-                notify: false,
-            };
-            sent(outbox, chat, op).await
+        if let Some(permit) = outbox.try_reserve(Some(chat)) {
+            break outbox.offer(
+                permit,
+                op,
+                Priority::Direct,
+                None,
+                super::flood::Class::None,
+                fence.clone(),
+            );
         }
-        None => {
-            warn!("the frontend join link does not fit a QR code");
-            None
-        }
+        capacity.changed().await.ok()?;
     };
-    let entry = Waiting {
-        frontend: true,
-        photo,
-        ..Waiting::new(message, owner)
-    };
-    Some((code_key(&code)?, entry))
-}
-
-/// The message `op` made in `chat`, when it went out.
-async fn sent(outbox: &Outbox, chat: Chat, op: Op) -> Option<MessageKey> {
-    match outbox.submit_as(op, Priority::Direct, None).await.await {
+    match receiver.await {
         Ok(Ok(Outcome::Sent(message))) => Some(MessageKey::new(chat, message.message_id)),
         Ok(Ok(_)) => None,
         Ok(Err(error)) => {
@@ -760,11 +815,9 @@ async fn sent(outbox: &Outbox, chat: Chat, op: Op) -> Option<MessageKey> {
     }
 }
 
-async fn on_press(outbox: &Outbox, devices: &Devices, input: CallbackInput) {
+async fn on_press(devices: &Devices, input: CallbackInput) -> Option<(Op, Option<Op>)> {
     let pressed = input.message();
-    let Some(press) = input.data.as_deref().and_then(parse_callback) else {
-        return;
-    };
+    let press = input.data.as_deref().and_then(parse_callback)?;
     let (answer, edit) = match press {
         Press::Ask(id) => match devices.list().0.into_iter().find(|entry| entry.id == id) {
             Some(entry) => (None, confirm(&id, &entry.name, entry.role)),
@@ -801,26 +854,21 @@ async fn on_press(outbox: &Outbox, devices: &Devices, input: CallbackInput) {
             }
         }
     };
-    submit_from(
-        outbox,
-        Op::AnswerCallback {
-            query_id: input.query_id,
-            text: answer.map(str::to_owned),
-        },
-        input.chat,
-    )
-    .await;
-    if let Some(message) = pressed {
+    let answer = Op::AnswerCallback {
+        query_id: input.query_id,
+        text: answer.map(str::to_owned),
+    };
+    let edit = pressed.map(|message| {
         let (text, keyboard) = edit;
-        let op = Op::Edit {
+        Op::Edit {
             chat: message.chat,
             message_id: message.id,
             text,
             reply_markup: Some(keyboard.unwrap_or_else(|| json!({ "inline_keyboard": [] }))),
             background: false,
-        };
-        submit(outbox, op).await;
-    }
+        }
+    });
+    Some((answer, edit))
 }
 
 async fn submit(outbox: &Outbox, op: Op) {
@@ -966,6 +1014,222 @@ mod tests {
                 ..Message::default()
             }))
         }
+    }
+
+    struct Held {
+        fake: Fake,
+        chat: Chat,
+        release: tokio::sync::Notify,
+        started: std::sync::atomic::AtomicBool,
+    }
+
+    impl Transport for Held {
+        async fn execute(&self, op: &Op) -> Delivery {
+            let result = self.fake.execute(op).await;
+            if op.chat() == Some(self.chat)
+                && !self.started.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.release.notified().await;
+            }
+            result
+        }
+    }
+
+    impl Held {
+        fn new(chat: Chat) -> (Arc<Self>, Outbox) {
+            let fake = Arc::new(Self {
+                fake: Fake::default(),
+                chat,
+                release: Default::default(),
+                started: Default::default(),
+            });
+            let limits = BucketConfig {
+                capacity: 100,
+                refill_every: Duration::from_millis(1),
+                min_gap: Duration::ZERO,
+            };
+            let outbox = Outbox::per_chat(fake.clone(), limits.into(), limits.into());
+            (fake, outbox)
+        }
+
+        async fn wait(&self, check: impl Fn(&[Op]) -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !check(&self.fake.0.lock().unwrap()) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("healthy destination progressed");
+        }
+    }
+
+    struct Render;
+    impl crate::hub::commands::TranscriptSource for Render {
+        async fn prepare(
+            &self,
+            _: crate::hub::chat::Place,
+            cmd: crate::hub::commands::TranscriptCommand,
+        ) -> crate::hub::commands::Prepared {
+            crate::hub::commands::transcript_reply(
+                &cmd,
+                "synthetic",
+                format!("{}-{}", cmd.prompts, "x".repeat(5000)),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_order_and_shared_pressure_both_directions() {
+        use crate::hub::{
+            answers::pool::SHARED_BYTES,
+            commands,
+            handoff::{Sink, channel},
+        };
+        let dm = Chat::Private(PrivateChat::of_user(OWNER));
+        for (blocked, healthy) in [(dm, Chat::GROUP), (Chat::GROUP, dm)] {
+            let dir = TempDir::new("handoff-order");
+            let devices = Devices::open(dir.path(), None).unwrap();
+            let (fake, outbox) = Held::new(blocked);
+            let pool = outbox.pool.clone();
+            let (requests, rx) = channel(pool.clone());
+            let (roster, inputs) = channel(pool.clone());
+            let task = tokio::spawn(commands::serve_queued(
+                rx,
+                outbox.clone(),
+                Arc::new(Render),
+                None,
+            ));
+            let lists = tokio::spawn(serve_queued(
+                inputs,
+                outbox,
+                devices,
+                join_info(),
+                None,
+                allowlist(),
+            ));
+            for (chat, n) in [(blocked, 1), (blocked, 2), (healthy, 3)] {
+                requests
+                    .send(Inbound {
+                        chat,
+                        ..command(&format!("/full {n}"), Some(17))
+                    })
+                    .unwrap();
+            }
+            fake.wait(|ops| ops.iter().filter(|op| op.chat() == Some(healthy)).count() == 2)
+                .await;
+            roster
+                .send(Input::Command(Inbound {
+                    chat: blocked,
+                    ..command("/devices", None)
+                }))
+                .unwrap();
+            roster
+                .send(Input::Command(Inbound {
+                    chat: healthy,
+                    ..command("/devices", None)
+                }))
+                .unwrap();
+            fake.wait(|ops| {
+                ops.iter()
+                    .any(|op| matches!(op,Op::Send{chat,thread_id:None,..} if *chat==healthy))
+            })
+            .await;
+            assert_eq!(
+                fake.fake
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|op| op.chat() == Some(blocked))
+                    .count(),
+                1
+            );
+            let held = pool.usage();
+            assert!(held.0 >= 3 && held.1 > 2 * 5000);
+            let mut background = Vec::new();
+            for at in [blocked, healthy] {
+                while let Ok(ticket) = pool.ticket(Lane::Background(at), 1, 4096) {
+                    background.push(ticket);
+                }
+            }
+            let admission = pool.charge(Lane::Admission, 16 << 10).unwrap();
+            let answer = pool.charge(Lane::Delivery(healthy), 1 << 20).unwrap();
+            let prompt = pool.charge(Lane::Interactive(healthy), 32 << 10).unwrap();
+            let peak = pool.peak();
+            assert!(peak.0 >= 200 && peak.0 < 256);
+            assert!(peak.1 > 1 << 20 && peak.1 <= SHARED_BYTES);
+            assert!(peak.1 + crate::hub::api::MULTIPART_BYTES + (2 << 20) <= 8 << 20);
+            drop((admission, answer, prompt, background, requests, roster));
+            fake.release.notify_one();
+            task.await.unwrap();
+            lists.await.unwrap();
+            let sent = fake.fake.0.lock().unwrap();
+            let text: Vec<_> = sent
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Send {
+                        chat,
+                        thread_id: Some(17),
+                        text,
+                        ..
+                    } if *chat == blocked => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text.len(), 4);
+            assert_eq!(
+                text.concat(),
+                format!("1-{}2-{}", "x".repeat(5000), "x".repeat(5000))
+            );
+            assert_eq!(pool.usage(), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_owns_a_used_code_even_before_the_link_ack() {
+        use crate::hub::handoff::{Sink, channel};
+        let dir = TempDir::new("handoff-join");
+        let devices = Devices::open(dir.path(), None).unwrap();
+        let owner = PrivateChat::of_user(OWNER);
+        let (fake, outbox) = Held::new(Chat::Private(owner));
+        let pool = outbox.pool.clone();
+        let (tx, rx) = channel(pool.clone());
+        let worker = tokio::spawn(serve_queued(
+            rx,
+            outbox,
+            devices.clone(),
+            join_info(),
+            None,
+            allowlist(),
+        ));
+        tx.send(Input::Join(owner)).unwrap();
+        fake.wait(|ops| !ops.is_empty()).await;
+        let code = {
+            let ops = fake.fake.0.lock().unwrap();
+            let Op::Send { text, .. } = &ops[0] else {
+                panic!()
+            };
+            text.lines()
+                .find(|line| line.starts_with("curl "))
+                .unwrap()
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .to_owned()
+        };
+        let enrolled = devices.join(&code, "synthetic").unwrap();
+        tx.send(Input::Command(command("/devices", None))).unwrap();
+        fake.wait(|ops| {
+            devices.owner(&enrolled.id) == Some(owner)
+                && ops.iter().any(|op| op.chat() == Some(Chat::GROUP))
+        })
+        .await;
+        fake.release.notify_one();
+        drop(tx);
+        worker.await.unwrap();
+        let ops = fake.fake.0.lock().unwrap();
+        assert_eq!(ops.iter().filter(|op|matches!(op,Op::Edit{message_id:501,text,..} if text.contains("использован"))).count(),1);
+        assert_eq!(pool.usage(), (0, 0));
     }
 
     fn command(text: &str, thread_id: Option<i64>) -> Inbound {

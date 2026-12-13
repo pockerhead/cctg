@@ -1,10 +1,33 @@
 //! The journal owns the only body. Each frozen view advances independently;
 //! its next part waits for the previous durable finish, not for other views.
 use super::*;
+use crate::hub::answers::pool::{Lane, Ticket};
+use crate::hub::handoff::weight;
+
+// A rich message holds at most 32768 UTF-16 units. Larger plain
+// answers cannot fit four chunks either: don't materialize their HTML.
+fn as_file(text: &str) -> bool {
+    text.len() > TELEGRAM_RICH_LIMIT * 3 || telegram_len(text) > TELEGRAM_RICH_LIMIT
+}
+
+pub(in crate::hub::slots) fn scratch_bytes(text: &str) -> usize {
+    if as_file(text) {
+        return 4096;
+    }
+    // Dense short lines can cost more than escaped strings. The rich parser
+    // retains (&str, offset) per nonempty line in one paragraph; allow three
+    // times its length while Vec grows. A paragraph has at most 16384 such
+    // lines, and the HTML renderer handles at most 4096 units at a time.
+    let lines = (1 + text.matches('\n').count()).min(TELEGRAM_RICH_LIMIT / 2);
+    let tables = 3 * size_of::<(&str, usize)>() * lines;
+    let working = (24 * text.len()).max(12 * text.len() + tables);
+    (working + 8192).max(32 << 10)
+}
 use crate::hub::answers::{Dispatch, Error, Outcome as ResultOf};
 use crate::hub::scheduler::{Fence, is_rich_refusal};
 
 pub(super) struct Copy {
+    _metadata: Ticket,
     pub(super) key: Key,
     pub(super) committed: bool,
     target: Target,
@@ -29,8 +52,15 @@ enum Stage {
 }
 
 impl Copy {
-    pub(super) fn held(key: Key, target: Target, slot: SlotId, name: &str) -> Self {
+    pub(super) fn held(
+        key: Key,
+        target: Target,
+        slot: SlotId,
+        name: &str,
+        metadata: Ticket,
+    ) -> Self {
         Self {
+            _metadata: metadata,
             key,
             committed: false,
             target,
@@ -73,17 +103,19 @@ impl Copy {
                 })),
             )
         } else {
-            let split = split_markdown_for_telegram(
-                send.text(),
-                if self.target.parts > 1 {
-                    SplitOptions {
-                        max_chunks: usize::MAX,
-                    }
-                } else {
-                    SplitOptions::default()
-                },
-            );
-            if split.prefer_file {
+            let split = (!as_file(send.text())).then(|| {
+                split_markdown_for_telegram(
+                    send.text(),
+                    if self.target.parts > 1 {
+                        SplitOptions {
+                            max_chunks: usize::MAX,
+                        }
+                    } else {
+                        SplitOptions::default()
+                    },
+                )
+            });
+            let Some(split) = split.filter(|split| !split.prefer_file) else {
                 let kind = if notify { "answer" } else { "reply" };
                 return Op::SendDocument {
                     origin,
@@ -96,7 +128,7 @@ impl Copy {
                     },
                     notify,
                 };
-            }
+            };
             let part = split
                 .chunks
                 .into_iter()
@@ -120,6 +152,9 @@ impl Copy {
 }
 
 fn plain_parts(text: &str) -> u8 {
+    if as_file(text) {
+        return 1;
+    }
     let split = split_markdown_for_telegram(text, SplitOptions::default());
     if split.prefer_file {
         1
@@ -169,6 +204,15 @@ impl Slots {
     ) -> Vec<Target> {
         self.handed += 1;
         let generation = self.handed;
+        let Some(stops) = &self.stops else {
+            return Vec::new();
+        };
+        let Ok(_scratch) = stops
+            .pool
+            .charge(Lane::Delivery(place.chat), scratch_bytes(text))
+        else {
+            return Vec::new();
+        };
         let plain = plain_parts(text);
         let rich_form = rich_parts(text).is_some();
         std::iter::once(place)
@@ -374,7 +418,28 @@ impl Slots {
             return;
         }
         let order = copy.order.expect("released");
+        let ticket = send.ticket.clone();
+        let scratch = scratch_bytes(send.text());
+        if ticket.resize(scratch).is_err() {
+            copy.retry = Some(Instant::now() + Duration::from_secs(1));
+            copy.stage = Stage::Finish(send.part, ResultOf::NotSent);
+            return;
+        }
         let op = copy.render(&send);
+        // Rich refusal needs the split again when its Done arrives.
+        let bytes = weight(&op, true).1;
+        if ticket
+            .resize(if target.rich {
+                bytes.max(scratch)
+            } else {
+                bytes
+            })
+            .is_err()
+        {
+            copy.retry = Some(Instant::now() + Duration::from_secs(1));
+            copy.stage = Stage::Finish(send.part, ResultOf::NotSent);
+            return;
+        }
         self.handed += 1;
         let seq = self.handed;
         let fence = Fence::answer();
@@ -384,7 +449,7 @@ impl Slots {
         self.close_turn_message(at);
         self.below_mirror_status(at, false);
         let op = self.voiced(&Work::Content, op);
-        self.dispatch.push_answer(seq, order, op, fence);
+        self.dispatch.push_answer(seq, order, op, fence, ticket);
     }
 
     pub(in crate::hub::slots) fn answer_result(

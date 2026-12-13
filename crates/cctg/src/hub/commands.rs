@@ -1,6 +1,6 @@
 //! `/brief [n] [session-id-prefix]` and `/full [n] [session-id-prefix]`.
 //!
-//! One worker answers commands in arrival order, so the chunks of two replies
+//! One worker prepares commands in arrival order; within each chat replies
 //! never interleave. The hub reads no transcript (TASK-034): the worker asks
 //! the slot actor ([`TranscriptAsk`]), which picks the session and has its
 //! agent render the text on the session's machine. A session without such an
@@ -16,8 +16,10 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 use transcript::{SplitOptions, split_for_telegram};
 
+use super::answers::pool::Ticket;
 use super::api::{ApiError, Document};
 use super::chat::{Chat, Place};
+use super::handoff::{Handoff, Inbox};
 use super::registry::{Registry, SessionKind};
 use super::scheduler::{Op, Outbox, Outcome, Priority};
 use super::updates::Inbound;
@@ -192,6 +194,15 @@ pub trait TranscriptSource: Send + Sync + 'static {
         command: TranscriptCommand,
     ) -> impl Future<Output = Prepared> + Send;
 
+    fn prepare_charged(
+        &self,
+        place: Place,
+        command: TranscriptCommand,
+        _ticket: Ticket,
+    ) -> impl Future<Output = Prepared> + Send {
+        self.prepare(place, command)
+    }
+
     /// A command in `place` and its answer are in the topic now: below the
     /// status message (TASK-062).
     fn posted(&self, _place: Place) {}
@@ -201,6 +212,7 @@ pub trait TranscriptSource: Send + Sync + 'static {
 /// answered exactly once through `answer`.
 #[derive(Debug)]
 pub struct TranscriptAsk {
+    pub(super) ticket: Option<Ticket>,
     /// Where the command was written.
     pub place: Place,
     pub command: TranscriptCommand,
@@ -223,8 +235,29 @@ impl TranscriptSource for Asks {
     }
 
     async fn prepare(&self, place: Place, command: TranscriptCommand) -> Prepared {
+        self.ask(place, command, None).await
+    }
+
+    async fn prepare_charged(
+        &self,
+        place: Place,
+        command: TranscriptCommand,
+        ticket: Ticket,
+    ) -> Prepared {
+        self.ask(place, command, Some(ticket)).await
+    }
+}
+
+impl Asks {
+    async fn ask(
+        &self,
+        place: Place,
+        command: TranscriptCommand,
+        ticket: Option<Ticket>,
+    ) -> Prepared {
         let (answer, answered) = oneshot::channel();
         let ask = TranscriptAsk {
+            ticket,
             place,
             command,
             answer,
@@ -324,6 +357,8 @@ pub enum Unavailable {
     Unreadable,
     /// Over what the agent renders or the hub takes.
     TooLarge,
+    /// The same rendering could fit after pending deliveries finish.
+    Busy,
     /// The agent did not answer in time.
     NoAnswer,
     /// The agent's link closed (an update, a reconnect) before the answer.
@@ -361,6 +396,9 @@ pub fn unavailable(why: Unavailable, session_id: &str) -> Prepared {
         Unavailable::Unreadable => format!("Транскрипт сессии {short} не читается."),
         Unavailable::TooLarge => {
             format!("Транскрипт сессии {short} в этом виде слишком большой; уменьшите n.")
+        }
+        Unavailable::Busy => {
+            format!("Сессия {short}: очередь доставки заполнена, повторите запрос позже.")
         }
         Unavailable::NoAnswer => {
             format!("Агент сессии {short} не ответил вовремя, попробуйте ещё раз.")
@@ -489,68 +527,154 @@ pub async fn deliver(outbox: &Outbox, place: Place, reply: &Reply) -> Result<(),
     Ok(())
 }
 
-/// Answers one inbound message if it is a transcript command. Never panics and
-/// never stops the caller: every failure becomes a notice or a log line.
+struct Response {
+    place: Place,
+    command: Option<(View, usize)>,
+    prepared: Prepared,
+    ticket: Ticket,
+}
+
+// Four text chunks cannot contain more than this many UTF-8 bytes.
+const TEXT_BYTES: usize = transcript::TELEGRAM_TEXT_LIMIT * 3 * 4;
+
+async fn prepare<S: TranscriptSource>(
+    input: &Inbound,
+    source: &S,
+    bot: Option<&str>,
+    ticket: Ticket,
+) -> Option<Response> {
+    let place = input.place();
+    let text = input.text.as_deref()?;
+    let (command, mut prepared) = match parse(text, bot) {
+        Parsed::NotOurs => {
+            if text.trim_start().starts_with('/') {
+                debug!("unknown slash command");
+            }
+            return None;
+        }
+        Parsed::Usage => (None, Prepared::Notice(USAGE.to_owned())),
+        Parsed::Command(cmd) => (
+            Some((cmd.view, cmd.prompts)),
+            source.prepare_charged(place, cmd, ticket.clone()).await,
+        ),
+    };
+    let bytes = match &prepared {
+        Prepared::Notice(text) => 16 * text.capacity(),
+        Prepared::Transcript(reply) if reply.body.len() > TEXT_BYTES => reply.body.capacity(),
+        Prepared::Transcript(reply) => {
+            // Source plus split, document tail, one JSON request in flight.
+            reply.body.capacity() + 2 * reply.body.len() + 16 * reply.body.len().min(TEXT_BYTES / 4)
+        }
+    };
+    if ticket.resize(8192 + bytes).is_err() {
+        prepared = Prepared::Notice(DELIVERY_FAILURE_NOTICE.to_owned());
+        if ticket.resize(4096).is_err() {
+            warn!("transcript delivery backlog full");
+            return None;
+        }
+    }
+    Some(Response {
+        place,
+        command,
+        prepared,
+        ticket,
+    })
+}
+
+impl Response {
+    async fn send(self, outbox: &Outbox) {
+        let Self {
+            place,
+            command,
+            prepared,
+            ticket,
+        } = self;
+        let queue = outbox.charged(ticket);
+        let (result, session) = match prepared {
+            Prepared::Transcript(mut reply) => {
+                let result = if reply.body.len() > TEXT_BYTES {
+                    let body = std::mem::take(&mut reply.body);
+                    send_document(&queue, place, &reply, body).await
+                } else {
+                    deliver(&queue, place, &reply).await
+                };
+                (result, Some(reply.short_id))
+            }
+            Prepared::Notice(notice) => (send_text(&queue, place, notice).await, None),
+        };
+        match (result, command) {
+            (Ok(()), Some((view, prompts))) => info!(
+                ?view,
+                prompts,
+                session = session.as_deref().unwrap_or("-"),
+                "transcript command answered"
+            ),
+            (Err(error), cmd) => {
+                warn!(view=?cmd.map(|(v,_)| v), %error, "transcript command reply failed");
+                send_delivery_failure_notice(&queue, place, &error).await;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub async fn handle<S: TranscriptSource>(
     input: &Inbound,
     outbox: &Outbox,
     source: &Arc<S>,
     bot_username: Option<&str>,
 ) {
-    let Some(text) = input.text.as_deref() else {
-        return;
-    };
-    let place = input.place();
-    let command = match parse(text, bot_username) {
-        Parsed::NotOurs => {
-            if text.trim_start().starts_with('/') {
-                debug!("unknown slash command");
-            }
-            return;
-        }
-        Parsed::Usage => {
-            if let Err(error) = send_text(outbox, place, USAGE.to_owned()).await {
-                warn!(%error, "usage reply failed");
-                send_delivery_failure_notice(outbox, place, &error).await;
-            }
-            return;
-        }
-        Parsed::Command(command) => command,
-    };
-    let view = command.view;
-    let prompts = command.prompts;
-    let prepared = source.prepare(place, command).await;
-    let (result, session) = match &prepared {
-        Prepared::Transcript(reply) => (
-            deliver(outbox, place, reply).await,
-            Some(reply.short_id.as_str()),
-        ),
-        Prepared::Notice(notice) => (send_text(outbox, place, notice.clone()).await, None),
-    };
-    match result {
-        Ok(()) => info!(
-            ?view,
-            prompts,
-            session = session.unwrap_or("-"),
-            "transcript command answered"
-        ),
-        Err(error) => {
-            warn!(?view, %error, "transcript command reply failed");
-            send_delivery_failure_notice(outbox, place, &error).await;
-        }
+    if let Ok(ticket) =
+        outbox
+            .pool
+            .ticket(super::answers::pool::Lane::Background(input.chat), 1, 2048)
+        && let Some(reply) = prepare(input, source.as_ref(), bot_username, ticket).await
+    {
+        reply.send(outbox).await;
     }
 }
 
-/// Handles commands one at a time until the sender side is dropped.
 pub async fn serve<S: TranscriptSource>(
-    mut inbox: mpsc::UnboundedReceiver<Inbound>,
+    inbox: mpsc::UnboundedReceiver<Inbound>,
     outbox: Outbox,
     source: Arc<S>,
     bot_username: Option<String>,
 ) {
-    while let Some(input) = inbox.recv().await {
-        handle(&input, &outbox, &source, bot_username.as_deref()).await;
-        source.posted(input.place());
+    serve_queued(Inbox::Legacy(inbox), outbox, source, bot_username).await;
+}
+
+pub(super) async fn serve_queued<S: TranscriptSource>(
+    mut inbox: Inbox<Inbound>,
+    outbox: Outbox,
+    source: Arc<S>,
+    bot_username: Option<String>,
+) {
+    let mut deliveries = Handoff::new();
+    let mut open = true;
+    while open || !deliveries.idle() {
+        tokio::select! {
+            () = deliveries.next(), if !deliveries.idle() => {},
+            item = inbox.recv(&outbox.pool), if open => {
+                let Some((input,ticket)) = item else { open = false; continue };
+                let place = input.place();
+                let preparing = prepare(&input, source.as_ref(), bot_username.as_deref(), ticket);
+                tokio::pin!(preparing);
+                let reply = loop {
+                    tokio::select! {
+                        () = deliveries.next(), if !deliveries.idle() => {},
+                        result = &mut preparing => break result,
+                    }
+                };
+                if let Some(reply) = reply {
+                    let source = source.clone();
+                    let queue = outbox.clone();
+                    deliveries.push(Some(place.chat),async move {
+                        reply.send(&queue).await;
+                        source.posted(place);
+                    });
+                } else { source.posted(place); }
+            }
+        }
     }
 }
 
@@ -1006,6 +1130,7 @@ mod tests {
             Unavailable::Refused,
             Unavailable::Unreadable,
             Unavailable::TooLarge,
+            Unavailable::Busy,
             Unavailable::NoAnswer,
             Unavailable::LinkLost,
             Unavailable::Failed,

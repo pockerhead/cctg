@@ -38,6 +38,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use super::answers::pool::{Lane, Pool, Ticket};
 use super::chat::{Chat, MessageKey, Place};
 use super::registry::TwinLink;
 use super::scheduler::{Op, Priority};
@@ -88,7 +89,7 @@ struct Send {
     /// The twin's own answer: `Some(None)` when it made no message.
     answer: Option<Option<i64>>,
     /// The newest call about the primary message while this is on its way.
-    queued: Option<(Op, Priority)>,
+    queued: Option<(Op, Priority, Option<Ticket>)>,
     /// Taken away when its primary send made no message.
     ghost: bool,
     /// Its link is kept across a restart.
@@ -130,6 +131,7 @@ pub enum Follow {
     /// A call kept for a twin whose id is known now: `op` is about the
     /// primary message, to be pointed at `twin`.
     Write {
+        ticket: Option<Ticket>,
         twin: MessageKey,
         op: Op,
         priority: Priority,
@@ -140,6 +142,7 @@ pub enum Follow {
 
 #[derive(Debug, Default)]
 pub struct Mirror {
+    pub(super) pool: Option<Pool>,
     next: u64,
     sends: HashMap<u64, Send>,
     /// Twin sends by the dispatch number of their primary send.
@@ -271,8 +274,12 @@ impl Mirror {
                     });
                     self.changed = true;
                 }
-                send.queued
-                    .map(|(op, priority)| Follow::Write { twin, op, priority })
+                send.queued.map(|(op, priority, ticket)| Follow::Write {
+                    twin,
+                    op,
+                    priority,
+                    ticket,
+                })
             }
             (Primary::Key(primary), None) => {
                 self.set(primary, send.to, Twin::Lost);
@@ -380,9 +387,26 @@ impl Mirror {
                 Twin::Lost => writes.push(Write::Lost(to.chat)),
                 Twin::Sending(id) => {
                     if let Some(send) = self.sends.get_mut(&id)
-                        && !matches!(send.queued, Some((Op::Delete { .. }, _)))
+                        && !matches!(send.queued, Some((Op::Delete { .. }, ..)))
                     {
-                        send.queued = Some((op.clone(), priority));
+                        let ticket = if let Some(pool) = &self.pool {
+                            let lane = if priority == Priority::Prompt
+                                || matches!(op, Op::Delete { .. })
+                            {
+                                Lane::Interactive(to.chat)
+                            } else {
+                                Lane::Background(to.chat)
+                            };
+                            let (slots, bytes) = super::handoff::weight(op, false);
+                            let Ok(ticket) = pool.ticket(lane, slots, bytes) else {
+                                writes.push(Write::Lost(to.chat));
+                                continue;
+                            };
+                            Some(ticket)
+                        } else {
+                            None
+                        };
+                        send.queued = Some((op.clone(), priority, ticket));
                     }
                     writes.push(Write::Queued(id));
                 }
@@ -667,6 +691,7 @@ mod tests {
                 twin,
                 op,
                 priority: Priority::Prompt,
+                ..
             },
         ] = follows.as_slice()
         else {
