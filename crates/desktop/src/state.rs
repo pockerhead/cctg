@@ -176,8 +176,8 @@ pub struct State {
     pub(crate) name_draft: TextEdit,
     pub(crate) ws_draft: TextEdit,
     pub(crate) composer: TextEdit,
-    // Local-only scratch field for a refused echo of an ended root. Never sent.
-    pub(crate) recovery: (String, TextEdit),
+    // Local edits by (ended root, refused echo). Never sent.
+    pub(crate) recovery: HashMap<(String, String), TextEdit>,
     pub(crate) questions: HashMap<String, QuestionDraft>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) ws_edited: bool,
@@ -303,7 +303,7 @@ impl State {
             name_draft: TextEdit::new(driver::default_name()),
             ws_draft: TextEdit::new(driver::page_ws().unwrap_or_default()),
             composer: TextEdit::new(""),
-            recovery: (String::new(), TextEdit::new("")),
+            recovery: HashMap::new(),
             questions: HashMap::new(),
             #[cfg(target_arch = "wasm32")]
             ws_edited: false,
@@ -395,7 +395,7 @@ impl State {
             self.visit = Default::default();
             self.hubs_open = false;
             self.composer.clear();
-            self.recovery = (String::new(), TextEdit::new(""));
+            self.recovery.clear();
             self.open = None;
             self.tree.clear();
             self.expanded.clear();

@@ -453,12 +453,21 @@ try {
                     document.dispatchEvent(new Event('visibilitychange'));
                 });
                 assert.deepEqual(await active(), [false, true]);
-                await click(composer);
+                // Rune moves the focused field out of the accessibility mirror.
+                const composerFocused = () => {
+                    const el = document.activeElement;
+                    return el instanceof HTMLTextAreaElement && el.getAttribute('aria-label') === 'Сообщение в сессию';
+                };
+                const focusComposer = async () => {
+                    if (!await page.evaluate(composerFocused)) await click(composer);
+                    await page.waitForFunction(composerFocused);
+                };
+                await focusComposer();
                 await button('Хабы · Непрочитанные: 7').waitFor();
                 await page.keyboard.insertText(rejected);
                 await page.keyboard.press('Enter');
                 await button('Изменить').waitFor();
-                await click(composer);
+                await focusComposer();
                 await page.keyboard.insertText('другой запрос');
                 await page.keyboard.press('Enter');
                 await mirror.getByText('Новый ответ', {exact: true}).waitFor();

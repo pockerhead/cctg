@@ -267,7 +267,7 @@ fn delivery_error(s: &State, t: &Tokens, mut block: El, session: &str, ended: bo
             "Сначала освободите поле. "
         };
         let line = format!("Не отправлено ({count}). {hint}{notice}");
-        let editing = ended && s.recovery.0 == echo.echo;
+        let recovery_key = (edit_session.clone(), edit_token.clone());
         block = block.child(
             row()
                 .key("delivery-error")
@@ -293,12 +293,11 @@ fn delivery_error(s: &State, t: &Tokens, mut block: El, session: &str, ended: bo
                     move |s, tx| {
                         if ended {
                             if ended_root(s) == Some(&edit_session) {
-                                if s.recovery.0 != edit_token {
-                                    s.recovery = (
-                                        edit_token.clone(),
-                                        rune::edit::TextEdit::new(echo.text.clone()),
-                                    );
-                                }
+                                s.recovery
+                                    .entry((edit_session.clone(), edit_token.clone()))
+                                    .or_insert_with(|| {
+                                        rune::edit::TextEdit::new(echo.text.clone())
+                                    });
                                 tx.focus("recovery-editor", true);
                             }
                         } else if s.composer_session().as_ref() == Some(&edit_session)
@@ -318,9 +317,8 @@ fn delivery_error(s: &State, t: &Tokens, mut block: El, session: &str, ended: bo
                             || s.composer_session().as_ref() == Some(&dismiss_session)
                         {
                             s.client.take_failed_echo(&dismiss_session, &echo.echo);
-                            if s.recovery.0 == echo.echo {
-                                s.recovery = (String::new(), rune::edit::TextEdit::new(""));
-                            }
+                            s.recovery
+                                .remove(&(dismiss_session.clone(), echo.echo.clone()));
                             if !ended {
                                 tx.focus(keys::COMPOSER, true);
                             }
@@ -329,9 +327,9 @@ fn delivery_error(s: &State, t: &Tokens, mut block: El, session: &str, ended: bo
                     .label("Скрыть ошибку доставки"),
                 ),
         );
-        if editing {
+        if ended && let Some(draft) = s.recovery.get(&recovery_key) {
             block = block.child(
-                text_input(&s.recovery.1, type_::BODY)
+                text_input(draft, type_::BODY)
                     .key("recovery-editor")
                     .label("Отклонённое сообщение — только для правки и копирования")
                     .w_full()
@@ -339,7 +337,11 @@ fn delivery_error(s: &State, t: &Tokens, mut block: El, session: &str, ended: bo
                     .padding(10.)
                     .color(t.text)
                     .fill(t.raised)
-                    .on_edit(|s: &mut State| &mut s.recovery.1),
+                    .on_edit(move |s: &mut State| {
+                        s.recovery
+                            .entry(recovery_key.clone())
+                            .or_insert_with(|| rune::edit::TextEdit::new(""))
+                    }),
             );
         }
     }

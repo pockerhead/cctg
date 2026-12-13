@@ -1994,6 +1994,58 @@ mod unread_ui {
     }
 
     #[test]
+    fn ended_refusals_keep_independent_edits() {
+        let mut lost = vec![];
+        for size in [(1440., 900.), (390., 844.)] {
+            let (mut rt, wire) = setup(size);
+            open(&mut rt, 1);
+            let (a, _) = submit(&mut rt, &wire, "first prompt");
+            let (b, _) = submit(&mut rt, &wire, "second prompt");
+            let mut parent = rt.state.client.fleet().sessions[PARENT].clone();
+            parent.ended = true;
+            parent.channel = false;
+            frame(
+                &mut rt,
+                HubFrontMsg::Event {
+                    seq: 12,
+                    event: Event::SessionUpsert(Box::new(parent)),
+                },
+            );
+            for (op, original, edit) in [
+                (a, "first prompt", "edit-one"),
+                (b, "second prompt", "edit-two"),
+            ] {
+                frame(
+                    &mut rt,
+                    HubFrontMsg::ActionAck {
+                        op,
+                        outcome: ActionOutcome::Refused {
+                            kind: RefusalKind::Offline,
+                            notice: "Offline".into(),
+                        },
+                    },
+                );
+                click(&mut rt, "edit-failure");
+                assert!(has(&rt, original));
+                typed(&mut rt, edit);
+                assert!(has(&rt, edit));
+            }
+            click(&mut rt, "dismiss-failure");
+            click(&mut rt, "edit-failure");
+            if !has(&rt, "edit-one") {
+                lost.push(size);
+            }
+            assert!(!has(&rt, "edit-two"));
+            assert!(
+                !sent_frames(&wire)
+                    .iter()
+                    .any(|f| matches!(f, FrontMsg::Submit { .. }))
+            );
+        }
+        assert!(lost.is_empty(), "lost first edit at {lost:?}");
+    }
+
+    #[test]
     fn ended_refusal_stays_local_in_both_event_orders() {
         for size in [(1440., 900.), (390., 844.)] {
             for ended_first in [false, true] {
