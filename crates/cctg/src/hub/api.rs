@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::chat::{Chat, Place};
 use super::config::{BotToken, FloodScope, ProxyUrl};
-use super::flood::{Attempt, BotKey, Gate, Method, Queue, WaitSource};
+use super::flood::{Attempt, BotKey, Gate, Method, PausePhase, Queue, WaitSource};
 use super::scheduler::Limits;
 
 pub const TELEGRAM_API: &str = "https://api.telegram.org";
@@ -457,9 +457,12 @@ struct Pending429<'a> {
 
 impl Drop for Pending429<'_> {
     fn drop(&mut self) {
-        self.api
-            .gate
-            .apply_pause(self.attempt, self.wait, self.received, true);
+        self.api.gate.apply_pause(
+            self.attempt,
+            self.wait,
+            self.received,
+            PausePhase::FinishBody,
+        );
         self.api.floods.note(Instant::now());
     }
 }
@@ -596,6 +599,29 @@ impl BotApi {
         result
     }
 
+    fn begin_429(&self, attempt: Attempt, header: Duration) -> Pending429<'_> {
+        let received = tokio::time::Instant::now();
+        // A valid JSON hint may be shorter than the malformed-body fallback.
+        self.gate.apply_pause(
+            attempt,
+            header.max(MIN_RETRY_AFTER),
+            received,
+            PausePhase::Headers,
+        );
+        let mut attempt = attempt;
+        attempt.wait_source = if header > FALLBACK_RETRY_AFTER {
+            WaitSource::Header
+        } else {
+            WaitSource::Fallback
+        };
+        Pending429 {
+            api: self,
+            attempt,
+            received,
+            wait: header.max(FALLBACK_RETRY_AFTER),
+        }
+    }
+
     async fn start(
         &self,
         method: Method,
@@ -609,24 +635,7 @@ impl BotApi {
             .await?;
         let response = self.http.execute(request).await.map_err(ApiError::http)?;
         let header = retry_header(&response);
-        let pending = (response.status().as_u16() == 429).then(|| {
-            let received = tokio::time::Instant::now();
-            // A valid JSON hint may be shorter than the malformed-body fallback.
-            self.gate
-                .apply_pause(attempt, header.max(MIN_RETRY_AFTER), received, false);
-            let mut attempt = attempt;
-            attempt.wait_source = if header > FALLBACK_RETRY_AFTER {
-                WaitSource::Header
-            } else {
-                WaitSource::Fallback
-            };
-            Pending429 {
-                api: self,
-                attempt,
-                received,
-                wait: header.max(FALLBACK_RETRY_AFTER),
-            }
-        });
+        let pending = (response.status().as_u16() == 429).then(|| self.begin_429(attempt, header));
         #[cfg(test)]
         let _ = tests::HEADERS.try_with(|seen| seen.notify_one());
         Ok((attempt, response, header, pending))
@@ -2001,6 +2010,91 @@ mod tests {
             assert!(!text.contains(&secret), "token leaked: {text}");
             assert!(!text.contains("777:"), "bot id leaked: {text}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_429_bodies_release_independently_at_valid_short_expiry() {
+        use crate::hub::flood::Class;
+        use tokio::time::{Instant as Clock, advance};
+        let api = test_api("http://127.0.0.1");
+        let start = || api.gate.start(Method::GetUpdates, None, api.queue).unwrap();
+        let mut first = start();
+        let mut second = start();
+        let one = api.begin_429(first, Duration::ZERO);
+        let two = api.begin_429(second, Duration::ZERO);
+        let blocked = || api.gate.ready(Some(Chat::GROUP), Clock::now()).at > Clock::now();
+        let body = br#"{"ok":false,"parameters":{"retry_after":1}}"#;
+        for (attempt, pending) in [(&mut first, one), (&mut second, two)] {
+            advance(Duration::from_secs(2)).await;
+            assert!(blocked());
+
+            let result =
+                response_result::<IgnoredAny>(429, body, Duration::ZERO, &mut attempt.wait_source);
+            assert!(
+                matches!(api.committed(*attempt, result, Some(pending)).await, Err(ApiError::RetryAfter(d)) if d == MIN_RETRY_AFTER)
+            );
+            assert!(blocked());
+        }
+        advance(MIN_RETRY_AFTER).await;
+        assert!(!blocked());
+        assert_eq!(api.floods().count(Instant::now()), 2);
+        assert_eq!(api.gate.count(Method::GetUpdates, Class::None).0, 2);
+    }
+
+    async fn delayed_poll(header: &str, body: &[u8], expected: u64) {
+        use crate::hub::flood::Class;
+        let headers = http_answer(
+            "429 Busy",
+            &format!("{header}Content-Length: {}\r\n", body.len()),
+            b"",
+        );
+        let (release, barrier) = tokio::sync::oneshot::channel();
+        let (url, _) = split_server(
+            vec![headers],
+            Default::default(),
+            Some((barrier, body.to_vec())),
+        )
+        .await;
+        let api = test_api(&url);
+        let received = Arc::new(tokio::sync::Notify::new());
+        let client = api.clone();
+        let call = tokio::spawn(HEADERS.scope(received.clone(), async move {
+            client.get_updates(None, Duration::ZERO).await
+        }));
+        tokio::time::timeout(Duration::from_secs(5), received.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        let blocked = matches!(
+            api.gate
+                .start(Method::GetChat, Some(Chat::GROUP), api.queue),
+            Err(ApiError::Deferred(_))
+        );
+        release.send(()).unwrap();
+        assert!(
+            matches!(call.await.unwrap(), Err(ApiError::RetryAfter(d)) if d.as_secs() == expected)
+        );
+        assert_eq!(api.floods().count(Instant::now()), 1);
+        assert_eq!(api.gate.count(Method::GetUpdates, Class::None).0, 1);
+        assert!(blocked, "admitted before body, expected {expected}");
+        let now = tokio::time::Instant::now();
+        let left = api.gate.ready(None, now).at - now;
+        assert!(left <= Duration::from_secs(expected) && left > Duration::from_secs(expected - 1));
+    }
+
+    #[tokio::test]
+    async fn delayed_body_without_header() {
+        delayed_poll("", b"bad", 5).await;
+    }
+
+    #[tokio::test]
+    async fn delayed_body_after_short_header() {
+        delayed_poll(
+            "Retry-After: 2\r\n",
+            br#"{"ok":false,"parameters":{"retry_after":40000}}"#,
+            40000,
+        )
+        .await;
     }
 
     #[tokio::test]

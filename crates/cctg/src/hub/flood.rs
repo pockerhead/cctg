@@ -174,6 +174,13 @@ struct Count {
     depth: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PausePhase {
+    Headers,
+    FinishBody,
+    Standalone,
+}
+
 struct State {
     policy: FloodScope,
     group: Option<BucketConfig>,
@@ -188,6 +195,8 @@ struct State {
     reservations: Arc<tokio::sync::Mutex<()>>,
     // An unrepresentable wait is a hold, never an instant retry.
     pauses: HashMap<Scope, Option<Instant>>,
+    // One entry per affected scope, bounded by live HTTP responses, not timers.
+    pending_bodies: HashMap<Scope, usize>,
     health: health::Health,
     recent: diagnostics::Recent,
     #[cfg(test)]
@@ -283,10 +292,11 @@ impl State {
             hold = Some(Hold::Verification);
         }
         let mut apply = |scope| {
-            if self
-                .store
-                .as_ref()
-                .is_some_and(|store| store.committing_pause(scope))
+            if self.pending_bodies.contains_key(&scope)
+                || self
+                    .store
+                    .as_ref()
+                    .is_some_and(|store| store.committing_pause(scope))
             {
                 at = at.max(now + REVISIT);
                 hold.get_or_insert(Hold::Committing);
@@ -374,6 +384,7 @@ impl Gate {
                 unchecked: HashSet::new(),
                 reservations: Arc::default(),
                 pauses: HashMap::new(),
+                pending_bodies: HashMap::new(),
                 health: health::Health::default(),
                 recent: diagnostics::Recent::new(),
                 #[cfg(test)]
@@ -576,7 +587,7 @@ impl Gate {
     }
 
     pub fn pause(&self, attempt: Attempt, wait: Duration) {
-        self.apply_pause(attempt, wait, Instant::now(), true);
+        self.apply_pause(attempt, wait, Instant::now(), PausePhase::Standalone);
     }
 
     // Headers already forbid admission. Only the final observation (including
@@ -586,7 +597,7 @@ impl Gate {
         attempt: Attempt,
         wait: Duration,
         received: Instant,
-        finalize: bool,
+        phase: PausePhase,
     ) {
         let mut state = self.state();
         let now = Instant::now();
@@ -605,13 +616,31 @@ impl Gate {
                 .as_ref()
                 .is_none_or(|store| store.representable(now, *end))
         });
-        let mut end = state.extend(scope, until);
-        state.record(scope, false, now, end);
+        // Replace the in-flight fence with the final deadline under one lock.
+        let mut apply = |scope, until| {
+            match phase {
+                PausePhase::Headers => *state.pending_bodies.entry(scope).or_default() += 1,
+                PausePhase::FinishBody => {
+                    let count = state
+                        .pending_bodies
+                        .get_mut(&scope)
+                        .expect("paired 429 headers");
+                    *count -= 1;
+                    if *count == 0 {
+                        state.pending_bodies.remove(&scope);
+                    }
+                }
+                PausePhase::Standalone => {}
+            }
+            let end = state.extend(scope, until);
+            state.record(scope, false, now, end);
+            end
+        };
+        let mut end = apply(scope, until);
         if let Some(Chat::Group(group)) = attempt.chat {
-            end = state.extend(Scope::Forum(group), end);
-            state.record(Scope::Forum(group), false, now, end);
+            end = apply(Scope::Forum(group), end);
         }
-        if !finalize {
+        if matches!(phase, PausePhase::Headers) {
             return;
         }
         if let Some(bucket) = attempt
