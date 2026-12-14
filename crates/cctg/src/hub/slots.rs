@@ -13179,14 +13179,18 @@ impl Slots {
                 // An old pin of a live slot moves once, one slot at a time,
                 // whatever came below it; a dead slot's is only unpinned (below)
                 // and moves with the slot's next activity.
-                let buried = !self.options.status_forum_only
-                    && status.is_some_and(|status| {
-                        if status.pinned {
-                            live && !migrating.contains(&place.chat)
-                        } else {
-                            bottom.is_some_and(|bottom| bottom.buries(status.message_id))
-                        }
-                    });
+                let buried = status.is_some_and(|status| {
+                    if self.options.status_forum_only {
+                        // A hint from another view or a failed send is not proof
+                        // that a message landed below this forum status.
+                        bottom.is_some_and(|bottom| bottom.last > status.message_id)
+                            && (!status.pinned || live && !migrating.contains(&place.chat))
+                    } else if status.pinned {
+                        live && !migrating.contains(&place.chat)
+                    } else {
+                        bottom.is_some_and(|bottom| bottom.buries(status.message_id))
+                    }
+                });
                 let shown = self.status_at_mut(slot, place);
                 if let Some(key) = message.filter(|_| buried && status.is_some_and(|s| !s.pinned)) {
                     if shown.buried_move.is_none_or(|(old, _)| old != key) {
@@ -40895,7 +40899,7 @@ again"
     }
 
     #[tokio::test(start_paused = true)]
-    async fn forum_only_status_stays_in_place_during_turns() {
+    async fn forum_only_status_moves_once_after_a_confirmed_forum_post() {
         use crate::wire::StreamItem;
         let dir = TempDir::new("slots-forum-only-status");
         let (mut slots, mut work) = shared_streaming(&dir, menu::Settings::default(), false);
@@ -40945,14 +40949,27 @@ again"
         tokio::time::advance(Duration::from_secs(3601)).await;
         slots.pump_status();
         slots.sync_mirror_status(slot);
-        assert!(all_work(&mut work).iter().all(|(_, op)| matches!(
-            op,
-            Op::Edit {
-                chat: Chat::GROUP,
-                message_id: 950,
-                ..
-            }
-        )));
+        assert!(
+            all_work(&mut work)
+                .iter()
+                .all(|(_, op)| !matches!(op, Op::Send { .. } | Op::Delete { .. }))
+        );
+        tokio::time::advance(DEBOUNCE + STATUS_EVERY).await;
+        slots.pump_status();
+        let [
+            (
+                Work::Status {
+                    job: job @ StatusJob::Replace { .. },
+                    ..
+                },
+                Op::Send {
+                    chat: Chat::GROUP, ..
+                },
+            ),
+        ] = <[_; 1]>::try_from(all_work(&mut work)).expect("one forum status replacement")
+        else {
+            panic!("expected one forum status replacement");
+        };
         assert_eq!(
             slots.registry.slots[0]
                 .view_mut(Chat::GROUP)
@@ -40960,6 +40977,44 @@ again"
                 .status_message(),
             Some(MessageKey::new(Chat::GROUP, 950))
         );
+        slots.pump_status();
+        assert!(all_work(&mut work).is_empty());
+        slots.on_done(Done::Posted {
+            seq: 0,
+            place: group_topic(),
+            message_id: Some(952),
+        });
+        slots.on_status_done(
+            slot,
+            job,
+            Some(Ok(Outcome::Sent(Message {
+                message_id: 952,
+                ..Message::default()
+            }))),
+        );
+        let [
+            (
+                Work::Retire(_),
+                Op::Delete {
+                    chat: Chat::GROUP,
+                    message_id: 950,
+                },
+            ),
+        ] = <[_; 1]>::try_from(all_work(&mut work))
+            .expect("retire only the old status after confirmation")
+        else {
+            panic!("expected retirement of old status");
+        };
+        assert_eq!(
+            slots.registry.slots[0]
+                .view_mut(Chat::GROUP)
+                .unwrap()
+                .status_message(),
+            Some(MessageKey::new(Chat::GROUP, 952))
+        );
+        tokio::time::advance(STATUS_EVERY * 2).await;
+        slots.pump_status();
+        assert!(all_work(&mut work).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
