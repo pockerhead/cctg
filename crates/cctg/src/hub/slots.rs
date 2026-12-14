@@ -10908,12 +10908,14 @@ impl Slots {
                 // Loud (decision 2026-09-24): the user asked to be told.
                 notify: true,
             };
-            if !self.send_messages(vec![op]) {
-                return;
-            }
+            // A rejected primary may already have queued its forum copies.
+            // Attempt the loud notice once; the status keeps the update button.
             if let Some(entry) = self.registry.sessions.get_mut(&session) {
                 entry.update_warned = Some(hub.clone());
                 self.registry.dirty = true;
+            }
+            if !self.send_messages(vec![op]) {
+                continue;
             }
             info!(
                 ordinal = self.ordinal(slot),
@@ -29529,6 +29531,40 @@ again"
         );
         slots.pump();
         assert_eq!(sent_texts(&fake).await.len(), 1, "warned once");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_private_warning_never_floods_its_forum() {
+        let dir = TempDir::new("slots-outdated-blocked");
+        let mut opts = private_options();
+        opts.build = Some(HUB_BUILD.into());
+        let mut slots = stalled_slots(&dir, opts);
+        slots.on_hook(&start(A, 10));
+        let owner = private_owner();
+        slots
+            .registry
+            .topic_created(SlotId(0), Chat::GROUP, 100, "t", None);
+        slots.registry.add_view(SlotId(0), owner);
+        slots
+            .registry
+            .topic_created(SlotId(0), owner, 700, "t", None);
+        let _agent = register_client(&mut slots, 1, client(OLD_BUILD, true));
+        let primary = Place::topic(owner, 700);
+        while slots.dispatch.room(Some(owner), false) {
+            slots
+                .hand_off(Work::Answer, message_op(primary, "busy".into()))
+                .unwrap();
+        }
+        let mut work = capture_dispatch(&mut slots);
+        for _ in 0..100 {
+            slots.warn_outdated();
+        }
+        let warnings = all_work(&mut work)
+            .into_iter()
+            .filter(|(_, op)| op.posts() == Some(Place::topic(Chat::GROUP, 100)))
+            .count();
+        assert_eq!(warnings, 1);
+        assert!(slots.gaps.is_empty());
     }
 
     #[tokio::test]
