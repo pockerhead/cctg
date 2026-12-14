@@ -357,7 +357,7 @@ impl Devices {
         }
     }
 
-    /// Changes on every revoke and enrollment; a link rechecks
+    /// Changes on every revoke, enrollment or owner change; a link rechecks
     /// [`Devices::is_active`] then.
     /// Subscribe before [`Devices::check`]: a revoke in between is seen.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -540,6 +540,10 @@ impl Devices {
         if let Err(error) = self.save(&inner.devices) {
             inner.devices[at].owner = before;
             return Err(error);
+        }
+        drop(inner);
+        if before != Some(owner) {
+            self.0.changes.send_modify(|count| *count += 1);
         }
         Ok(true)
     }

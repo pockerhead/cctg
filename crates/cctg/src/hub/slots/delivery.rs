@@ -21,7 +21,7 @@ struct Active {
 }
 
 pub(super) struct Dispatch {
-    outbox: Outbox,
+    pub(super) outbox: Outbox,
     tx: mpsc::Sender<Request>,
     done: mpsc::UnboundedSender<Done>,
     active: HashMap<u64, Active>,

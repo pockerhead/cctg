@@ -258,6 +258,7 @@ pub struct Client<T, S> {
     fleet: Fleet,
     feeds: Feeds,
     unread: Unread,
+    delivery: crate::delivery::Delivery,
     outbox: VecDeque<PendingOp>,
     upload: Option<Upload>,
     echoes: VecDeque<Echo>,
@@ -299,6 +300,7 @@ impl<T: Transport, S: Store> Client<T, S> {
             fleet: Fleet::default(),
             feeds: Feeds::default(),
             unread: Unread::default(),
+            delivery: Default::default(),
             outbox: VecDeque::new(),
             upload: None,
             echoes: VecDeque::new(),
@@ -326,6 +328,10 @@ impl<T: Transport, S: Store> Client<T, S> {
     pub fn feeds(&self) -> &Feeds {
         &self.feeds
     }
+    pub fn telegram_delivery(&self) -> &[proto::TelegramDestination] {
+        &self.delivery.rows
+    }
+
     pub fn unread(&self) -> &Unread {
         &self.unread
     }
@@ -475,15 +481,15 @@ impl<T: Transport, S: Store> Client<T, S> {
             }
             _ => None,
         };
-        match (wake, ack) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (wake, ack) => wake.or(ack),
-        }
+        [wake, ack, self.delivery.wake()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub fn on_tick(&mut self, now_ms: u64, jitter: u32) {
         self.jitter = jitter;
-        let mut changed = false;
+        let mut changed = self.delivery.tick(now_ms);
         let mut timed_out = Vec::new();
         for entry in &mut self.outbox {
             if entry.state == OpState::Sending && now_ms >= entry.deadline {
@@ -842,6 +848,7 @@ impl<T: Transport, S: Store> Client<T, S> {
                         CAP_DEVICES,
                         CAP_ITEMS,
                         CAP_UNREAD,
+                        proto::CAP_TELEGRAM_DELIVERY,
                         CAP_LIMIT_WINDOWS,
                         CAP_FILES,
                     ]
@@ -984,6 +991,7 @@ impl<T: Transport, S: Store> Client<T, S> {
                 frontend_id,
                 display_name,
             } if matches!(self.phase, Phase::Attaching) => {
+                self.delivery = Default::default();
                 self.unread.attach(proto::supports_unread(&caps));
                 if !self.unread.supported() {
                     self.feeds.forget_bindings();
@@ -1019,6 +1027,16 @@ impl<T: Transport, S: Store> Client<T, S> {
                 for frame in again {
                     self.send(&frame);
                 }
+            }
+            HubFrontMsg::TelegramDelivery {
+                epoch,
+                revision,
+                destinations,
+            } if matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|c| c == proto::CAP_TELEGRAM_DELIVERY))
+                && !self.fleet.awaiting_snapshot
+                && self.fleet.cursor().is_some_and(|c| c.epoch == epoch) =>
+            {
+                self.delivery.receive(epoch, revision, destinations, now);
             }
             HubFrontMsg::Unread {
                 cursor,
@@ -1058,6 +1076,7 @@ impl<T: Transport, S: Store> Client<T, S> {
                 self.fleet.awaiting_snapshot = true;
                 self.feeds.cancel_preview();
                 self.unread.suspend();
+                self.delivery.rows.clear();
                 if reason == Resync::Restarted {
                     // The hub's dedup book died with its epoch: unacked
                     // actions show as unknown and are never re-sent.
@@ -1174,6 +1193,7 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.transport.close();
         self.feeds.disconnected();
         self.unread.suspend();
+        self.delivery = Default::default();
         // The hub aborted the link's upload assembly with the link; its
         // bytes are dead weight from here on (TASK-112).
         self.upload = None;
@@ -1223,6 +1243,7 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.enrollment = None;
         self.fleet = Fleet::default();
         self.feeds = self.feeds.empty_account();
+        self.delivery = Default::default();
         self.unread.attach(false);
         self.outbox.clear();
         self.upload = None;

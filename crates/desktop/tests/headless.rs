@@ -2238,9 +2238,84 @@ mod unread_ui {
         assert_eq!(badge(&rt, "hub-all").as_deref(), Some("3"));
     }
 
+    fn delivery(rt: &mut Ui) {
+        use cctg_client_core::proto::{DeliveryState, TelegramDestination};
+        let destination = |label: &str, state, remaining_ms| TelegramDestination {
+            key: label.to_owned(),
+            label: label.to_owned(),
+            state,
+            remaining_ms,
+            backlog: 3,
+        };
+        frame(
+            rt,
+            HubFrontMsg::TelegramDelivery {
+                epoch: 1,
+                revision: 1,
+                destinations: vec![
+                    destination("Личный чат", DeliveryState::Telegram, 33_264_000),
+                    destination("Основной форум", DeliveryState::Local, 0),
+                ],
+            },
+        );
+    }
+
+    #[test]
+    fn telegram_delivery_fits_both_routes_and_keeps_the_composer_clear() {
+        for size in [(390., 844.), (1440., 900.)] {
+            let (mut rt, wire) = runtime(size);
+            join_with(
+                &mut rt,
+                &wire,
+                &[
+                    CAP_FLEET,
+                    CAP_ITEMS,
+                    CAP_ACTIONS,
+                    CAP_UNREAD,
+                    "telegram_delivery",
+                ],
+            );
+            hub_fleet(&mut rt);
+            delivery(&mut rt);
+            visible(&rt, "telegram-delivery");
+            assert!(has(&rt, "9:14:24"));
+            click(&mut rt, "telegram-delivery");
+            visible(&rt, "telegram-list");
+            assert!(has(&rt, "Личный чат") && has(&rt, "локальный лимит"));
+            click(&mut rt, "telegram-delivery");
+            open(&mut rt, 1);
+            click(&mut rt, "telegram-delivery");
+            let list = visible(&rt, "telegram-list");
+            let input = visible(&rt, "composer");
+            assert!(list.rect[1] + list.rect[3] <= input.rect[1]);
+            frame(
+                &mut rt,
+                HubFrontMsg::TelegramDelivery {
+                    epoch: 1,
+                    revision: 2,
+                    destinations: vec![],
+                },
+            );
+            assert!(find(&rt, "telegram-delivery").is_none());
+            visible(&rt, "composer");
+        }
+    }
+
     #[test]
     fn late_counts_exclude_unmounted_and_overscan_then_jump_exactly() {
-        let (mut rt, wire) = setup((390., 844.));
+        let (mut rt, wire) = runtime((390., 844.));
+        join_with(
+            &mut rt,
+            &wire,
+            &[
+                CAP_FLEET,
+                CAP_ITEMS,
+                CAP_ACTIONS,
+                CAP_UNREAD,
+                "telegram_delivery",
+            ],
+        );
+        hub_fleet(&mut rt);
         open(&mut rt, 1);
         items(
             &mut rt,
@@ -2269,6 +2344,10 @@ mod unread_ui {
         frames(&mut rt);
         assert!(viewed(&wire).is_empty());
         counts(&mut rt, 2, 210, [1, 0, 0, 0, 0]);
+        delivery(&mut rt);
+        rt.update(|s, _| s.client.on_tick(s.client.next_wake().unwrap(), 0));
+        settle(&mut rt);
+        assert!(has(&rt, "9:14:23"));
         assert!(viewed(&wire).is_empty());
         rt.update(|_, tx| tx.focus("jump-unread", true));
         typed(&mut rt, " ");

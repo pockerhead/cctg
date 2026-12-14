@@ -73,7 +73,7 @@ use super::items::{
     Watch, Watches,
 };
 use super::people::NO_NAME;
-use super::slots::{Action, ActionAsk, MAX_SUBMIT_TEXT, UnreadAsk, UnreadFeed};
+use super::slots::{Action, ActionAsk, DeliveryFeed, MAX_SUBMIT_TEXT, UnreadAsk, UnreadFeed};
 use super::updates::Routed;
 use crate::fleet::{Cursor, Snapshot};
 use crate::tls::Stream;
@@ -326,6 +326,8 @@ struct Link {
     /// `file_progress` goes out (TASK-112).
     accepts_files: bool,
     unread: Option<UnreadFeed>,
+    delivery: Option<DeliveryFeed>,
+    delivery_revision: u64,
     /// The link's one open upload (TASK-112).
     upload: Option<Upload>,
 }
@@ -588,12 +590,29 @@ impl Link {
             return self.send_bytes(proto::encode(&stripped)).await;
         }
         let frame = proto::encode(msg);
-        if matches!(msg, HubFrontMsg::Unread { .. }) && frame.len() > MAX_DOWN {
+        if matches!(
+            msg,
+            HubFrontMsg::Unread { .. } | HubFrontMsg::TelegramDelivery { .. }
+        ) && frame.len() > MAX_DOWN
+        {
             // A partial replacement would silently clear omitted topics.
             self.bye(Bye::TooLarge).await;
             return false;
         }
         self.send_bytes(frame).await
+    }
+
+    async fn send_delivery(&mut self, front: &Front, who: &Who) -> bool {
+        let Some(feed) = &mut self.delivery else {
+            return true;
+        };
+        let projection = feed.borrow_and_update().clone();
+        if let Some(reason) = access_denied(front, who) {
+            self.bye(reason).await;
+            return false;
+        }
+        self.delivery_revision += 1;
+        self.send(&projection.frame(self.delivery_revision)).await
     }
 
     async fn send_unread(&mut self, front: &Front, who: &Who) -> bool {
@@ -683,22 +702,20 @@ fn access_denied(front: &Front, who: &Who) -> Option<Bye> {
     }
 }
 
-async fn subscribe(tx: &mpsc::Sender<UnreadAsk>, who: &Who) -> Option<UnreadFeed> {
+async fn subscribe<T>(
+    tx: &mpsc::Sender<UnreadAsk>,
+    make: impl FnOnce(oneshot::Sender<T>) -> UnreadAsk,
+) -> Option<T> {
     let (reply, rx) = oneshot::channel();
     tokio::time::timeout(WRITE_TIMEOUT, async {
-        tx.send(UnreadAsk::Subscribe {
-            who: who.clone(),
-            reply,
-        })
-        .await
-        .ok()?;
+        tx.send(make(reply)).await.ok()?;
         rx.await.ok()
     })
     .await
     .ok()?
 }
 
-async fn unread_changed(feed: &mut Option<UnreadFeed>) -> bool {
+async fn feed_changed<T>(feed: &mut Option<watch::Receiver<T>>) -> bool {
     match feed {
         Some(rx) => rx.changed().await.is_ok(),
         None => std::future::pending().await,
@@ -743,34 +760,41 @@ pub async fn run_link(
         tagged_limits: false,
         accepts_files: false,
         unread: None,
+        delivery: None,
+        delivery_revision: 0,
         upload: None,
     };
-    let (since, wants_unread) = match tokio::time::timeout_at(deadline, up.recv()).await {
-        Ok(Some(Up::Frame(frame))) => match proto::decode_up(&frame) {
-            Ok(FrontMsg::AttachFrontend { since, caps, .. }) => {
-                link.tagged_limits = caps.iter().any(|cap| cap == CAP_LIMIT_WINDOWS);
-                link.accepts_files = caps.iter().any(|cap| cap == CAP_FILES);
-                (since, proto::supports_unread(&caps))
-            }
-            Err(FrameError::Version) => {
-                link.bye(Bye::Version).await;
-                return link.out.close().await;
-            }
-            _ => {
+    let (since, wants_unread, wants_delivery) =
+        match tokio::time::timeout_at(deadline, up.recv()).await {
+            Ok(Some(Up::Frame(frame))) => match proto::decode_up(&frame) {
+                Ok(FrontMsg::AttachFrontend { since, caps, .. }) => {
+                    link.tagged_limits = caps.iter().any(|cap| cap == CAP_LIMIT_WINDOWS);
+                    link.accepts_files = caps.iter().any(|cap| cap == CAP_FILES);
+                    (
+                        since,
+                        proto::supports_unread(&caps),
+                        caps.iter().any(|cap| cap == proto::CAP_TELEGRAM_DELIVERY),
+                    )
+                }
+                Err(FrameError::Version) => {
+                    link.bye(Bye::Version).await;
+                    return link.out.close().await;
+                }
+                _ => {
+                    link.error(ErrorCode::NotAttached, None).await;
+                    return link.out.close().await;
+                }
+            },
+            Ok(Some(Up::Binary)) => {
                 link.error(ErrorCode::NotAttached, None).await;
                 return link.out.close().await;
             }
-        },
-        Ok(Some(Up::Binary)) => {
-            link.error(ErrorCode::NotAttached, None).await;
-            return link.out.close().await;
-        }
-        Ok(Some(Up::TooLong)) => {
-            link.bye(Bye::TooLong).await;
-            return link.out.close().await;
-        }
-        Ok(Some(Up::Closed) | None) | Err(_) => return,
-    };
+            Ok(Some(Up::TooLong)) => {
+                link.bye(Bye::TooLong).await;
+                return link.out.close().await;
+            }
+            Ok(Some(Up::Closed) | None) | Err(_) => return,
+        };
     link.liveness.heard();
     if let Some(reason) = access_denied(&front, &who) {
         link.bye(reason).await;
@@ -796,13 +820,32 @@ pub async fn run_link(
         caps.push(CAP_FILES.to_owned());
     }
     if wants_unread && let Some(tx) = &front.unread {
-        let Some(feed) = subscribe(tx, &who).await else {
+        let Some(feed) = subscribe(tx, |reply| UnreadAsk::Subscribe {
+            who: who.clone(),
+            reply,
+        })
+        .await
+        else {
             link.bye(access_denied(&front, &who).unwrap_or(Bye::Stopping))
                 .await;
             return link.out.close().await;
         };
         link.unread = Some(feed);
         caps.push(proto::CAP_UNREAD.to_owned());
+    }
+    if wants_delivery && let Some(tx) = &front.unread {
+        let Some(feed) = subscribe(tx, |reply| UnreadAsk::Delivery {
+            who: who.clone(),
+            reply,
+        })
+        .await
+        else {
+            link.bye(access_denied(&front, &who).unwrap_or(Bye::Stopping))
+                .await;
+            return link.out.close().await;
+        };
+        link.delivery = Some(feed);
+        caps.push(proto::CAP_TELEGRAM_DELIVERY.to_owned());
     }
     let attached = HubFrontMsg::Attached {
         caps,
@@ -812,6 +855,7 @@ pub async fn run_link(
     if !link.send(&attached).await
         || !link.start(start, &front.devices).await
         || !link.send_unread(&front, &who).await
+        || !link.send_delivery(&front, &who).await
     {
         return link.out.close().await;
     }
@@ -1021,13 +1065,17 @@ async fn relay(
                     };
                     let (start, next) = Feed::start(attached, Viewer::Owner);
                     feed = next;
-                    if !link.start(start, &front.devices).await || !link.send_unread(front, who).await {
+                    if !link.start(start, &front.devices).await || !link.send_unread(front, who).await || !link.send_delivery(front, who).await {
                         return;
                     }
                 }
                 FeedItem::Closed => return link.bye(Bye::Stopping).await,
             },
-            open = unread_changed(&mut link.unread) => {
+            open = feed_changed(&mut link.delivery) => {
+                if !open { return link.bye(access_denied(front, who).unwrap_or(Bye::Stopping)).await; }
+                if !link.send_delivery(front, who).await { return; }
+            }
+            open = feed_changed(&mut link.unread) => {
                 if !open { return link.bye(Bye::Stopping).await; }
                 if !link.send_unread(front, who).await { return; }
             }
@@ -1539,6 +1587,8 @@ mod tests {
             tagged_limits: false,
             accepts_files: false,
             unread: Some(unread),
+            delivery: None,
+            delivery_revision: 0,
             upload: None,
         };
         let (_up_tx, mut up) = mpsc::channel(4);
@@ -1640,6 +1690,8 @@ mod tests {
                     tagged_limits,
                     accepts_files: false,
                     unread: None,
+                    delivery: None,
+                    delivery_revision: 0,
                     upload: None,
                 },
             )
@@ -1717,6 +1769,8 @@ mod tests {
             tagged_limits: false,
             accepts_files: true,
             unread: None,
+            delivery: None,
+            delivery_revision: 0,
             upload: None,
         };
         // The happy path: start, two chunks, one Action::File.
@@ -2180,6 +2234,8 @@ mod tests {
             tagged_limits: false,
             accepts_files: false,
             unread: None,
+            delivery: None,
+            delivery_revision: 0,
             upload: None,
         };
         let sent = tokio::spawn(async move { link.snapshot(snapshot, &devices).await });
@@ -2260,6 +2316,8 @@ mod tests {
             tagged_limits: false,
             accepts_files: false,
             unread: None,
+            delivery: None,
+            delivery_revision: 0,
             upload: None,
         };
         let (up, mut up_rx) = mpsc::channel(16);
@@ -2423,6 +2481,8 @@ mod tests {
             tagged_limits: false,
             accepts_files: false,
             unread: None,
+            delivery: None,
+            delivery_revision: 0,
             upload: None,
         };
         let mut msg = HubFrontMsg::Unread {
@@ -2703,6 +2763,8 @@ mod tests {
             tagged_limits: false,
             accepts_files: false,
             unread: None,
+            delivery: None,
+            delivery_revision: 0,
             upload: None,
         };
         let (up, mut up_rx) = mpsc::channel(16);

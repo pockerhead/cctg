@@ -38,7 +38,7 @@ scenes.push(
     { ...mobileSession, name: 'mob-storage-denied', long: { ...fullText, answer: false }, denyStorage: true },
     { name: 'mob-unread', width: 390, height: 844, slot: 2, unread: true,
         title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок',
-        caps: ['fleet', 'items', 'actions', 'unread'] },
+        caps: ['fleet', 'items', 'actions', 'unread', 'telegram_delivery'] },
     // TASK-113: clipboard image paste. The only scene with the actions/files
     // caps, so the composer mounts; the mock peer paces one upload.
     { name: 'desk-paste', width: 1440, height: 900, slot: 2, title: '[atlas] indexer · Обновление индекса',
@@ -51,6 +51,12 @@ const grouped = snapshot.replace(/"current_session": "[^"]+"/g, field => {
     return `${field}, "domain":${group ? '{"key":"a","title":"Atlas"}' : '{"key":"b","title":"Birch"}'}`;
 });
 const generation = '9007199254740997';
+function deliveryFrame(recovered) {
+    const epoch = /"epoch":\s*(\d+)/.exec(snapshot)[1];
+    const rows = [{key: 'opaque', label: 'Личный чат', state: recovered ? 'recovered' : 'telegram',
+        remaining_ms: recovered ? 0 : 1500, backlog: 0}];
+    return `{"v":1,"type":"telegram_delivery","epoch":${epoch},"revision":${recovered ? 2 : 1},"destinations":${JSON.stringify(rows)}}`;
+}
 function unreadFrame(read) {
     const cursor = /"cursor":\s*(\{[^}]+\})/.exec(snapshot)[1];
     const topics = slots.map(({slot, current_session}, i) => {
@@ -310,6 +316,8 @@ try {
                                 assert.ok(msg.caps.includes('unread'));
                                 socket.send(grouped);
                                 socket.send(unreadFrame(false));
+                                assert.ok(msg.caps.includes('telegram_delivery'));
+                                socket.send(deliveryFrame(false));
                             } else socket.send(snapshot);
                         } else if (msg.type === 'viewed') {
                             assert.ok(scene.unread && allowViewed, 'no receipts while in the background');
@@ -318,6 +326,7 @@ try {
                             assert.equal(/"generation":(\d+)/.exec(data)?.[1], generation);
                             assert.deepEqual([...String(data).matchAll(/"offset":(\d+)/g)].map(m => m[1]), ['10', '20']);
                             socket.send(unreadFrame(true));
+                            socket.send(deliveryFrame(true));
                         } else if (msg.type === 'submit') {
                             assert.ok(scene.unread);
                             const op = /"op":(\d+)/.exec(data)?.[1];
@@ -417,6 +426,9 @@ try {
                 run.name === 'cpu' ? 'canvas[data-rune-cpu]' : 'canvas[data-rune-canvas]');
             if (scene.unread) {
                 const button = name => mirror.getByRole('button', { name, exact: true });
+                await click(button('Доставка Telegram'));
+                await mirror.getByText('Личный чат · пауза истекла, ждём отправки', {exact: true}).waitFor();
+                await click(button('Доставка Telegram'));
                 await click(button('Хабы · Непрочитанные: 9'));
                 await button('Birch · Непрочитанные: 4').waitFor();
                 await shot('-hubs');
@@ -464,6 +476,10 @@ try {
                 };
                 await focusComposer();
                 await button('Хабы · Непрочитанные: 7').waitFor();
+                await click(button('Доставка Telegram'));
+                await mirror.getByText('Личный чат · доставка восстановлена', {exact: true}).waitFor();
+                await click(button('Доставка Telegram'));
+                await focusComposer();
                 await page.keyboard.insertText(rejected);
                 await page.keyboard.press('Enter');
                 await button('Изменить').waitFor();

@@ -8,7 +8,12 @@ use cctg_front::proto::{AnswerId, HubFrontMsg, UnreadState};
 
 pub type UnreadFeed = watch::Receiver<Arc<HubFrontMsg>>;
 
+/// Requests for the actor's private feeds. Delivery and unread are negotiated independently.
 pub enum UnreadAsk {
+    Delivery {
+        who: Who,
+        reply: oneshot::Sender<DeliveryFeed>,
+    },
     Subscribe {
         who: Who,
         reply: oneshot::Sender<UnreadFeed>,
@@ -232,7 +237,9 @@ impl Slots {
 
     pub(super) fn on_unread_ask(&mut self, ask: UnreadAsk) {
         let who = match &ask {
-            UnreadAsk::Subscribe { who, .. } | UnreadAsk::Viewed { who, .. } => who,
+            UnreadAsk::Delivery { who, .. }
+            | UnreadAsk::Subscribe { who, .. }
+            | UnreadAsk::Viewed { who, .. } => who,
         };
         let Who::Frontend { owner, .. } = who else {
             return;
@@ -249,6 +256,7 @@ impl Slots {
         }
         let Some(bus) = &self.fleet else { return };
         match ask {
+            UnreadAsk::Delivery { who, reply } => self.subscribe_delivery(who, reply),
             UnreadAsk::Subscribe { reply, .. } => {
                 self.registry.register_reader(owner);
                 for scan in self

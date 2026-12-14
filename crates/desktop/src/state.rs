@@ -128,6 +128,7 @@ pub struct State {
     visit: reading::Visit,
     pub(crate) totals: fleet::Totals,
     pub(crate) hubs_open: bool,
+    pub(crate) delivery_open: bool,
     pub client: Client<Box<dyn Transport>, Box<dyn Store>>,
     pub detail: Detail,
     pub selected: Option<u32>,
@@ -248,6 +249,7 @@ impl State {
             visit: Default::default(),
             totals: Default::default(),
             hubs_open: false,
+            delivery_open: false,
             client: Client::new(
                 transport,
                 store,
@@ -352,6 +354,9 @@ impl State {
         let before = self.client.fleet().cursor();
         let was_resyncing = self.client.fleet().awaiting_snapshot;
         self.client.on_link(event, self.now());
+        if self.client.telegram_delivery().is_empty() {
+            self.delivery_open = false;
+        }
         let fleet = self.client.fleet();
         let fleet_changed = before != fleet.cursor() || was_resyncing != fleet.awaiting_snapshot;
         if before != fleet.cursor() || (was_resyncing && !fleet.awaiting_snapshot) {
@@ -393,6 +398,7 @@ impl State {
     pub fn command(&mut self, command: Command, tx: &mut Tx) {
         if matches!(command, Command::Forget | Command::Join { .. }) {
             self.visit = Default::default();
+            self.delivery_open = false;
             self.hubs_open = false;
             self.composer.clear();
             self.recovery.clear();

@@ -111,6 +111,8 @@ pub const CAP_FLEET: &str = "fleet";
 pub const CAP_DEVICES: &str = "devices";
 pub const CAP_PULSE: &str = "pulse";
 pub const CAP_ITEMS: &str = "items";
+/// Private full replacements, only when both sides announce this capability.
+pub const CAP_TELEGRAM_DELIVERY: &str = "telegram_delivery";
 pub const CAP_UNREAD: &str = "unread";
 pub const CAP_ACTIONS: &str = "actions";
 pub const CAP_LIMIT_WINDOWS: &str = "limit_windows";
@@ -161,6 +163,32 @@ pub fn file_chunk_bytes(data: &str) -> Option<Vec<u8>> {
 pub struct AnswerId {
     pub offset: u64,
     pub index: u32,
+}
+
+/// No Telegram ids, paths, topic names or request details on this plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramDestination {
+    pub key: String,
+    pub label: String,
+    pub state: DeliveryState,
+    /// A relative duration at write time, never an absolute wall clock.
+    #[serde(default)]
+    pub remaining_ms: u64,
+    #[serde(default)]
+    pub backlog: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Queued,
+    Local,
+    Telegram,
+    Expired,
+    Recovered,
+    Verifying,
+    #[serde(other)]
+    Untrusted,
 }
 
 /// Only `Fresh` makes the count authoritative, including a zero.
@@ -553,6 +581,13 @@ pub enum HubFrontMsg {
         revision: u64,
         topics: Vec<UnreadTopic>,
     },
+    /// Separate from the fleet ring. Revisions increase within a subscription;
+    /// a new link receives a full replacement even on an empty fleet replay.
+    TelegramDelivery {
+        epoch: u64,
+        revision: u64,
+        destinations: Vec<TelegramDestination>,
+    },
     /// A `snapshot` follows at once.
     Resync {
         reason: fleet::Resync,
@@ -636,6 +671,10 @@ impl fmt::Debug for HubFrontMsg {
                 .debug_struct("Event")
                 .field("seq", seq)
                 .field("event", event)
+                .finish(),
+            Self::TelegramDelivery { destinations, .. } => f
+                .debug_struct("TelegramDelivery")
+                .field("destinations", &destinations.len())
                 .finish(),
             Self::Unread { topics, .. } => f
                 .debug_struct("Unread")

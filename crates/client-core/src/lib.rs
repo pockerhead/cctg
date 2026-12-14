@@ -10,6 +10,7 @@
 )]
 
 mod client;
+mod delivery;
 mod feeds;
 mod fleet;
 mod join;

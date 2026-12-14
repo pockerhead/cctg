@@ -392,6 +392,8 @@
 //! name or a caption.
 
 mod delivery;
+mod delivery_health;
+pub use delivery_health::DeliveryFeed;
 mod interactions;
 mod stops;
 mod stream_views;
@@ -2515,6 +2517,7 @@ pub struct Slots {
     item_asks: Option<mpsc::Receiver<ItemsAsk>>,
     unread_asks: Option<mpsc::Receiver<UnreadAsk>>,
     unread: unread::Unread,
+    delivery_health: delivery_health::Subscriptions,
     /// TASK-107: frontend actions, see [`Slots::action_asks`].
     action_asks: Option<mpsc::Receiver<ActionAsk>>,
     /// The action dedup book by (frontend record id, op): a repeated op
@@ -2880,6 +2883,7 @@ impl Slots {
             item_asks: None,
             unread_asks: None,
             unread: unread::Unread::default(),
+            delivery_health: Default::default(),
             action_asks: None,
             actions: HashMap::new(),
             action_seq: 0,
@@ -3265,6 +3269,7 @@ impl Slots {
             );
         }
         self.publish_unread();
+        self.publish_delivery();
     }
 
     fn on_fleet_ask(&mut self, ask: fleet::FleetAsk) {
@@ -3300,6 +3305,9 @@ impl Slots {
         let mut fleet_asks = self.fleet_asks.take();
         let mut item_asks = self.item_asks.take();
         let mut unread_asks = self.unread_asks.take();
+        let mut health = self.dispatch.outbox.gate.changes();
+        let mut backlog = self.dispatch.outbox.backlog_changes();
+        let mut rights = self.options.devices.as_ref().map(Devices::subscribe);
         let mut action_asks = self.action_asks.take();
         self.pump();
         self.publish_fleet();
@@ -3356,6 +3364,25 @@ impl Slots {
                 Some(ask) = fleet_ask => self.on_fleet_ask(ask),
                 Some(ask) = item_ask => self.on_items_ask(ask),
                 Some(ask) = unread_ask => self.on_unread_ask(ask),
+                // Coalescing notifications, not a second event ring. Never await
+                // network or storage on the actor. A new subscriber reads live state.
+                Ok(()) = health.changed(), if self.delivery_health.active() => {
+                    self.publish_delivery();
+                    continue;
+                },
+                Ok(()) = backlog.changed(), if self.delivery_health.active() => {
+                    self.publish_delivery();
+                    continue;
+                },
+                Ok(()) = async {
+                    match &mut rights {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.delivery_health.active() => {
+                    self.publish_delivery();
+                    continue;
+                },
                 Some(ask) = action_ask => self.on_action_ask(ask),
                 Some(control) = control.recv() => {
                     if control == Control::Stop {
@@ -3536,6 +3563,7 @@ impl Slots {
             .chain(self.showing.values().map(|showing| showing.until))
             .fold(deadline, Instant::min);
         let deadline = self.reply_deadline(self.unread.deadline(deadline));
+        let deadline = self.delivery_health.deadline(deadline);
         // The next pulse read while a frontend is attached (TASK-101): it
         // must not wait for Telegram or a hook.
         let deadline = self
@@ -19197,6 +19225,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 #[cfg(test)]
 mod tests {
     mod delivery_isolation;
+    mod health;
     mod reply_admission;
     mod stop_admission;
     mod unread_actor;

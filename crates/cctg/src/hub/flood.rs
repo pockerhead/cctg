@@ -6,6 +6,7 @@ mod diagnostics;
 #[cfg(test)]
 #[path = "flood/tests.rs"]
 mod durable_tests;
+mod health;
 mod store;
 
 pub(super) use diagnostics::{Label, WaitSource};
@@ -139,6 +140,7 @@ pub struct Queue {
 
 #[derive(Clone, Copy)]
 pub(super) struct Attempt {
+    started: Instant,
     bot: BotKey,
     method: Method,
     chat: Option<Chat>,
@@ -186,6 +188,7 @@ struct State {
     reservations: Arc<tokio::sync::Mutex<()>>,
     // An unrepresentable wait is a hold, never an instant retry.
     pauses: HashMap<Scope, Option<Instant>>,
+    health: health::Health,
     recent: diagnostics::Recent,
     #[cfg(test)]
     counts: HashMap<(BotKey, Method, Class), Count>,
@@ -195,6 +198,12 @@ struct State {
 pub(super) struct Gate {
     bot: BotKey,
     shared: Arc<Mutex<State>>,
+}
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gate(..)")
+    }
 }
 
 /// A read of one explicitly selected destination. Never confuse the
@@ -222,12 +231,21 @@ impl State {
                 "Telegram cooldown state unavailable; requests blocked until state recovery and restart"
             );
             self.failed = true;
+            self.health.changes.send_replace(());
         }
     }
 
     fn prune(&mut self, now: Instant) {
         self.recent.prune(now);
-        self.pauses.retain(|_, at| at.is_none_or(|at| at > now));
+        self.pauses.retain(|scope, at| {
+            if let Some(end) = *at
+                && end <= now
+            {
+                self.health.remember(*scope, end);
+                return false;
+            }
+            true
+        });
         self.gaps.retain(|_, at| at.is_none_or(|at| at > now));
         self.idle.retain(|scope, at| {
             if *at > now {
@@ -238,7 +256,13 @@ impl State {
         });
     }
 
-    fn ready(&mut self, bot: BotKey, chat: Option<Chat>, now: Instant, check: bool) -> Ready {
+    fn restrictions(
+        &self,
+        bot: BotKey,
+        chat: Option<Chat>,
+        now: Instant,
+        check: bool,
+    ) -> (Instant, Option<Hold>) {
         let mut at = now;
         let mut hold = None;
         if self.failed {
@@ -295,6 +319,11 @@ impl State {
             }
             at = at.max(gap.unwrap_or(now + RECHECK));
         }
+        (at, hold)
+    }
+
+    fn ready(&mut self, bot: BotKey, chat: Option<Chat>, now: Instant, check: bool) -> Ready {
+        let (mut at, hold) = self.restrictions(bot, chat, now, check);
         let mut refill_per_min = 0.0;
         if let Some(bucket) = chat.and_then(|key| self.budgets.get_mut(&Scope::budget(bot, key))) {
             at = at.max(bucket.ready_at(now));
@@ -322,6 +351,7 @@ impl State {
 
     fn extend(&mut self, scope: Scope, until: Option<Instant>) -> Option<Instant> {
         let end = self.pauses.entry(scope).or_insert(until);
+        self.health.changes.send_replace(());
         *end = end.zip(until).map(|(a, b)| a.max(b));
         *end
     }
@@ -344,6 +374,7 @@ impl Gate {
                 unchecked: HashSet::new(),
                 reservations: Arc::default(),
                 pauses: HashMap::new(),
+                health: health::Health::default(),
                 recent: diagnostics::Recent::new(),
                 #[cfg(test)]
                 counts: HashMap::new(),
@@ -386,6 +417,7 @@ impl Gate {
     pub fn begin_bootstrap(&self, group: GroupChat) {
         let mut state = self.state();
         state.verifying = true;
+        state.health.changes.send_replace(());
         state.unchecked.insert(group);
     }
 
@@ -400,6 +432,7 @@ impl Gate {
 
     pub fn verified(&self, group: Option<GroupChat>) {
         let mut state = self.state();
+        state.health.changes.send_replace(());
         match group {
             None => state.verifying = false,
             Some(g) => {
@@ -514,6 +547,7 @@ impl Gate {
             }
         }
         let attempt = Attempt {
+            started: now,
             bot: self.bot,
             method,
             chat,

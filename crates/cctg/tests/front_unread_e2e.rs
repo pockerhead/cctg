@@ -307,3 +307,69 @@ async fn no_personal_frames_without_both_caps_or_owner_access() {
     );
     drop(stop_hub(hub).await);
 }
+
+#[tokio::test]
+async fn telegram_delivery_negotiated_separately_and_replayed_over_ws() {
+    let book = book("delivery-loopback");
+    let mut hub = slots_hub(&book.devices, "delivery-loopback").await;
+    let attach = |since| FrontMsg::AttachFrontend {
+        since,
+        caps: vec!["fleet".into(), "telegram_delivery".into()],
+        client: Default::default(),
+    };
+    let negotiated = |frame| {
+        let HubFrontMsg::Attached { caps, .. } = frame else {
+            panic!("expected attached")
+        };
+        assert!(caps.iter().any(|c| c == "telegram_delivery"));
+        assert!(!proto::supports_unread(&caps));
+    };
+    let mut desk = Client::hello(&hub.agent, &book.first).await;
+    desk.send(&attach(None)).await;
+    negotiated(desk.frame().await);
+    assert!(matches!(desk.frame().await, HubFrontMsg::Snapshot { .. }));
+    let wire = |frame: HubFrontMsg| {
+        serde_json::from_slice::<serde_json::Value>(&proto::encode(&frame)).unwrap()
+    };
+    let initial = wire(desk.frame().await);
+    assert_eq!(initial["type"], "telegram_delivery");
+    assert_eq!(initial["destinations"], serde_json::json!([]));
+    hub.fake.flood.store(true, Ordering::SeqCst);
+    let first = work("delivery-loopback");
+    hub.hooks
+        .as_ref()
+        .unwrap()
+        .send(first.post(HookEvent::SessionStart {
+            source: Some("startup".into()),
+            claude_pid: Some(4321),
+            parent_claude_pid: None,
+        }))
+        .await
+        .unwrap();
+    let paused = loop {
+        let msg = wire(desk.frame().await);
+        if msg["type"] == "telegram_delivery" && msg["destinations"][0]["state"] == "telegram" {
+            break msg;
+        }
+    };
+    assert!(paused["revision"].as_u64() > initial["revision"].as_u64());
+    assert_eq!(paused["destinations"].as_array().unwrap().len(), 1);
+    let row = &paused["destinations"][0];
+    assert!((590_000..=600_000).contains(&row["remaining_ms"].as_u64().unwrap()));
+    assert_eq!(row["key"].as_str().unwrap().len(), 24);
+    let cursor = current(&hub).await;
+    assert_eq!(paused["epoch"], cursor.epoch);
+    drop(desk);
+    let (ws, _cert, listener) = ws_listen(hub.front.clone()).await;
+    hub.tasks.push(listener);
+    let mut phone = WsClient::hello(&ws, &book.second).await;
+    phone.send(&attach(Some(cursor))).await;
+    negotiated(phone.frame().await);
+    let replay = wire(phone.frame().await);
+    assert_eq!(replay["type"], "telegram_delivery");
+    let resumed = &replay["destinations"][0];
+    assert_eq!(resumed["key"], row["key"]);
+    assert!(resumed["remaining_ms"].as_u64().unwrap() < row["remaining_ms"].as_u64().unwrap());
+    drop(phone);
+    drop(stop_hub(hub).await);
+}

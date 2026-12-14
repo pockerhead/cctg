@@ -558,6 +558,8 @@ impl BotApi {
         if let Err(ApiError::RetryAfter(wait)) = &result {
             self.gate.pause(attempt, *wait);
             self.floods.note(Instant::now());
+        } else if result.is_ok() {
+            self.gate.succeeded(attempt);
         }
         result
     }

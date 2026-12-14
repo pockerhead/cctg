@@ -3,7 +3,10 @@ use crate::{
     keys,
     state::{Region, Route, State},
 };
-use cctg_client_core::{Command, Detail, Phase};
+use cctg_client_core::{
+    Command, Detail, Phase,
+    proto::{DeliveryState, TelegramDestination},
+};
 use rune::edit::TextEdit;
 use rune::{El, ScrollSpec, col, el, row, text, text_input, tok::type_};
 use rune_kit::{Combobox, Placement, ScrollBar};
@@ -76,7 +79,7 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
         if mobile {
             bar = bar.child(tree::mobile_toggle(s, t));
         }
-        content = content.child(bar);
+        content = with_delivery(content.child(bar), s, t);
         if mobile && s.hubs_open {
             content = content.child(tree::mobile_domains(s, t));
         }
@@ -159,6 +162,7 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
         .min_w(0.0)
         .fill(t.canvas.alpha(0.35))
         .child(heading);
+    center = with_delivery(center, s, t);
     if mobile && s.hubs_open {
         center = center.child(tree::mobile_domains(s, t));
     }
@@ -185,6 +189,74 @@ pub(super) fn shell(s: &State, t: &Tokens, layout: Layout, layer: &mut Vec<El>) 
         );
     }
     base.child(columns.child(content))
+}
+
+fn delivery_status(row: &TelegramDestination) -> String {
+    match row.state {
+        DeliveryState::Telegram => {
+            let seconds = row.remaining_ms.div_ceil(1000);
+            format!(
+                "пауза {}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        }
+        DeliveryState::Queued => "в очереди".into(),
+        DeliveryState::Local => "локальный лимит".into(),
+        DeliveryState::Expired => "пауза истекла, ждём отправки".into(),
+        DeliveryState::Recovered => "доставка восстановлена".into(),
+        DeliveryState::Verifying => "проверка доступа".into(),
+        DeliveryState::Untrusted => "состояние недостоверно".into(),
+    }
+}
+
+fn with_delivery(content: El, s: &State, t: &Tokens) -> El {
+    let rows = s.client.telegram_delivery();
+    let Some(urgent) = rows.iter().min_by_key(|row| match row.state {
+        DeliveryState::Untrusted => 0,
+        DeliveryState::Telegram => 1,
+        DeliveryState::Verifying => 2,
+        DeliveryState::Local => 3,
+        DeliveryState::Expired => 4,
+        DeliveryState::Queued => 5,
+        DeliveryState::Recovered => 6,
+    }) else {
+        return content;
+    };
+    let arrow = if s.delivery_open { "▴" } else { "▾" };
+    let title = format!(
+        "Telegram · {} · {} {arrow}",
+        delivery_status(urgent),
+        rows.len()
+    );
+    let content = content.child(
+        action("telegram-delivery", &title, t, |s, tx| {
+            tx.instant();
+            s.delivery_open = !s.delivery_open;
+        })
+        .label("Доставка Telegram")
+        .w_full(),
+    );
+    if !s.delivery_open {
+        return content;
+    }
+    let mut list = col()
+        .key("telegram-list")
+        .w_full()
+        .px(10.)
+        .py(4.)
+        .gap(4.)
+        .max_h((s.height * 0.16).clamp(44., 132.))
+        .scroll(ScrollSpec::default());
+    for row in rows {
+        let mut line = format!("{} · {}", row.label, delivery_status(row));
+        if row.backlog > 0 {
+            line.push_str(&format!(" · в очереди: {}", row.backlog));
+        }
+        list = list.child(text(line).font(type_::LABEL).color(t.text).wrap_anywhere());
+    }
+    content.child(list.scroll_bar(&s.kit))
 }
 
 fn connection(s: &State, t: &Tokens) -> El {

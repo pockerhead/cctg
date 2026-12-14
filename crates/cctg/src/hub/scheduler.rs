@@ -1231,6 +1231,7 @@ impl Backlog {
     fn new(capacity: &Arc<Capacity>, chat: Option<Chat>) -> Self {
         let mut used = capacity.used.lock().unwrap_or_else(PoisonError::into_inner);
         *used.backlog.entry(chat).or_default() += 1;
+        capacity.backlog_changes.send_replace(());
         Self {
             capacity: capacity.clone(),
             chat,
@@ -1254,6 +1255,7 @@ impl Drop for Backlog {
         if *n == 0 {
             used.backlog.remove(&self.chat);
         }
+        self.capacity.backlog_changes.send_replace(());
     }
 }
 
@@ -1285,6 +1287,7 @@ pub(super) fn current_depth(chat: Option<Chat>) -> Option<usize> {
 struct Capacity {
     used: Mutex<Counts>,
     freed: watch::Sender<()>,
+    backlog_changes: watch::Sender<()>,
     cancelled: watch::Sender<()>,
 }
 
@@ -1421,6 +1424,7 @@ impl Job {
 /// Cloneable handle that enqueues outbound operations.
 #[derive(Clone, Debug)]
 pub struct Outbox {
+    pub(super) gate: Gate,
     pub(super) pool: Pool,
     ticket: Option<Ticket>,
     route: Route,
@@ -1501,6 +1505,7 @@ impl Outbox {
         let gate = gate_for(transport.as_ref(), group, private);
         let capacity = Arc::new(Capacity::default());
         let shared = capacity.clone();
+        let observer = gate.clone();
         let start: Start = Box::new(move |chat, saved, owner| {
             let limits = match chat {
                 Some(Chat::Private(_)) => private,
@@ -1524,6 +1529,7 @@ impl Outbox {
             }
         });
         Self {
+            gate: observer,
             pool: Pool::default(),
             ticket: None,
             capacity,
@@ -1548,6 +1554,14 @@ impl Outbox {
             ticket: Some(ticket),
             ..self.clone()
         }
+    }
+
+    pub(super) fn backlog_depth(&self, chat: Chat) -> usize {
+        self.capacity.depth(Some(chat))
+    }
+
+    pub(super) fn backlog_changes(&self) -> watch::Receiver<()> {
+        self.capacity.backlog_changes.subscribe()
     }
 
     pub(super) fn capacity_changes(&self) -> watch::Receiver<()> {
@@ -1682,6 +1696,7 @@ impl Outbox {
 // One episode per continuously backlogged chat, not one per token. Its
 // end says nothing about a particular request's delivery or acceptance.
 struct Throttle {
+    gate: Gate,
     chat: Chat,
     bot: Label,
     key: Label,
@@ -1690,6 +1705,7 @@ struct Throttle {
 
 impl Drop for Throttle {
     fn drop(&mut self) {
+        self.gate.local(self.chat, false);
         info!(event = "local_throttle", phase = "end", class = self.chat.label(),
             bot_key = %self.bot, scope_key = %self.key,
             episode_ms = self.start.elapsed().as_millis() as u64,
@@ -1783,6 +1799,7 @@ impl<T: Transport> Scheduler<T> {
             message: VecDeque::new(),
         };
         let outbox = Outbox {
+            gate: scheduler.gate.clone(),
             pool: Pool::default(),
             ticket: None,
             capacity,
@@ -2058,7 +2075,9 @@ impl<T: Transport> Scheduler<T> {
                     wait_ms = (ready.at - now).as_millis() as u64,
                     "{message}"
                 );
+                self.gate.local(chat, true);
                 self.throttle = Some(Throttle {
+                    gate: self.gate.clone(),
                     chat,
                     bot,
                     key,
@@ -2435,6 +2454,8 @@ impl<T: Transport> Scheduler<T> {
                             let result = transport.execute(&job.op).await;
                             if let Err(ApiError::RetryAfter(wait)) = &result {
                                 gate.pause(attempt, *wait);
+                            } else if result.is_ok() {
+                                gate.succeeded(attempt);
                             }
                             result
                         }
