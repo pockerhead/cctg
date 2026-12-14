@@ -225,6 +225,8 @@ impl Slots {
         let chat = chat.unwrap_or(self.registry.default_chat());
         let lane = if urgent {
             Lane::Interactive(chat)
+        } else if live || matches!(op, Op::React { .. }) {
+            Lane::Feedback(chat)
         } else {
             Lane::Background(chat)
         };

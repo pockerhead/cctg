@@ -14,6 +14,55 @@ use tokio::{
 mod heap;
 mod http;
 
+#[tokio::test]
+async fn private_delivery_backlog_preserves_forum_feedback() {
+    use answers::pool::Lane;
+    let dir = TempDir::new("private-feedback");
+    let mut b = Bench::new(&dir, private_owner());
+    let pool = b
+        .slots
+        .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    let _agent = connect_typing(&mut b.slots, 1);
+    let mut held = Vec::new();
+    // Ten queued live revisions and 21 retained answer parts in one stalled DM.
+    for _ in 0..10 {
+        held.push(
+            pool.charge(Lane::Background(private_owner()), 96 << 10)
+                .unwrap(),
+        );
+    }
+    for _ in 0..21 {
+        held.push(
+            pool.charge(Lane::Delivery(private_owner()), 32 << 10)
+                .unwrap(),
+        );
+    }
+    let mut captured = capture_dispatch(&mut b.slots);
+    b.slots.options.status_every = Some(Duration::from_secs(1));
+    b.slots
+        .react(MessageKey::new(Chat::GROUP, 902), stream::ACCEPTED);
+    b.slots.pump_status();
+    let calls: Vec<_> = all_work(&mut captured)
+        .into_iter()
+        .map(|(_, op)| op)
+        .collect();
+    let worker = b.slots.stops.take().unwrap().worker;
+    worker.await.unwrap();
+    let reaction = calls.iter().any(|op| {
+        matches!(
+            op,
+            Op::React {
+                chat: Chat::GROUP,
+                message_id: 902,
+                ..
+            }
+        )
+    });
+    let status = calls.iter().any(|op| op.posts() == Some(group_topic()));
+    assert_eq!((reaction, status), (true, true));
+    drop(held);
+}
+
 struct Running {
     pool: answers::pool::Pool,
     probe: Arc<DispatchProbe>,

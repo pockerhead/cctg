@@ -17,6 +17,7 @@ const OVERHEAD: usize = 1024; // lease, admission key, waiter/channel, bookkeepi
 #[derive(Clone, Copy)]
 pub enum Lane {
     Background(Chat),
+    Feedback(Chat),
     Admission,
     Delivery(Chat),
     Interactive(Chat),
@@ -149,6 +150,9 @@ impl Usage {
     fn add(&mut self, lane: Lane, slots: usize, bytes: usize) -> Result<(), Error> {
         let (limit, ceiling) = match lane {
             Lane::Background(_) => (SLOTS - 48, 1536 << 10),
+            // Delayed answer parts count against total memory, not just background
+            // traffic. Let feedback use delivery headroom, never the prompt reserve.
+            Lane::Feedback(_) => (SLOTS - 16, SHARED_BYTES - (256 << 10)),
             Lane::Admission => (
                 SLOTS - 16,
                 SHARED_BYTES - (128 << 10) - MAX_HOOK_BODY - 2 * OVERHEAD,
@@ -159,7 +163,7 @@ impl Usage {
         if self.count + slots > limit || bytes > ceiling.saturating_sub(self.bytes) {
             return Err(Error::Full);
         }
-        if let Lane::Background(chat) = lane {
+        if let Lane::Background(chat) | Lane::Feedback(chat) = lane {
             let (n, used) = self.background.get(&chat).copied().unwrap_or_default();
             if n + slots > MAX_QUEUED_MESSAGES / 2 || used + bytes > BACKGROUND_CHAT_BYTES {
                 return Err(Error::Full);
@@ -179,7 +183,7 @@ impl Usage {
     fn remove(&mut self, lane: Lane, slots: usize, bytes: usize) {
         self.count -= slots;
         self.bytes -= bytes;
-        if let Lane::Background(chat) = lane {
+        if let Lane::Background(chat) | Lane::Feedback(chat) = lane {
             let item = self.background.get_mut(&chat).expect("leased");
             item.0 -= slots;
             item.1 -= bytes;
