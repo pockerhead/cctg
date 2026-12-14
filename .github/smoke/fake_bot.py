@@ -25,7 +25,7 @@ counters = {"topics": 0, "messages": 0}
 def answer(method, body):
     ok = lambda result: {"ok": True, "result": result}
     if method == "getMe":
-        return ok({"id": 3003, "is_bot": True, "first_name": "b", "username": "fake_bot"})
+        return ok({"id": 123456, "is_bot": True, "first_name": "b", "username": "fake_bot"})
     if method == "getChatMember":
         return ok({"status": "administrator", "can_manage_topics": True, "can_delete_messages": True})
     if method == "getForumTopicIconStickers":
