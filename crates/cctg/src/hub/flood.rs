@@ -576,13 +576,25 @@ impl Gate {
     }
 
     pub fn pause(&self, attempt: Attempt, wait: Duration) {
+        self.apply_pause(attempt, wait, Instant::now(), true);
+    }
+
+    // Headers already forbid admission. Only the final observation (including
+    // cancellation) adjusts the adaptive rate and emits the diagnostic.
+    pub(super) fn apply_pause(
+        &self,
+        attempt: Attempt,
+        wait: Duration,
+        received: Instant,
+        finalize: bool,
+    ) {
         let mut state = self.state();
         let now = Instant::now();
         state.prune(now);
         let wait = wait.max(Duration::from_secs(1));
         let until = u64::try_from(wait.as_nanos())
             .ok()
-            .and_then(|_| now.checked_add(wait));
+            .and_then(|_| received.checked_add(wait));
         let scope = match (state.policy, attempt.chat) {
             (FloodScope::Auto, Some(chat)) => Scope::Chat(attempt.bot, chat),
             _ => Scope::Bot(attempt.bot),
@@ -598,6 +610,9 @@ impl Gate {
         if let Some(Chat::Group(group)) = attempt.chat {
             end = state.extend(Scope::Forum(group), end);
             state.record(Scope::Forum(group), false, now, end);
+        }
+        if !finalize {
+            return;
         }
         if let Some(bucket) = attempt
             .chat

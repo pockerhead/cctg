@@ -446,6 +446,24 @@ pub struct BotApi {
     floods: Floods,
 }
 
+// A poll can be dropped at any body-read await. Keep the known refusal
+// durable independently of the caller and finalize it exactly once on drop.
+struct Pending429<'a> {
+    api: &'a BotApi,
+    attempt: Attempt,
+    received: tokio::time::Instant,
+    wait: Duration,
+}
+
+impl Drop for Pending429<'_> {
+    fn drop(&mut self) {
+        self.api
+            .gate
+            .apply_pause(self.attempt, self.wait, self.received, true);
+        self.api.floods.note(Instant::now());
+    }
+}
+
 impl fmt::Debug for BotApi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("BotApi { .. }")
@@ -541,8 +559,22 @@ impl BotApi {
         &self,
         attempt: Attempt,
         result: Result<T, ApiError>,
+        pending: Option<Pending429<'_>>,
     ) -> Result<T, ApiError> {
-        let result = self.noted(attempt, result);
+        let result = if let Some(mut pending) = pending {
+            if let Err(ApiError::RetryAfter(wait)) = &result {
+                pending.wait = *wait;
+                pending.attempt.wait_source = attempt.wait_source;
+                // A relative header starts at header receipt, not after a slow body.
+                if !matches!(attempt.wait_source, WaitSource::Header) {
+                    pending.received = tokio::time::Instant::now();
+                }
+            }
+            drop(pending);
+            result
+        } else {
+            self.noted(attempt, result)
+        };
         if matches!(result, Err(ApiError::RetryAfter(_))) {
             self.gate.flush().await;
             if self.gate.failed() {
@@ -569,14 +601,35 @@ impl BotApi {
         method: Method,
         chat: Option<Chat>,
         request: reqwest::RequestBuilder,
-    ) -> Result<(Attempt, reqwest::Response), ApiError> {
+    ) -> Result<(Attempt, reqwest::Response, Duration, Option<Pending429<'_>>), ApiError> {
         let request = request.build().map_err(ApiError::http)?;
         let attempt = self
             .gate
             .admit(method, chat, self.queue, self.bootstrap)
             .await?;
         let response = self.http.execute(request).await.map_err(ApiError::http)?;
-        Ok((attempt, response))
+        let header = retry_header(&response);
+        let pending = (response.status().as_u16() == 429).then(|| {
+            let received = tokio::time::Instant::now();
+            // A valid JSON hint may be shorter than the malformed-body fallback.
+            self.gate
+                .apply_pause(attempt, header.max(MIN_RETRY_AFTER), received, false);
+            let mut attempt = attempt;
+            attempt.wait_source = if header > FALLBACK_RETRY_AFTER {
+                WaitSource::Header
+            } else {
+                WaitSource::Fallback
+            };
+            Pending429 {
+                api: self,
+                attempt,
+                received,
+                wait: header.max(FALLBACK_RETRY_AFTER),
+            }
+        });
+        #[cfg(test)]
+        let _ = tests::HEADERS.try_with(|seen| seen.notify_one());
+        Ok((attempt, response, header, pending))
     }
 
     async fn post<T: DeserializeOwned>(
@@ -585,9 +638,9 @@ impl BotApi {
         chat: Option<Chat>,
         request: reqwest::RequestBuilder,
     ) -> Result<T, ApiError> {
-        let (mut attempt, response) = self.start(method, chat, request).await?;
-        let result = decode(response, &mut attempt.wait_source).await;
-        self.committed(attempt, result).await
+        let (mut attempt, response, header, pending) = self.start(method, chat, request).await?;
+        let result = decode(response, header, &mut attempt.wait_source).await;
+        self.committed(attempt, result, pending).await
     }
 
     /// The Bot API `chat_id` of `chat`; only request bodies carry it.
@@ -873,11 +926,11 @@ impl BotApi {
                 file_path.trim_start_matches('/')
             ))
             .timeout(DOCUMENT_TIMEOUT);
-        let (mut attempt, mut response) = self.start(Method::Download, None, request).await?;
+        let (mut attempt, mut response, header, pending) =
+            self.start(Method::Download, None, request).await?;
         let status = response.status();
         if !status.is_success() {
             // Bound even an error page returned by the file server.
-            let header = retry_header(&response);
             let mut body = Vec::new();
             while let Ok(Some(piece)) = response.chunk().await {
                 if body.len() + piece.len() > 16 * 1024 {
@@ -897,7 +950,7 @@ impl BotApi {
                     description: "file download failed".to_owned(),
                 },
             };
-            return self.committed(attempt, Err(error)).await;
+            return self.committed(attempt, Err(error), pending).await;
         }
         if response
             .content_length()
@@ -1075,10 +1128,10 @@ fn retry_header(response: &reqwest::Response) -> Duration {
 
 async fn decode<T: DeserializeOwned>(
     response: reqwest::Response,
+    header: Duration,
     source: &mut WaitSource,
 ) -> Result<T, ApiError> {
     let status = response.status().as_u16();
-    let header = retry_header(&response);
     let bytes = match response.bytes().await {
         Ok(body) => body,
         Err(_) if status == 429 => return response_result(status, &[], header, source),
@@ -1472,6 +1525,16 @@ mod tests {
         answers: Vec<Vec<u8>>,
         bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
+        split_server(answers, bodies, None).await
+    }
+
+    tokio::task_local! { pub(super) static HEADERS: Arc<tokio::sync::Notify>; }
+
+    async fn split_server(
+        answers: Vec<Vec<u8>>,
+        bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+        mut delayed: Option<(tokio::sync::oneshot::Receiver<()>, Vec<u8>)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1515,6 +1578,12 @@ mod tests {
                 bodies.lock().unwrap().push(body);
                 let mut stream = stream.into_inner();
                 stream.write_all(&answer).await.unwrap();
+                if let Some((release, body)) = delayed.take() {
+                    if release.await.is_err() {
+                        return;
+                    }
+                    stream.write_all(&body).await.unwrap();
+                }
                 stream.shutdown().await.unwrap();
             }
         });
@@ -1931,6 +2000,100 @@ mod tests {
         for text in rendered {
             assert!(!text.contains(&secret), "token leaked: {text}");
             assert!(!text.contains("777:"), "bot id leaked: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_body_fences_before_decode_and_survives_poll_cancellation() {
+        use crate::hub::flood::Class;
+        use crate::hub::testdir::TempDir;
+        use tokio::time::{Instant as Clock, timeout};
+        for (method, cancel) in [
+            (Method::GetUpdates, false),
+            (Method::GetUpdates, true),
+            (Method::Download, false),
+            (Method::SendDocument, false),
+        ] {
+            let dir = TempDir::new("delayed-429");
+            let body = br#"{"ok":false,"parameters":{"retry_after":40000}}"#.to_vec();
+            let headers = http_answer(
+                "429 Busy",
+                &format!("Retry-After: 33264\r\nContent-Length: {}\r\n", body.len()),
+                b"",
+            );
+            let (release, barrier) = tokio::sync::oneshot::channel();
+            let (url, seen) =
+                split_server(vec![headers], Default::default(), Some((barrier, body))).await;
+            let api = test_api(&url);
+            api.gate.load(dir.path()).await;
+            let received = Arc::new(tokio::sync::Notify::new());
+            let place = Place {
+                chat: Chat::GROUP,
+                thread: None,
+            };
+            let client = api.clone();
+            let call = tokio::spawn(HEADERS.scope(received.clone(), async move {
+                match method {
+                    Method::GetUpdates => client.get_updates(None, Duration::ZERO).await.map(drop),
+                    Method::Download => client.download("test", 64).await.map(drop),
+                    Method::SendDocument => client
+                        .send_document(
+                            place,
+                            &Document {
+                                file_name: "test".into(),
+                                bytes: Bytes::from_static(b"x"),
+                                caption: None,
+                            },
+                            false,
+                            None,
+                        )
+                        .await
+                        .map(drop),
+                    _ => unreachable!(),
+                }
+            }));
+            timeout(Duration::from_secs(5), received.notified())
+                .await
+                .unwrap();
+            let left = |api: &BotApi| {
+                let now = Clock::now();
+                (api.gate.ready(Some(place.chat), now).at - now).as_secs()
+            };
+            assert!(
+                (33260..=33264).contains(&left(&api)),
+                "remaining: {}",
+                left(&api)
+            );
+            assert!(matches!(
+                api.send_message(place, "test", None, None, None, false)
+                    .await,
+                Err(ApiError::Deferred(_))
+            ));
+            if cancel {
+                call.abort();
+                assert!(call.await.unwrap_err().is_cancelled());
+                drop(release);
+            } else {
+                release.send(()).unwrap();
+                assert!(
+                    matches!(call.await.unwrap(), Err(ApiError::RetryAfter(d)) if d.as_secs()==40000)
+                );
+            }
+            api.gate.flush().await;
+            assert_eq!(api.floods().count(Instant::now()), 1);
+            let class = if matches!(method, Method::SendDocument) {
+                Class::Group
+            } else {
+                Class::None
+            };
+            assert_eq!(api.gate.count(method, class).0, 1);
+            assert_eq!(api.gate.count(Method::SendMessage, Class::Group).0, 0);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            drop(api);
+            let reopened = test_api(&url);
+            reopened.gate.load(dir.path()).await;
+            let expected = if cancel { 33264 } else { 40000 };
+            assert!((expected - 4..=expected).contains(&left(&reopened)));
         }
     }
 
