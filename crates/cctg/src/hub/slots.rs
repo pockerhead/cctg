@@ -773,6 +773,8 @@ pub struct Options {
     /// one message (TASK-062); `None`: no status messages, every stream
     /// message is a new one ([`STATUS_EVERY`] in the hub).
     pub status_every: Option<Duration>,
+    /// Keep a dedicated status message in each forum view, without moving it.
+    pub status_forum_only: bool,
     /// The bot may unpin messages (`can_pin_messages`): an old pinned status
     /// message it cannot delete is unpinned.
     pub can_pin: bool,
@@ -1040,6 +1042,7 @@ impl Default for Options {
             question_wait: QUESTION_WAIT,
             lost_question_wait: LOST_QUESTION_WAIT,
             status_every: None,
+            status_forum_only: false,
             can_pin: true,
             prompt_settle: PROMPT_SETTLE,
             build: None,
@@ -8853,7 +8856,11 @@ impl Slots {
         // TASK-078: the primary status message at the start of the read,
         // and whether it stays the last message of its topic unless the read
         // puts something below it.
-        let status_start = slot.and_then(|slot| self.registry.primary_view(slot)?.status_message());
+        let status_start = if self.options.status_forum_only {
+            None
+        } else {
+            slot.and_then(|slot| self.registry.primary_view(slot)?.status_message())
+        };
         let stays_start = place.is_some_and(|place| {
             self.bottoms.get(&place).is_none_or(|bottom| {
                 bottom.posting == 0 && status_start.is_none_or(|status| !bottom.buries(status.id))
@@ -13099,7 +13106,13 @@ impl Slots {
             let Some(session) = self.registry.slots[index].current_session.clone() else {
                 continue;
             };
-            let urgent = self.shown.get(&slot).is_some_and(|s| s.urgent);
+            let urgent = if self.options.status_forum_only && primary.chat.is_private() {
+                self.shown
+                    .get_mut(&slot)
+                    .is_some_and(|s| std::mem::take(&mut s.urgent))
+            } else {
+                self.shown.get(&slot).is_some_and(|s| s.urgent)
+            };
             let (text, keyboard) = self.status_view(slot, &session, now);
             // An ended slot shared after the turn still shows its ended
             // status below the new publication's opening line.
@@ -13109,6 +13122,9 @@ impl Slots {
                 .and_then(View::status_message);
             let mut replace_linked = false;
             for place in std::iter::once(primary).chain(self.registry.mirrors(slot)) {
+                if self.options.status_forum_only && place.chat.is_private() {
+                    continue;
+                }
                 let mirrored = place != primary;
                 let keyboard = if mirrored {
                     status::for_mirror(&keyboard)
@@ -13123,9 +13139,26 @@ impl Slots {
                 else {
                     continue;
                 };
-                let status = view.status;
-                let message = view.status_message();
+                let mut status = view.status;
+                let mut message = view.status_message();
                 let separated = view.pending_separator.is_none();
+                if self.options.status_forum_only
+                    && status.is_none()
+                    && let Some(twin) = existing.and_then(|key| self.mirror.twin(key, place.chat))
+                {
+                    // A legacy mirror may only have its old id in the link book.
+                    let known = StatusMessage {
+                        message_id: twin.id,
+                        pinned: false,
+                    };
+                    self.registry.slots[index]
+                        .view_mut(place.chat)
+                        .unwrap()
+                        .status = Some(known);
+                    self.registry.dirty = true;
+                    status = Some(known);
+                    message = Some(twin);
+                }
                 let together = mirrored
                     && replace_linked
                     && existing.is_some_and(|key| self.mirror.knows(key, place.chat));
@@ -13146,13 +13179,14 @@ impl Slots {
                 // An old pin of a live slot moves once, one slot at a time,
                 // whatever came below it; a dead slot's is only unpinned (below)
                 // and moves with the slot's next activity.
-                let buried = status.is_some_and(|status| {
-                    if status.pinned {
-                        live && !migrating.contains(&place.chat)
-                    } else {
-                        bottom.is_some_and(|bottom| bottom.buries(status.message_id))
-                    }
-                });
+                let buried = !self.options.status_forum_only
+                    && status.is_some_and(|status| {
+                        if status.pinned {
+                            live && !migrating.contains(&place.chat)
+                        } else {
+                            bottom.is_some_and(|bottom| bottom.buries(status.message_id))
+                        }
+                    });
                 let shown = self.status_at_mut(slot, place);
                 if let Some(key) = message.filter(|_| buried && status.is_some_and(|s| !s.pinned)) {
                     if shown.buried_move.is_none_or(|(old, _)| old != key) {
@@ -13401,10 +13435,9 @@ impl Slots {
                         telegram_error(delivery, &["message is not modified"])
                     });
                 let gone = delivery.as_ref().is_some_and(|delivery| {
-                    telegram_error(
-                        delivery,
-                        &["message to edit not found", "message can't be edited"],
-                    )
+                    telegram_error(delivery, &["message to edit not found"])
+                        || (!self.options.status_forum_only
+                            && telegram_error(delivery, &["message can't be edited"]))
                 });
                 if applied {
                     let (text, keyboard) = content.shown();
@@ -13423,6 +13456,11 @@ impl Slots {
                     {
                         view.status = None;
                         self.registry.dirty = true;
+                        if self.options.status_forum_only
+                            && let Some(primary) = self.mirror.primary_of(message)
+                        {
+                            self.mirror.detach(primary, message.chat);
+                        }
                         info!(ordinal, "status message is gone; sending a new one");
                     }
                 } else if let Some(Err(error)) = &delivery {
@@ -13530,6 +13568,9 @@ impl Slots {
     /// never is: the next content goes below it, and it moves.
     fn absorbable(&self, slot: SlotId, place: Place) -> Option<MessageKey> {
         self.options.status_every?;
+        if self.options.status_forum_only {
+            return None;
+        }
         let view = self.registry.primary_view(slot)?;
         let status = view.status?;
         let bottom = self.bottoms.get(&place);
@@ -13553,6 +13594,9 @@ impl Slots {
     /// exists. A pre-upgrade link is also valid, but never proof of bottom.
     fn absorbable_twin(&self, slot: SlotId, mirror: Place) -> Option<MessageKey> {
         self.options.status_every?;
+        if self.options.status_forum_only {
+            return None;
+        }
         let view = self
             .registry
             .slot(slot)?
@@ -14568,8 +14612,25 @@ impl Slots {
         clear: bool,
         fresh: bool,
     ) {
+        if self.options.status_forum_only {
+            return;
+        }
         if clear {
             match self.mirror.detach(status, place.chat) {
+                // The primary became turn content, but this view still owns
+                // its status. Adopt a legacy link without deleting the post.
+                Detached::Shown(twin) if !fresh => {
+                    if let Some(view) = self.registry.slots[slot.0].view_mut(place.chat)
+                        && view.place() == Some(place)
+                        && view.status.is_none()
+                    {
+                        view.status = Some(StatusMessage {
+                            message_id: twin.id,
+                            pinned: false,
+                        });
+                        self.registry.dirty = true;
+                    }
+                }
                 // A delivered status remains usable until the replacement
                 // lands. Unshare meanwhile must still know which id to clear.
                 Detached::Shown(twin)
@@ -17762,6 +17823,9 @@ impl Slots {
     /// no twin of it at all (made after it, or its twin was dropped) gets
     /// one without moving the status in the views that already have it.
     fn sync_mirror_status(&mut self, slot: SlotId) {
+        if self.options.status_forum_only {
+            return;
+        }
         let Some(primary) = self.registry.primary_view(slot) else {
             return;
         };
@@ -40831,6 +40895,133 @@ again"
     }
 
     #[tokio::test(start_paused = true)]
+    async fn forum_only_status_stays_in_place_during_turns() {
+        use crate::wire::StreamItem;
+        let dir = TempDir::new("slots-forum-only-status");
+        let (mut slots, mut work) = shared_streaming(&dir, menu::Settings::default(), false);
+        slots.options.status_forum_only = true;
+        let slot = SlotId(0);
+        slots.pump_status();
+        let [
+            (
+                Work::Status { job, .. },
+                Op::Send {
+                    chat: Chat::GROUP, ..
+                },
+            ),
+        ] = <[_; 1]>::try_from(all_work(&mut work)).unwrap()
+        else {
+            panic!("expected one new status, in the forum only");
+        };
+        slots.on_done(Done::Posted {
+            seq: 0,
+            place: group_topic(),
+            message_id: Some(950),
+        });
+        slots.on_status_done(
+            slot,
+            job,
+            Some(Ok(Outcome::Sent(Message {
+                message_id: 950,
+                ..Message::default()
+            }))),
+        );
+        next_line(
+            &mut slots,
+            0,
+            10,
+            vec![StreamItem::Note {
+                text: "Looking.".into(),
+            }],
+        );
+        let handed = all_work(&mut work);
+        let group = group_turn(&handed);
+        assert!(matches!(
+            group.as_slice(),
+            [(_, Op::Stream { into: None, .. })]
+        ));
+        let (number, op) = &group[0];
+        group_took(&mut slots, *number, op, 951);
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        slots.pump_status();
+        slots.sync_mirror_status(slot);
+        assert!(all_work(&mut work).iter().all(|(_, op)| matches!(
+            op,
+            Op::Edit {
+                chat: Chat::GROUP,
+                message_id: 950,
+                ..
+            }
+        )));
+        assert_eq!(
+            slots.registry.slots[0]
+                .view_mut(Chat::GROUP)
+                .unwrap()
+                .status_message(),
+            Some(MessageKey::new(Chat::GROUP, 950))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forum_only_replaces_a_legacy_status_only_when_it_is_missing() {
+        for (error, missing) in [
+            ("message can't be edited", false),
+            ("message to edit not found", true),
+        ] {
+            let dir = TempDir::new("slots-forum-only-legacy");
+            let (mut slots, mut work) = shared_streaming(&dir, menu::Settings::default(), true);
+            slots.options.status_forum_only = true;
+            let slot = SlotId(0);
+            let old = MessageKey::new(Chat::GROUP, 950);
+            slots.pump_status();
+            let [
+                (
+                    job,
+                    Op::Edit {
+                        chat: Chat::GROUP,
+                        message_id: 950,
+                        ..
+                    },
+                ),
+            ] = <[_; 1]>::try_from(status_work(&mut work)).unwrap()
+            else {
+                panic!("expected an edit of the existing legacy status");
+            };
+            slots.on_status_done(
+                slot,
+                job,
+                Some(Err(ApiError::Telegram {
+                    code: 400,
+                    description: error.into(),
+                })),
+            );
+            assert_eq!(
+                slots.registry.slots[0]
+                    .view_mut(Chat::GROUP)
+                    .unwrap()
+                    .status_message(),
+                (!missing).then_some(old)
+            );
+            slots.pump_status();
+            let handed = status_work(&mut work);
+            if missing {
+                assert!(matches!(
+                    handed.as_slice(),
+                    [(
+                        StatusJob::Create { .. },
+                        Op::Send {
+                            chat: Chat::GROUP,
+                            ..
+                        }
+                    )]
+                ));
+            } else {
+                assert!(handed.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn disabling_statuses_blocks_direct_mirror_refreshes() {
         let dir = TempDir::new("slots-disabled-mirror-status");
         let (mut slots, mut work) = shared_streaming(&dir, private_brief(), true);
@@ -41058,11 +41249,9 @@ again"
         );
     }
 
-    /// A turn only the private chat shows: the private status message
-    /// becomes turn content, and the group's twin of it goes (a new one
-    /// comes with the next status message); the group gets nothing new.
+    /// A quiet group keeps its own status when the primary consumes theirs.
     #[tokio::test]
-    async fn a_primary_absorption_retires_the_groups_status_twin() {
+    async fn a_primary_absorption_keeps_the_quiet_groups_status() {
         use crate::wire::StreamItem;
         let dir = TempDir::new("slots-group-retire");
         let settings = menu::Settings {
@@ -41091,7 +41280,7 @@ again"
         );
         assert!(group_turn(&handed).is_empty(), "{handed:#?}");
         assert!(
-            handed.iter().any(|(_, op)| matches!(
+            !handed.iter().any(|(_, op)| matches!(
                 op,
                 Op::Delete {
                     chat: Chat::GROUP,
@@ -41111,6 +41300,22 @@ again"
             "{handed:#?}"
         );
         assert!(!slots.mirror.knows(MessageKey::new(owner, 900), Chat::GROUP));
+
+        slots.pump_status();
+        assert!(!all_work(&mut work).iter().any(|(_, op)| matches!(
+            op,
+            Op::Send {
+                chat: Chat::GROUP,
+                ..
+            }
+        )));
+        assert_eq!(
+            slots.registry.slots[0]
+                .view_mut(Chat::GROUP)
+                .unwrap()
+                .status_message(),
+            Some(MessageKey::new(Chat::GROUP, 950))
+        );
     }
 
     /// Review finding 3: a twin this run of the hub did not see go in as

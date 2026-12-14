@@ -281,6 +281,7 @@ pub struct Config {
     pub chat_id: i64,
     pub group_rate: GroupRate,
     pub telegram_status: bool,
+    pub telegram_status_forum_only: bool,
     pub private_rate: GroupRate,
     pub flood_scope: FloodScope,
     pub allowlist: Allowlist,
@@ -491,6 +492,8 @@ impl Config {
             private_rate,
             flood_scope,
             telegram_status: optional("CCTG_DISABLE_TELEGRAM_STATUS").as_deref() != Some("1"),
+            telegram_status_forum_only: optional("CCTG_TELEGRAM_STATUS_FORUM_ONLY").as_deref()
+                == Some("1"),
             allowlist,
             state_dir,
             hub_secret,
@@ -763,6 +766,22 @@ mod tests {
         assert!(parse(None));
         assert!(parse(Some("0")));
         assert!(!parse(Some("1")));
+    }
+
+    #[test]
+    fn telegram_status_can_be_restricted_to_forums() {
+        let parse = |value: &str| {
+            Config::from_vars(vars(&[
+                (TOKEN_VAR, TOKEN),
+                (CHAT_VAR, "-1001"),
+                (ALLOWLIST_VAR, "1"),
+                ("CCTG_TELEGRAM_STATUS_FORUM_ONLY", value),
+            ]))
+            .unwrap()
+            .telegram_status_forum_only
+        };
+        assert!(!parse("0"));
+        assert!(parse("1"));
     }
 
     #[test]
