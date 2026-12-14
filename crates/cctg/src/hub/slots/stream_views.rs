@@ -283,6 +283,7 @@ impl Slots {
     /// Rejoining a revoked chat is not permission to replay the gap. A
     /// temporary throttle never uses this path. Leave other views intact.
     pub(super) fn revoke_stream_chat(&mut self, chat: Chat) {
+        self.forget_deliveries(|p| p.chat == chat);
         self.mirror_turns.retain(|p, _| p.chat != chat);
         for live in self.streams.values_mut() {
             for places in live
@@ -319,7 +320,22 @@ impl Slots {
         self.registry.dirty = true;
     }
 
+    fn forget_deliveries(&mut self, revoked: impl Fn(Place) -> bool) {
+        self.mirror_shown.retain(|(_, at), _| !revoked(*at));
+        self.shown
+            .retain(|slot, _| !self.primaries.get(slot).is_some_and(|p| revoked(*p)));
+        self.bottoms.retain(|p, _| !revoked(*p));
+        for held in std::mem::take(&mut self.after_separator) {
+            if revoked(held.place) {
+                self.uncount_queued(Some(held.place.chat), held.parts);
+            } else {
+                self.after_separator.push(held);
+            }
+        }
+    }
+
     pub(super) fn forget_stream_view(&mut self, place: Place) {
+        self.forget_deliveries(|p| p == place);
         self.mirror_turns.remove(&place);
         for live in self.streams.values_mut() {
             for places in live
@@ -668,10 +684,20 @@ impl Readers {
             .any(|s| s.held.end == Some(end) && s.waiting.contains(&place))
     }
 
+    /// When a session leaves there is no reader to rewind. Keep only the
+    /// destinations that still owe a completion (including rolling growth).
+    pub fn draining(&self) -> impl Iterator<Item = Place> + '_ {
+        self.tracks.iter().filter_map(|(&place, t)| {
+            (t.former.is_some()
+                || t.pending
+                    .iter()
+                    .any(|b| !b.waiting.is_empty() || !b.growth.is_empty()))
+            .then_some(place)
+        })
+    }
+
     pub fn in_flight(&self) -> bool {
-        self.tracks
-            .values()
-            .any(|t| t.former.is_some() || t.pending.iter().any(|b| !b.waiting.is_empty()))
+        self.draining().next().is_some()
     }
 
     pub fn wakes(&self) -> impl Iterator<Item = Instant> + '_ {

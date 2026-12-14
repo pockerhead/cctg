@@ -446,6 +446,52 @@ async fn withdrawn_view_cannot_debit_a_late_attempt_or_erase_an_unknown_result()
     assert_eq!(gate.count(Method::SendMessage, Class::Private).0, 1);
 }
 
+#[tokio::test]
+async fn admitted_answers_wait_for_only_their_own_separator() {
+    for held in [private_700(), group_topic()] {
+        let dir = TempDir::new("stream-admission-separator");
+        let mut b = Bench::new(&dir, held.chat);
+        for at in [private_700(), group_topic(), b_200()] {
+            b.slots.registry.slots[0]
+                .view_mut(at.chat)
+                .unwrap()
+                .pending_separator = Some("boundary".into());
+            let job = b.slots.registry.separator_job(SlotId(0), at.chat).unwrap();
+            let op = topic_op(&job);
+            b.slots.hand_off(Work::Topic(job), op);
+        }
+        b.settle_for(Duration::from_millis(150)).await;
+        assert_eq!(b.sends("boundary").len(), 3);
+        assert_eq!(b.posted.len(), 2);
+        let h = Running::start(&dir, b).await;
+        h.extra().await;
+        let post = stop(A, Some("admitted"));
+        h.post(&post).await;
+        h.post(&post).await;
+        h.wait(|| h.sends("admitted").len() == 2).await;
+        assert!(!h.sends("admitted").contains(&held));
+        assert_eq!(h.sends("extra").len(), 2);
+        h.probe.release.notify_one();
+        h.wait(|| h.sends("admitted").len() == 3 && h.pool.usage() == (0, 0))
+            .await;
+        for p in [private_700(), group_topic(), b_200()] {
+            let calls: Vec<_> = h
+                .probe
+                .fake
+                .ops()
+                .into_iter()
+                .filter(|op| op.posts() == Some(p))
+                .filter_map(|op| match op {
+                    Op::Send { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls, ["boundary", "extra", "admitted"]);
+        }
+        h.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn faster_forum_pairs_the_stop_once_and_private_lines_still_precede_its_copy() {
     let dir = TempDir::new("stream-admission");

@@ -1113,6 +1113,7 @@ enum Done {
     /// A new message for `place` was answered (TASK-062), before its own
     /// `Done`: its id when Telegram took it as a message of its own.
     Posted {
+        seq: u64,
         place: Place,
         message_id: Option<i64>,
     },
@@ -1491,9 +1492,6 @@ struct Shown {
     retry_at: Option<Instant>,
     /// A failed send was warned about; the next warn waits for a success.
     send_warned: bool,
-    /// Status messages and edits of the mirror topics on their way
-    /// (TASK-063): each goes with the status of when it goes.
-    twins: Vec<LiveText>,
 }
 
 impl Shown {
@@ -2078,7 +2076,7 @@ struct AfterSeparator {
     /// Messages it takes; they count as messages into `chat` while it waits
     /// (TASK-069, [`Slots::queued_for`]).
     parts: usize,
-    chat: Chat,
+    place: Place,
 }
 
 /// A slot whose owner picks a group to share to (TASK-069): until `until`
@@ -2626,6 +2624,9 @@ pub struct Slots {
     compacted: HashMap<String, String>,
     /// Status messages by slot.
     shown: HashMap<SlotId, Shown>,
+    /// Independent delivery state. The primary's entry in `shown` also
+    /// owns the session controls; those don't travel with the message.
+    mirror_shown: HashMap<(SlotId, Place), Shown>,
     /// Earliest ordinary move that was waiting only for its window at pump time.
     move_wake: Option<Instant>,
     /// The bottom of each topic the hub posts into (TASK-062).
@@ -2934,6 +2935,7 @@ impl Slots {
             compactions: HashMap::new(),
             compacted: HashMap::new(),
             shown: HashMap::new(),
+            mirror_shown: HashMap::new(),
             move_wake: None,
             bottoms: HashMap::new(),
             key_asks: HashMap::new(),
@@ -3456,6 +3458,7 @@ impl Slots {
         let status = self
             .shown
             .values()
+            .chain(self.mirror_shown.values())
             .flat_map(|shown| {
                 [
                     shown.next_at,
@@ -8242,6 +8245,13 @@ impl Slots {
             }
             live.held.push_back(held);
             live.next_read = Some(now);
+            // Make every cursor due, not just the primary. The selector still
+            // leases one read, coalescing all ready consumers at that byte.
+            if let Some(readers) = self.stream_views.get_mut(session) {
+                for track in readers.tracks.values_mut() {
+                    track.next = Some(now);
+                }
+            }
             if let Some(oldest) = oldest {
                 self.release(session, oldest);
             }
@@ -8250,8 +8260,7 @@ impl Slots {
         if stop.is_none() && answer.trim().is_empty() {
             return;
         }
-        if self.behind_drain(slot, Instant::now()) {
-            self.hold_after_separator(slot, place, session, answer, TextKind::turn(origin, stop));
+        if self.defer_text(slot, place, session, answer, TextKind::turn(origin, stop)) {
             return;
         }
         if let Some(parts) = self.send_text(place, session, answer, TextKind::turn(origin, stop)) {
@@ -8476,7 +8485,7 @@ impl Slots {
     /// as they were once their retry is due (at most
     /// [`stream::MAX_RESENDS`] times), and it is forgotten once all of it is
     /// in the topic. Until then the next separator of its slot waits
-    /// ([`Self::draining_slots`]).
+    /// ([`Self::draining_places`]).
     fn drain_stream(&mut self, session: &str, now: Instant) {
         self.release_legacy(session, None, true);
         let Some(live) = self.streams.get_mut(session) else {
@@ -8530,58 +8539,107 @@ impl Slots {
         }
     }
 
-    /// Slots whose topic still gets stream messages of a session that left
-    /// them: their next session separator waits for those, but at most one
-    /// stream retry after a message of that next session began to wait
-    /// behind it ([`Self::behind_drain`]); the rest of the drain then comes
-    /// after the separator.
-    fn draining_slots(&self, now: Instant) -> HashSet<SlotId> {
-        let wait = self.options.stream_retry;
-        self.streams
-            .iter()
-            .filter(|(session, live)| {
-                self.current_slot(session).is_none()
-                    && !live.settled()
-                    && live.waited.is_none_or(|since| now < since + wait)
-            })
-            .filter_map(|(session, _)| self.registry.sessions.get(session)?.slot)
-            .collect()
+    /// The old primary may retry a refused line. A mirror may still owe
+    /// growth after its first send, even after Live itself has drained.
+    fn draining_places(&self, now: Instant) -> HashSet<Place> {
+        let mut places = HashSet::new();
+        for (session, live) in &self.streams {
+            if self.current_slot(session).is_some()
+                || live.settled()
+                || live
+                    .waited
+                    .is_some_and(|since| now >= since + self.options.stream_retry)
+            {
+                continue;
+            }
+            if let Some(entry) = self.registry.sessions.get(session)
+                && let Some(place) = entry
+                    .stream
+                    .as_ref()
+                    .and_then(|s| s.primary)
+                    .or_else(|| self.registry.place(entry.slot?))
+            {
+                places.insert(place);
+            }
+        }
+        for (session, readers) in &self.stream_views {
+            if self.current_slot(session).is_none() {
+                places.extend(readers.draining());
+            }
+        }
+        places
     }
 
-    /// Whether a new message of the current session of `slot` (its turn
-    /// answer, a reply, a permission prompt or a question) waits now: the
-    /// slot's separator is not in the topic yet and a session that left the
-    /// slot still sends there (TASK-024). It goes once the separator is:
-    /// after the drain, or [`Options::stream_retry`] after the first such
-    /// message began to wait.
+    /// Preserve TASK-024's bounded retry for a prompt waiting on a refused
+    /// primary line. A stalled publication does not veto another one.
     fn behind_drain(&mut self, slot: SlotId, now: Instant) -> bool {
-        let Some(view) = self.registry.primary_view(slot) else {
+        let Some(place) = self.registry.place(slot) else {
             return false;
         };
-        if view.topic_id.is_none() || view.pending_separator.is_none() || view.failed.is_some() {
+        let blocked = self.draining_places(now);
+        if blocked.is_empty() {
             return false;
         }
-        let draining: Vec<String> = self
-            .streams
+        let mut all = true;
+        for at in std::iter::once(place).chain(self.registry.mirrors(slot)) {
+            if !blocked.contains(&at) || !self.pending_at(slot, at) {
+                all = false;
+            } else {
+                self.mark_waiting(slot, at, now);
+            }
+        }
+        all
+    }
+
+    fn pending_at(&self, slot: SlotId, at: Place) -> bool {
+        self.registry.slots[slot.0]
+            .views
             .iter()
-            .filter(|(session, live)| {
-                !live.settled()
-                    && self.current_slot(session).is_none()
-                    && self
-                        .registry
-                        .sessions
-                        .get(session.as_str())
-                        .and_then(|entry| entry.slot)
-                        == Some(slot)
-            })
-            .map(|(session, _)| session.clone())
-            .collect();
-        for session in &draining {
-            if let Some(live) = self.streams.get_mut(session) {
+            .any(|v| v.place() == Some(at) && v.pending_separator.is_some() && v.failed.is_none())
+    }
+
+    fn mark_waiting(&mut self, slot: SlotId, at: Place, now: Instant) {
+        for (session, live) in &mut self.streams {
+            if let Some(entry) = self.registry.sessions.get(session)
+                && entry.slot == Some(slot)
+                && (entry.ended
+                    || self.registry.slots[slot.0].current_session.as_ref() != Some(session))
+                && entry
+                    .stream
+                    .as_ref()
+                    .and_then(|s| s.primary)
+                    .or_else(|| self.registry.place(slot))
+                    == Some(at)
+                && !live.settled()
+            {
                 live.waited.get_or_insert(now);
             }
         }
-        !draining.is_empty()
+    }
+
+    /// Compatibility path without the Store. Freeze the same publications as
+    /// a normal send; releasing a point delivery must never fan out again.
+    fn defer_text(
+        &mut self,
+        slot: SlotId,
+        place: Place,
+        session: &str,
+        text: &str,
+        kind: TextKind,
+    ) -> bool {
+        if kind.stop().is_some() {
+            return false;
+        }
+        let now = Instant::now();
+        let blocked = self.draining_places(now);
+        if !std::iter::once(place)
+            .chain(self.primary_mirrors(place))
+            .any(|p| self.pending_at(slot, p) && blocked.contains(&p))
+        {
+            return false;
+        }
+        self.hold_after_separator(slot, place, session, text, kind);
+        true
     }
 
     /// Holds a text of `session` until its slot's separator is out. It
@@ -8595,13 +8653,21 @@ impl Slots {
         text: &str,
         kind: TextKind,
     ) {
-        // The journal already holds an admitted body and its quota. The
-        // separator holds only the key, even when the primary queue is full.
-        let parts = if kind.stop().is_some() {
-            0
-        } else {
-            text_ops(place, session, text, kind, self.rich_anywhere(place)).len()
-        };
+        for at in std::iter::once(place).chain(self.primary_mirrors(place)) {
+            self.mark_waiting(slot, at, Instant::now());
+            self.hold_point(slot, at, session, text, kind);
+        }
+    }
+
+    fn hold_point(
+        &mut self,
+        slot: SlotId,
+        place: Place,
+        session: &str,
+        text: &str,
+        kind: TextKind,
+    ) {
+        let parts = text_ops(place, session, text, kind, self.rich_in(place)).len();
         if parts != 0 && self.queued_for(Some(place.chat)) + parts > MAX_QUEUED_MESSAGES {
             if !self.overflow_warned {
                 self.overflow_warned = true;
@@ -8639,7 +8705,7 @@ impl Slots {
             text: text.to_owned(),
             kind,
             parts,
-            chat: place.chat,
+            place,
         });
     }
 
@@ -8652,43 +8718,29 @@ impl Slots {
         if self.after_separator.is_empty() {
             return;
         }
-        let now = Instant::now();
+        let blocked = self.draining_places(Instant::now());
         for held in std::mem::take(&mut self.after_separator) {
-            let current = self.current_slot(&held.session) == Some(held.slot);
-            if current && !stopping && self.behind_drain(held.slot, now) {
+            let at = held.place;
+            let current = self.current_slot(&held.session) == Some(held.slot)
+                && self.registry.slot_by_topic(at) == Some(held.slot)
+                && self.registry.usable(at.chat);
+            if current
+                && !stopping
+                && self.pending_at(held.slot, at)
+                && (blocked.contains(&at)
+                    || self.registry.slots[held.slot.0]
+                        .views
+                        .iter()
+                        .any(|v| v.place() == Some(at) && !v.busy))
+            {
                 self.after_separator.push(held);
                 continue;
             }
             drop(held.ticket);
-            self.uncount_queued(Some(held.chat), held.parts);
-            if !current {
-                if let Some(key) = held.kind.stop() {
-                    self.release_answer(key, None, None);
-                }
-                debug!(
-                    session = short(&held.session),
-                    kind = held.kind.name(),
-                    "held text of a session that is not the live one of its slot; not sent"
-                );
-                continue;
-            }
-            let Some(place) = self.registry.place(held.slot) else {
-                if let Some(key) = held.kind.stop() {
-                    self.release_answer(key, None, None);
-                }
-                debug!(
-                    session = short(&held.session),
-                    "held text for a slot without a topic now; not sent"
-                );
-                continue;
-            };
-            if let Some(parts) = self.send_text(place, &held.session, &held.text, held.kind) {
-                info!(
-                    session = short(&held.session),
-                    parts,
-                    kind = held.kind.name(),
-                    "held text queued after the separator"
-                );
+            self.uncount_queued(Some(at.chat), held.parts);
+            if current {
+                let ops = text_ops(at, &held.session, &held.text, held.kind, self.rich_in(at));
+                self.send_as(true, ops);
             }
         }
     }
@@ -9392,21 +9444,15 @@ impl Slots {
                 }
                 Action::Split(held) => self.split_legacy(session, held),
                 Action::Mirror(place, op) => {
-                    // The status twin is the mirror's turn content now.
-                    if let (
-                        MirrorOp::New {
-                            into: Some(twin), ..
-                        },
-                        Some(status),
-                    ) = (&op, status_start)
+                    if let MirrorOp::New {
+                        into: Some(twin), ..
+                    } = &op
                     {
-                        let detached = self.mirror.detach(status, place.chat);
-                        if detached != Detached::Shown(*twin) {
-                            debug!(
-                                ?detached,
-                                "a mirror's status twin changed before its stream took it"
-                            );
+                        if let Some(status) = self.mirror.primary_of(*twin) {
+                            self.mirror.detach(status, place.chat);
                         }
+                        self.clear_view_status(slot_id, place);
+                        self.bottoms.entry(place).or_default().owed = true;
                     }
                     self.hand_mirror_op(place, op);
                 }
@@ -9636,8 +9682,7 @@ impl Slots {
             }
             return;
         };
-        if self.behind_drain(slot, Instant::now()) {
-            self.hold_after_separator(slot, place, &session, text, TextKind::Reply(None));
+        if self.defer_text(slot, place, &session, text, TextKind::Reply(None)) {
             return;
         }
         if let Some(parts) = self.send_text(place, &session, text, TextKind::Reply(None)) {
@@ -13277,6 +13322,16 @@ impl Slots {
         }
     }
 
+    fn clear_view_status(&mut self, slot: SlotId, place: Place) {
+        if let Some(view) = self.registry.slots[slot.0].view_mut(place.chat)
+            && view.place() == Some(place)
+            && view.status.take().is_some()
+        {
+            self.registry.dirty = true;
+        }
+        self.status_at_mut(slot, place).content = None;
+    }
+
     /// Text and keyboard the status message of `slot` should show now.
     fn status_view(
         &self,
@@ -13365,7 +13420,23 @@ impl Slots {
         })
     }
 
-    /// Sends and edits the status messages that need it: one call per slot
+    fn status_at(&self, slot: SlotId, place: Place) -> Option<&Shown> {
+        if self.registry.place(slot) == Some(place) {
+            self.shown.get(&slot)
+        } else {
+            self.mirror_shown.get(&(slot, place))
+        }
+    }
+
+    fn status_at_mut(&mut self, slot: SlotId, place: Place) -> &mut Shown {
+        if self.registry.place(slot) == Some(place) {
+            self.shown.entry(slot).or_default()
+        } else {
+            self.mirror_shown.entry((slot, place)).or_default()
+        }
+    }
+
+    /// Sends and edits the status messages that need it: one call per place
     /// at a time (plus a ⏹ edit next to a waiting refresh), edits at most
     /// once per `Options::status_every`, as background edits unless they show
     /// a ⏹ press. A status message with something below it in its topic
@@ -13386,211 +13457,229 @@ impl Slots {
         };
         let now = Instant::now();
         let can_pin = self.options.can_pin;
-        // Old pins move one slot at a time (TASK-062).
-        let mut migrating = self.shown.values().any(|shown| shown.migrating);
+        // Old pins move one slot at a time within their physical chat.
+        let mut migrating = HashSet::new();
+        for (&slot, shown) in &self.shown {
+            if shown.migrating
+                && let Some(place) = self.registry.place(slot)
+            {
+                migrating.insert(place.chat);
+            }
+        }
+        for (&(_, at), shown) in &self.mirror_shown {
+            if shown.migrating {
+                migrating.insert(at.chat);
+            }
+        }
         for index in 0..self.registry.slots.len() {
             let slot = SlotId(index);
-            let entry = &self.registry.slots[index];
-            let (Some((view, place)), Some(session)) = (
-                self.registry
-                    .primary_view(slot)
-                    .and_then(|view| view.place().map(|place| (view, place))),
-                entry.current_session.clone(),
-            ) else {
-                if let Some(shown) = self.shown.get_mut(&slot) {
-                    shown.buried_move = None;
-                }
+            let Some(primary) = self.registry.place(slot) else {
                 continue;
             };
-            let status = view.status;
-            let message = view.status_message();
-            let separated = view.pending_separator.is_none();
-            let (in_flight, urgent) = self
-                .shown
-                .get(&slot)
-                .map_or((0, false), |shown| (shown.in_flight, shown.urgent));
-            // A status message or edit still on its way shows the newest
-            // status when it goes (TASK-062), in the mirror topics too.
-            // The twins never carry the share button (TASK-064).
-            let (own, twins): (Vec<LiveText>, Vec<LiveText>) = self
-                .shown
-                .get_mut(&slot)
-                .map(|shown| {
-                    shown.twins.retain(|twin| !twin.went() && !twin.cancelled());
-                    (
-                        shown
-                            .sending
-                            .iter()
-                            .chain(&shown.editing)
-                            .cloned()
-                            .collect(),
-                        shown.twins.clone(),
-                    )
-                })
-                .unwrap_or_default();
-            if !own.is_empty() || !twins.is_empty() {
-                let (text, keyboard) = self.status_view(slot, &session, now);
-                let mirrored = status::for_mirror(&keyboard);
-                for content in own {
+            let Some(session) = self.registry.slots[index].current_session.clone() else {
+                continue;
+            };
+            let urgent = self.shown.get(&slot).is_some_and(|s| s.urgent);
+            let (text, keyboard) = self.status_view(slot, &session, now);
+            // An ended slot shared after the turn still shows its ended
+            // status below the new publication's opening line.
+            let existing = self
+                .registry
+                .primary_view(slot)
+                .and_then(View::status_message);
+            let mut replace_linked = false;
+            for place in std::iter::once(primary).chain(self.registry.mirrors(slot)) {
+                let mirrored = place != primary;
+                let keyboard = if mirrored {
+                    status::for_mirror(&keyboard)
+                } else {
+                    keyboard.clone()
+                };
+                let text = text.clone();
+                let Some(view) = self.registry.slots[index]
+                    .views
+                    .iter()
+                    .find(|v| v.place() == Some(place))
+                else {
+                    continue;
+                };
+                let status = view.status;
+                let message = view.status_message();
+                let separated = view.pending_separator.is_none();
+                let together = mirrored
+                    && replace_linked
+                    && existing.is_some_and(|key| self.mirror.knows(key, place.chat));
+                let shown = self.status_at_mut(slot, place);
+                if mirrored && urgent {
+                    shown.urgent = true;
+                    shown.next_at = Some(now);
+                }
+                for content in shown.sending.iter().chain(&shown.editing) {
                     content.set(text.clone(), keyboard.clone());
                 }
-                // After `own`: a call `primary_moved` handed to the twins is
-                // in both lists, and it goes into the group, so the mirror
-                // keyboard has to be the one it keeps.
-                for content in twins {
-                    content.set(text.clone(), mirrored.clone());
-                }
-            }
-            let bottom = self.bottoms.get(&place);
-            let posting = bottom.is_some_and(|bottom| bottom.posting > 0);
-            let absorbing = bottom.is_some_and(|bottom| bottom.absorbing.is_some());
-            let owed = bottom.is_some_and(|bottom| bottom.owed);
-            let live = self.registry.is_live_top_level(&session);
-            // An old pin of a live slot moves once, one slot at a time,
-            // whatever came below it; a dead slot's is only unpinned (below)
-            // and moves with the slot's next activity.
-            let buried = status.is_some_and(|status| {
-                if status.pinned {
-                    live && !migrating
-                } else {
-                    bottom.is_some_and(|bottom| bottom.buries(status.message_id))
-                }
-            });
-            let shown = self.shown.entry(slot).or_default();
-            if let Some(key) = message.filter(|_| buried && status.is_some_and(|s| !s.pinned)) {
-                if shown.buried_move.is_none_or(|(old, _)| old != key) {
-                    let window = now + every.min(DEBOUNCE);
-                    shown.buried_move = Some((key, window.max(shown.move_at.unwrap_or(window))));
-                }
-            } else if shown.sending.is_none() {
-                shown.buried_move = None;
-            }
-            // Only a ⏹ edit goes next to a call in flight.
-            if in_flight > 1 || (in_flight == 1 && !urgent) {
-                continue;
-            }
-            let (text, keyboard) = self.status_view(slot, &session, now);
-            let shown = self.shown.get_mut(&slot).expect("entered above");
-            let paced = shown.next_at.is_some_and(|at| now < at);
-            // A new message lands below what is on its way into the topic,
-            // and below the separator.
-            let settled = in_flight == 0
-                && separated
-                && !posting
-                && !absorbing
-                && shown.retry_at.is_none_or(|at| now >= at);
-            let window = shown.buried_move.filter(|(key, _)| Some(*key) == message);
-            let moved =
-                shown.move_at.is_some_and(|at| now < at) || window.is_some_and(|(_, at)| now < at);
-            if settled && let Some((_, at)) = window.filter(|(_, at)| now < *at) {
-                self.move_wake = Some(self.move_wake.map_or(at, |wake| wake.min(at)));
-            }
-            let job = match (status, message) {
-                (Some(old), Some(message)) if old.pinned && !live => {
-                    if in_flight > 0 {
-                        continue;
+                let (in_flight, urgent) = (shown.in_flight, shown.urgent);
+                let bottom = self.bottoms.get(&place);
+                let posting = bottom.is_some_and(|bottom| bottom.posting > 0);
+                let absorbing = bottom.is_some_and(|bottom| bottom.absorbing.is_some());
+                let owed = bottom.is_some_and(|bottom| bottom.owed);
+                let live = self.registry.is_live_top_level(&session);
+                // An old pin of a live slot moves once, one slot at a time,
+                // whatever came below it; a dead slot's is only unpinned (below)
+                // and moves with the slot's next activity.
+                let buried = status.is_some_and(|status| {
+                    if status.pinned {
+                        live && !migrating.contains(&place.chat)
+                    } else {
+                        bottom.is_some_and(|bottom| bottom.buries(status.message_id))
                     }
-                    if !can_pin {
-                        // It stays pinned; it is not moved for that.
-                        if let Some(status) = self
-                            .registry
-                            .slot_mut(slot)
-                            .and_then(|entry| entry.view_mut(message.chat))
-                            .and_then(|view| view.status.as_mut())
-                        {
-                            status.pinned = false;
-                            self.registry.dirty = true;
+                });
+                let shown = self.status_at_mut(slot, place);
+                if let Some(key) = message.filter(|_| buried && status.is_some_and(|s| !s.pinned)) {
+                    if shown.buried_move.is_none_or(|(old, _)| old != key) {
+                        let window = now + every.min(DEBOUNCE);
+                        shown.buried_move =
+                            Some((key, window.max(shown.move_at.unwrap_or(window))));
+                    }
+                } else if shown.sending.is_none() {
+                    shown.buried_move = None;
+                }
+                // Only a ⏹ edit goes next to a call in flight.
+                if in_flight > 1 || (in_flight == 1 && !urgent) {
+                    continue;
+                }
+                let paced = shown.next_at.is_some_and(|at| now < at);
+                // A new message lands below what is on its way into the topic,
+                // and below the separator.
+                let settled = in_flight == 0
+                    && separated
+                    && !posting
+                    && !absorbing
+                    && (together || shown.retry_at.is_none_or(|at| now >= at));
+                let window = shown.buried_move.filter(|(key, _)| Some(*key) == message);
+                let moved = shown.move_at.is_some_and(|at| now < at)
+                    || window.is_some_and(|(_, at)| now < at);
+                if settled && let Some((_, at)) = window.filter(|(_, at)| now < *at) {
+                    self.move_wake = Some(self.move_wake.map_or(at, |wake| wake.min(at)));
+                }
+                let shown = self.status_at_mut(slot, place);
+                let job = match (status, message) {
+                    (Some(old), Some(message)) if old.pinned && !live => {
+                        if in_flight > 0 {
+                            continue;
                         }
-                        continue;
+                        if !can_pin {
+                            // It stays pinned; it is not moved for that.
+                            if let Some(status) = self
+                                .registry
+                                .slot_mut(slot)
+                                .and_then(|entry| entry.view_mut(message.chat))
+                                .and_then(|view| view.status.as_mut())
+                            {
+                                status.pinned = false;
+                                self.registry.dirty = true;
+                            }
+                            continue;
+                        }
+                        StatusJob::Unpin { message }
                     }
-                    StatusJob::Unpin { message }
-                }
-                // Until it can move, a buried status message is still
-                // edited where it is (a ⏹ press too).
-                (Some(old), Some(message)) if buried && settled && !moved => StatusJob::Replace {
-                    place,
-                    old: message,
-                    pinned: old.pinned,
-                    content: LiveText::new(text, keyboard),
-                },
-                (Some(_), Some(message)) => {
-                    let current = Some((text.clone(), keyboard.clone()));
-                    if shown.content == current {
-                        shown.urgent = false;
-                        continue;
+                    // Until it can move, a buried status message is still
+                    // edited where it is (a ⏹ press too).
+                    (Some(old), Some(message))
+                        if settled && (buried && !moved || together && !old.pinned) =>
+                    {
+                        StatusJob::Replace {
+                            place,
+                            old: message,
+                            pinned: old.pinned,
+                            content: LiveText::new(text, keyboard),
+                        }
                     }
-                    // One that moves within `status_every` waits for its
-                    // move, but for a ⏹ press (TASK-068).
-                    if paced || (buried && settled && !urgent) {
-                        continue;
+                    (Some(_), Some(message)) => {
+                        let current = Some((text.clone(), keyboard.clone()));
+                        if shown.content == current {
+                            shown.urgent = false;
+                            continue;
+                        }
+                        // One that moves within `status_every` waits for its
+                        // move, but for a ⏹ press (TASK-068).
+                        if paced || (buried && settled && !urgent) {
+                            continue;
+                        }
+                        StatusJob::Edit {
+                            message,
+                            content: LiveText::new(text, keyboard),
+                        }
                     }
-                    StatusJob::Edit {
-                        message,
-                        content: LiveText::new(text, keyboard),
+                    // New publications also inherit the ended indication.
+                    _ if settled && (live || owed || mirrored && existing.is_some()) => {
+                        StatusJob::Create {
+                            place,
+                            content: LiveText::new(text, keyboard),
+                        }
                     }
-                }
-                // Only for a live session, or where the status message just
-                // became turn content.
-                _ if settled && (live || owed) => StatusJob::Create {
-                    place,
-                    content: LiveText::new(text, keyboard),
-                },
-                _ => continue,
-            };
-            shown.in_flight += 1;
-            let background = match job {
-                StatusJob::Edit { ref content, .. } => {
-                    shown.next_at = Some(now + every);
-                    shown.editing = Some(content.clone());
-                    !std::mem::take(&mut shown.urgent)
-                }
-                StatusJob::Unpin { .. } => false,
-                StatusJob::Create { ref content, .. } | StatusJob::Replace { ref content, .. } => {
-                    if matches!(job, StatusJob::Replace { pinned: true, .. }) {
-                        migrating = true;
-                        shown.migrating = true;
+                    _ => continue,
+                };
+                shown.in_flight += 1;
+                let background = match job {
+                    StatusJob::Edit { ref content, .. } => {
+                        shown.next_at = Some(now + every);
+                        shown.editing = Some(content.clone());
+                        !std::mem::take(&mut shown.urgent)
                     }
-                    shown.sending = Some(content.clone());
-                    if let Some(bottom) = self.bottoms.get_mut(&place) {
-                        bottom.foreign = false;
-                        bottom.owed = false;
+                    StatusJob::Unpin { .. } => false,
+                    StatusJob::Create { ref content, .. }
+                    | StatusJob::Replace { ref content, .. } => {
+                        if matches!(job, StatusJob::Replace { pinned: true, .. }) {
+                            migrating.insert(place.chat);
+                            shown.migrating = true;
+                        }
+                        shown.sending = Some(content.clone());
+                        if let Some(bottom) = self.bottoms.get_mut(&place) {
+                            bottom.foreign = false;
+                            bottom.owed = false;
+                        }
+                        false
                     }
-                    false
-                }
-            };
-            let op = match &job {
-                StatusJob::Create { place, content }
-                | StatusJob::Replace { place, content, .. } => {
-                    let (text, keyboard) = content.shown();
-                    Op::Send {
-                        origin: None,
-                        chat: place.chat,
-                        thread_id: place.thread,
-                        text,
-                        html: None,
-                        rich: None,
-                        reply_markup: Some(keyboard),
-                        permission: false,
-                        reply_to: None,
-                        notify: false,
+                };
+                let op = match &job {
+                    StatusJob::Create { place, content }
+                    | StatusJob::Replace { place, content, .. } => {
+                        let (text, keyboard) = content.shown();
+                        Op::Send {
+                            origin: None,
+                            chat: place.chat,
+                            thread_id: place.thread,
+                            text,
+                            html: None,
+                            rich: None,
+                            reply_markup: Some(keyboard),
+                            permission: false,
+                            reply_to: None,
+                            notify: false,
+                        }
                     }
-                }
-                StatusJob::Edit { message, content } => {
-                    let (text, keyboard) = content.shown();
-                    Op::Edit {
+                    StatusJob::Edit { message, content } => {
+                        let (text, keyboard) = content.shown();
+                        Op::Edit {
+                            chat: message.chat,
+                            message_id: message.id,
+                            text,
+                            reply_markup: Some(keyboard),
+                            background,
+                        }
+                    }
+                    StatusJob::Unpin { message } => Op::Unpin {
                         chat: message.chat,
                         message_id: message.id,
-                        text,
-                        reply_markup: Some(keyboard),
-                        background,
-                    }
+                    },
+                };
+                // Preserve a coordinated move of already linked copies when
+                // they're ready. Never wait for one, or retire it by proxy.
+                if !mirrored && matches!(job, StatusJob::Replace { .. }) {
+                    replace_linked = true;
                 }
-                StatusJob::Unpin { message } => Op::Unpin {
-                    chat: message.chat,
-                    message_id: message.id,
-                },
-            };
-            self.hand_off(Work::Status { slot, job }, op);
+                self.hand_off(Work::Status { slot, job }, op);
+            }
         }
     }
 
@@ -13600,21 +13689,64 @@ impl Slots {
         let every = self.options.status_every.unwrap_or(STATUS_EVERY);
         let retry_every = self.options.retry_every;
         let ordinal = self.ordinal(slot);
-        let topic = self.registry.place(slot);
-        let message = self
+        let (chat, posted) = match &job {
+            StatusJob::Create { place, content } | StatusJob::Replace { place, content, .. } => {
+                (place.chat, Some((*place, content)))
+            }
+            StatusJob::Unpin { message } | StatusJob::Edit { message, .. } => (message.chat, None),
+        };
+        let view = self
             .registry
-            .primary_view(slot)
-            .and_then(|view| view.status);
-        let shown = self.shown.entry(slot).or_default();
-        shown.in_flight = shown.in_flight.saturating_sub(1);
-        if let StatusJob::Edit { content, .. } = &job
-            && shown
+            .slot(slot)
+            .and_then(|s| s.views.iter().find(|v| v.chat == chat));
+        let topic = view.and_then(View::place);
+        let message = view.and_then(|v| v.status);
+        // Identity, not just a thread number: unshare and republish may
+        // reuse the same Place while an earlier HTTP request is in flight.
+        if let Some((at, content)) = posted
+            && (topic != Some(at)
+                || !self
+                    .status_at(slot, at)
+                    .and_then(|s| s.sending.as_ref())
+                    .is_some_and(|s| s.is(content)))
+        {
+            if let Some(Ok(Outcome::Sent(sent))) = delivery
+                && sent.message_id != 0
+            {
+                self.retire(MessageKey::new(chat, sent.message_id), false);
+            }
+            return;
+        }
+        let Some(at) = topic else { return };
+        let Some(shown) = (if self.registry.place(slot) == Some(at) {
+            self.shown.get_mut(&slot)
+        } else {
+            self.mirror_shown.get_mut(&(slot, at))
+        }) else {
+            return;
+        };
+        if let StatusJob::Edit {
+            content,
+            message: edited,
+        } = &job
+        {
+            if !shown
                 .editing
                 .as_ref()
                 .is_some_and(|editing| editing.is(content))
-        {
+            {
+                // A superseded refresh may finish after the urgent edit.
+                // Release its credit, but never restore its older revision.
+                shown.in_flight = shown.in_flight.saturating_sub(1);
+                return;
+            }
             shown.editing = None;
+            if message.map(|m| m.message_id) != Some(edited.id) {
+                shown.in_flight = shown.in_flight.saturating_sub(1);
+                return;
+            }
         }
+        shown.in_flight = shown.in_flight.saturating_sub(1);
         if matches!(delivery, Some(Ok(Outcome::Superseded))) {
             // An edit: a ⏹ edit of the message, or the turn content it
             // became, took its place; that answer counts. A new status
@@ -13700,21 +13832,8 @@ impl Slots {
         shown.migrating = false;
         match delivery {
             Some(Ok(Outcome::Sent(sent))) if sent.message_id != 0 => {
-                // A message for a topic the slot no longer has stays there,
-                // and so does the one it was to replace.
-                let expected = old.map(|(old, _)| old.id);
-                if topic != Some(place) || expected != message.map(|status| status.message_id) {
-                    // Its session is answered in another view of the slot
-                    // now, or the slot left that topic's chat (TASK-063): no
-                    // status message stays behind there.
-                    let behind = topic != Some(place)
-                        && self.registry.slot(slot).is_some_and(|entry| {
-                            entry.views.iter().all(|view| view.chat != place.chat)
-                                || entry.views.iter().any(|view| view.place() == Some(place))
-                        });
-                    if behind {
-                        self.retire(MessageKey::new(place.chat, sent.message_id), false);
-                    }
+                if old.map(|(old, _)| old.id) != message.map(|status| status.message_id) {
+                    self.retire(MessageKey::new(place.chat, sent.message_id), false);
                     return;
                 }
                 let (text, keyboard) = content.shown();
@@ -13737,6 +13856,16 @@ impl Slots {
                 }
                 match old {
                     Some((old, pinned)) => {
+                        // Retiring one status cannot remove another view's
+                        // still-live message (or a send awaiting its ack).
+                        if let Some(primary) = self.mirror.primary_of(old) {
+                            self.mirror.detach(primary, old.chat);
+                        }
+                        for other in self.registry.mirrors(slot) {
+                            if self.mirror.twin(old, other.chat).is_some() {
+                                self.mirror.detach(old, other.chat);
+                            }
+                        }
                         info!(ordinal, "status message moved to the end of its topic");
                         self.retire(old, pinned);
                     }
@@ -13800,37 +13929,30 @@ impl Slots {
         (!blocked).then(|| MessageKey::new(view.chat, status.message_id))
     }
 
-    /// The twin of `slot`'s status message in mirror topic `mirror` that
-    /// the mirror's own turn stream may turn into content now (TASK-078),
-    /// like [`Self::absorbable`]: the primary status message is known, not
-    /// pinned and no new one is on its way; its twin shows in `mirror`, the
-    /// mirror's view has no separator waiting, and this run of the hub saw
-    /// the twin go in as the last message there with nothing of the hub on
-    /// its way after it.
+    /// A mirror can absorb its own delivered status even if no primary id
+    /// exists. A pre-upgrade link is also valid, but never proof of bottom.
     fn absorbable_twin(&self, slot: SlotId, mirror: Place) -> Option<MessageKey> {
         self.options.status_every?;
-        let primary = self.registry.primary_view(slot)?;
-        let status = primary.status.filter(|status| !status.pinned)?;
-        if self
-            .shown
-            .get(&slot)
-            .is_some_and(|shown| shown.sending.is_some())
-        {
-            return None;
-        }
-        let twin = self.mirror.twin(
-            MessageKey::new(primary.chat, status.message_id),
-            mirror.chat,
-        )?;
         let view = self
             .registry
             .slot(slot)?
             .views
             .iter()
-            .find(|view| view.chat == mirror.chat)?;
-        if view.place() != Some(mirror) || view.pending_separator.is_some() {
+            .find(|v| v.place() == Some(mirror))?;
+        if view.pending_separator.is_some()
+            || view.status.is_some_and(|s| s.pinned)
+            || self
+                .status_at(slot, mirror)
+                .is_some_and(|s| s.sending.is_some())
+        {
             return None;
         }
+        let twin = view.status_message().or_else(|| {
+            self.mirror.twin(
+                self.registry.primary_view(slot)?.status_message()?,
+                mirror.chat,
+            )
+        })?;
         let bottom = self.bottoms.get(&mirror)?;
         (bottom.posting == 0 && bottom.last >= twin.id && !bottom.buries(twin.id)).then_some(twin)
     }
@@ -14257,10 +14379,6 @@ impl Slots {
             if !matches!(work, Work::Stream { .. } | Work::Status { .. }) {
                 self.close_turn_message(place);
             }
-            self.below_mirror_status(
-                place,
-                matches!(work, Work::Topic(TopicJob::Separator { .. })),
-            );
         }
         let twins = self.twin_calls(&work, &op);
         let kept = again.map(|old| self.mirror.kept_chats(old));
@@ -14350,43 +14468,21 @@ impl Slots {
             return None;
         };
         let op = self.voiced(&work, self.in_own_view(op));
-        let place = op.place();
+        let place = op.place().or_else(|| match &work {
+            Work::Status { slot, .. } => self
+                .registry
+                .slot(*slot)?
+                .views
+                .iter()
+                .find(|v| Some(v.chat) == op.chat())?
+                .place(),
+            _ => None,
+        });
         self.dispatch.push(seq, work, op, place, ticket);
         for (call, credit) in admitted {
             self.dispatch_twin(seq, call, credit);
         }
         Some(seq)
-    }
-
-    /// Something of the hub or a user came into mirror topic `place`, below
-    /// the twin of the status message (TASK-063): the status moves in every
-    /// view, and nothing more goes into the turn message.
-    fn below_mirror_status(&mut self, place: Place, separator: bool) {
-        let Some(slot) = self.registry.slot_by_topic(place) else {
-            return;
-        };
-        let Some(primary) = self
-            .registry
-            .place(slot)
-            .filter(|primary| *primary != place)
-        else {
-            return;
-        };
-        // The first separator of an empty mirror buries no status. Let the
-        // missing-copy repair post below it after its ACK. A status already
-        // shown or on its way still moves with the primary as before.
-        let empty_mirror = separator
-            && self.bottoms.get(&place).is_some_and(|b| b.posting == 1)
-            && self.shown.get(&slot).is_none_or(|s| s.sending.is_none())
-            && self
-                .registry
-                .primary_view(slot)
-                .and_then(|v| v.status_message())
-                .is_some_and(|key| !self.mirror.knows(key, place.chat));
-        if !empty_mirror {
-            self.bottoms.entry(primary).or_default().foreign = true;
-        }
-        self.close_turn_message(place);
     }
 
     /// The calls for the mirror topics that go with `op` (TASK-063): a new
@@ -14401,6 +14497,7 @@ impl Slots {
             || matches!(
                 work,
                 Work::Topic(_)
+                    | Work::Status { .. }
                     | Work::Delete
                     | Work::Reaction
                     | Work::Answer
@@ -14418,17 +14515,10 @@ impl Slots {
         }
         if let Some(place) = op.posts() {
             let mirrors = self.primary_mirrors(place);
-            let status = match work {
-                Work::Status { slot, .. } => Some(*slot),
-                _ => None,
-            };
             // Made again or ended when the primary send makes no message.
             let ghost = matches!(
                 work,
-                Work::Stream { .. }
-                    | Work::Status { .. }
-                    | Work::Permission(_)
-                    | Work::Question { .. }
+                Work::Stream { .. } | Work::Permission(_) | Work::Question { .. }
             );
             // Edited long after, maybe after a restart.
             let lasting = matches!(work, Work::Block(_) | Work::Resume { .. });
@@ -14443,7 +14533,7 @@ impl Slots {
                     {
                         self.mirror.twin(MessageKey::new(*chat, *id), to.chat)?;
                     }
-                    Some((TwinTarget::New(to, Link::Seq { ghost, lasting }), status))
+                    Some((TwinTarget::New(to, Link::Seq { ghost, lasting }), None))
                 })
                 .collect();
         }
@@ -14466,14 +14556,10 @@ impl Slots {
                 }
             }
         }
-        let status = match work {
-            Work::Status { slot, .. } if matches!(op, Op::Edit { .. }) => Some(*slot),
-            _ => None,
-        };
         let mut calls = Vec::new();
         for write in writes {
             if let Write::Now(twin) = write {
-                calls.push((TwinTarget::Existing(twin), status));
+                calls.push((TwinTarget::Existing(twin), None));
             }
         }
         calls
@@ -14764,11 +14850,9 @@ impl Slots {
                 ),
                 _ => return None,
             };
-            self.shown
-                .entry(slot)
-                .or_default()
-                .twins
-                .push(content.clone());
+            let shown = self.status_at_mut(slot, posts?);
+            shown.in_flight += 1;
+            shown.sending = Some(content.clone());
             Some(content)
         });
         if let (Some(id), Some(text)) = (id, &status)
@@ -14887,7 +14971,15 @@ impl Slots {
     ) {
         if clear {
             match self.mirror.detach(status, place.chat) {
+                // A delivered status remains usable until the replacement
+                // lands. Unshare meanwhile must still know which id to clear.
+                Detached::Shown(twin)
+                    if fresh
+                        && self.registry.slots[slot.0].views.iter().any(|v| {
+                            v.place() == Some(place) && v.status_message() == Some(twin)
+                        }) => {}
                 Detached::Shown(twin) => {
+                    self.clear_view_status(slot, place);
                     self.hand_twin(
                         0,
                         TwinCall {
@@ -14912,6 +15004,12 @@ impl Slots {
         }
         if fresh {
             let (text, keyboard) = self.status_view(slot, session, Instant::now());
+            if self
+                .status_at(slot, place)
+                .is_some_and(|s| s.sending.is_some())
+            {
+                return;
+            }
             self.hand_twin(
                 0,
                 TwinCall {
@@ -15024,6 +15122,15 @@ impl Slots {
         }
     }
 
+    fn release_twin_post(&mut self, place: Place) {
+        if let Some(posts) = self.twin_posts.get_mut(&place.chat) {
+            *posts = posts.saturating_sub(1);
+            if *posts == 0 {
+                self.twin_posts.remove(&place.chat);
+            }
+        }
+    }
+
     /// Telegram answered a call in a mirror topic.
     fn on_twin_done(
         &mut self,
@@ -15032,13 +15139,8 @@ impl Slots {
         turn: Option<(Place, u64)>,
         delivery: Option<Delivery>,
     ) {
-        if let Some(place) = place
-            && let Some(posts) = self.twin_posts.get_mut(&place.chat)
-        {
-            *posts = posts.saturating_sub(1);
-            if *posts == 0 {
-                self.twin_posts.remove(&place.chat);
-            }
+        if let Some(place) = place {
+            self.release_twin_post(place);
         }
         let made = match &delivery {
             Some(Ok(Outcome::Sent(message))) if message.message_id != 0 => Some(message.message_id),
@@ -15046,7 +15148,8 @@ impl Slots {
         };
         // TASK-078: what the mirror topic's bottom is now. A status twin
         // that went in is the last message there.
-        let status_twin = id.is_some_and(|id| self.status_twins.contains_key(&id));
+        let status_content = id.and_then(|id| self.status_twins.remove(&id));
+        let status_twin = status_content.is_some();
         if let Some(place) = place {
             let bottom = self.bottoms.entry(place).or_default();
             bottom.posting = bottom.posting.saturating_sub(1);
@@ -15058,18 +15161,30 @@ impl Slots {
             }
         }
         if let Some(id) = id {
-            self.status_twins.remove(&id);
             let follows = self.mirror.twin_answered(id, made);
             self.follow(follows);
         }
-        // A status twin that came into a topic no slot shows in any more
-        // (unshared or left while it was on its way, TASK-072) is cleared
-        // away: that topic keeps no status.
-        if status_twin
-            && let (Some(place), Some(made)) = (place, made)
-            && self.registry.slot_by_topic(place).is_none()
-        {
-            self.retire(MessageKey::new(place.chat, made), false);
+        if let (Some(place), Some(content)) = (place, status_content) {
+            if let Some(slot) = self.registry.slot_by_topic(place) {
+                let job = match self.registry.slots[slot.0]
+                    .views
+                    .iter()
+                    .find(|v| v.place() == Some(place))
+                    .and_then(View::status_message)
+                {
+                    Some(old) => StatusJob::Replace {
+                        place,
+                        old,
+                        content,
+                        pinned: false,
+                    },
+                    None => StatusJob::Create { place, content },
+                };
+                self.on_status_done(slot, job, delivery);
+                return;
+            } else if let Some(made) = made {
+                self.retire(MessageKey::new(place.chat, made), false);
+            }
         }
         if let Some((at, number)) = turn {
             let accepted = matches!(delivery, Some(Ok(Outcome::Sent(_) | Outcome::Merged)))
@@ -15515,11 +15630,6 @@ impl Slots {
         if mirrored {
             // The status moves: its old message takes its twin along,
             // and a twin not sent yet never goes.
-            if let Some(shown) = self.shown.get(&slot) {
-                for twin in &shown.twins {
-                    twin.cancel();
-                }
-            }
             if let Some(place) = self.registry.place(slot) {
                 self.bottoms.entry(place).or_default().foreign = true;
             }
@@ -16942,6 +17052,11 @@ impl Slots {
         self.shown
             .get(&slot)
             .is_some_and(|shown| shown.in_flight > 0)
+            || places.iter().any(|at| {
+                self.mirror_shown
+                    .get(&(slot, *at))
+                    .is_some_and(|s| s.in_flight > 0)
+            })
             || self.choosing.contains_key(&slot)
             || self.picks.contains_key(&slot)
             || self.gathers.contains_key(&slot)
@@ -18016,34 +18131,18 @@ impl Slots {
         {
             live.close_open();
         }
-        // A closed private chat takes no call: its status message stays in
-        // its view, stale, until the chat opens and it is the status there
-        // again (edited, or moved below what came meanwhile).
-        let usable = self.registry.usable(old.chat);
-        let status = self
-            .registry
-            .slot_mut(slot)
-            .and_then(|entry| entry.view_mut(old.chat))
-            .filter(|view| usable && view.place() == Some(old))
-            .and_then(|view| view.status.take());
-        if let Some(status) = status {
-            self.registry.dirty = true;
-            self.retire(MessageKey::new(old.chat, status.message_id), status.pinned);
-        }
-        if let Some(shown) = self.shown.get_mut(&slot) {
-            shown.content = None;
-            shown.buried_move = None;
-            // What is still on its way into the old view goes like a twin
-            // there: without the share button of the private view (TASK-064).
-            if !old.chat.is_private() {
-                let stale: Vec<LiveText> = shown
-                    .sending
-                    .iter()
-                    .chain(&shown.editing)
-                    .cloned()
-                    .collect();
-                shown.twins.extend(stale);
-            }
+        // Delivery follows the exact publication; controls follow the session.
+        let Some(new) = self.registry.place(slot) else {
+            return;
+        };
+        let mut former = self.shown.remove(&slot).unwrap_or_default();
+        let mut promoted = self.mirror_shown.remove(&(slot, new)).unwrap_or_default();
+        promoted.confirm = former.confirm.take();
+        promoted.unshare_confirm = former.unshare_confirm.take();
+        promoted.urgent |= former.urgent;
+        self.shown.insert(slot, promoted);
+        if self.registry.slot_by_topic(old) == Some(slot) {
+            self.mirror_shown.insert((slot, old), former);
         }
     }
 
@@ -18077,6 +18176,9 @@ impl Slots {
                     v.chat != primary_chat
                         && self.registry.usable(v.chat)
                         && v.pending_separator.is_none()
+                        && v.status.is_none()
+                        && v.place()
+                            .is_some_and(|p| !self.mirror_shown.contains_key(&(slot, p)))
                         && !self.mirror.knows(key, v.chat)
                         && self.twin_posts_in(v.chat) < MAX_TWIN_POSTS
                 })
@@ -18087,30 +18189,31 @@ impl Slots {
                 self.mirror_status(slot, &session, key, to, false, true);
             }
         }
-        // A closed private chat's view keeps its own (stale) status message.
-        let twins: Vec<(Chat, Option<StatusMessage>)> = self.registry.slots[slot.0]
-            .views
-            .iter()
-            .filter(|view| view.chat != primary_chat && self.registry.usable(view.chat))
-            .map(|view| {
-                let twin = status
-                    .and_then(|status| self.mirror.twin(status, view.chat))
-                    .map(|twin| StatusMessage {
-                        message_id: twin.id,
-                        pinned: false,
-                    });
-                (view.chat, twin)
-            })
-            .collect();
-        for (chat, twin) in twins {
-            if let Some(view) = self
-                .registry
-                .slot_mut(slot)
-                .and_then(|entry| entry.view_mut(chat))
-                && view.status != twin
+        // A link is a convenience for callbacks, never an acknowledgement.
+        // In particular a missing primary id must not erase a healthy copy.
+        let Some(key) = status else { return };
+        for at in self.registry.mirrors(slot) {
+            let Some(view) = self.registry.slots[slot.0].view_mut(at.chat) else {
+                continue;
+            };
+            if let Some(twin) = view.status_message() {
+                if !self.mirror.knows(key, at.chat) {
+                    self.mirror.link(key, twin, at.thread);
+                }
+            } else if let Some(twin) = self.mirror.twin(key, at.chat)
+                && !self.mirror_shown.contains_key(&(slot, at))
             {
-                view.status = twin;
+                // A legacy link established before the per-view state.
+                view.status = Some(StatusMessage {
+                    message_id: twin.id,
+                    pinned: false,
+                });
                 self.registry.dirty = true;
+                if let Some(session) = self.registry.slots[slot.0].current_session.as_deref() {
+                    let (text, keyboard) = self.status_view(slot, session, Instant::now());
+                    self.status_at_mut(slot, at).content =
+                        Some((text, status::for_mirror(&keyboard)));
+                }
             }
         }
     }
@@ -18220,7 +18323,49 @@ impl Slots {
     fn on_done(&mut self, done: Done) {
         match done {
             Done::Dispatched { seq, event } => {
+                let stale = self.dispatch.stale(seq);
                 if self.dispatch.finish(seq) {
+                    if stale {
+                        match event.as_ref() {
+                            Done::Topic { .. } => return,
+                            Done::Status { job, delivery, .. } => {
+                                if let (
+                                    StatusJob::Create { place, .. }
+                                    | StatusJob::Replace { place, .. },
+                                    Some(Ok(Outcome::Sent(sent))),
+                                ) = (job, delivery)
+                                    && sent.message_id != 0
+                                {
+                                    self.retire(
+                                        MessageKey::new(place.chat, sent.message_id),
+                                        false,
+                                    );
+                                }
+                                return;
+                            }
+                            Done::Twin {
+                                id,
+                                place,
+                                delivery,
+                                ..
+                            } => {
+                                if let Some(at) = place {
+                                    self.release_twin_post(*at);
+                                    if id.is_some_and(|id| self.status_twins.remove(&id).is_some())
+                                        && let Some(Ok(Outcome::Sent(sent))) = delivery
+                                        && sent.message_id != 0
+                                    {
+                                        self.retire(
+                                            MessageKey::new(at.chat, sent.message_id),
+                                            false,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Done::Message { delivery, .. } = event.as_ref()
                         && self.answer_result(seq, delivery.as_ref())
                     {
@@ -18230,7 +18375,14 @@ impl Slots {
                 }
             }
             Done::StopWritten(result) => self.stop_written(result),
-            Done::Posted { place, message_id } => {
+            Done::Posted {
+                seq,
+                place,
+                message_id,
+            } => {
+                if self.dispatch.stale(seq) {
+                    return;
+                }
                 let bottom = self.bottoms.entry(place).or_default();
                 bottom.posting = bottom.posting.saturating_sub(1);
                 if let Some(message_id) = message_id {
@@ -18245,6 +18397,9 @@ impl Slots {
                 closed,
             } => {
                 let text = self.unlanded.remove(&seq);
+                if self.dispatch.stale(seq) {
+                    return;
+                }
                 let twinned = self.mirror.twinned(seq);
                 let slot = self.registry.slot_by_topic(place);
                 let follows = self.mirror.primary_answered(seq, place.chat, landed);
@@ -18679,6 +18834,7 @@ impl Slots {
             } => {
                 if delivery.is_ok() {
                     self.registry.topic_separated(slot, chat, thread_id, &text);
+                    self.answer_separator(slot, Place::topic(chat, thread_id));
                 } else if topic_gone(&delivery) {
                     warn!(
                         ordinal = self.ordinal(slot),
@@ -18721,7 +18877,7 @@ impl Slots {
         self.pump_drains();
         self.stream_views
             .retain(|session, readers| self.streams.contains_key(session) || readers.in_flight());
-        let draining = self.draining_slots(Instant::now());
+        let draining = self.draining_places(Instant::now());
         // Do not construct jobs with provisional icons, or make a group
         // fallback from an unknown private-topics capability.
         if !self.verifying_bot {
@@ -35415,6 +35571,7 @@ again"
             "no retire until acknowledged"
         );
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: Some(503),
         });
@@ -35496,6 +35653,7 @@ again"
         };
         slots.on_status_done(slot, job, Some(Ok(Outcome::Done)));
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: Some(502),
         });
@@ -35506,6 +35664,7 @@ again"
             panic!("expected a single replacement when settled")
         };
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: None,
         });
@@ -35571,6 +35730,7 @@ again"
         // move `Superseded` (the dispatch task tells `Posted` first).
         slots.hand_off(Work::Message, message_op(place, "prompt".to_owned()));
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: None,
         });
@@ -35593,6 +35753,7 @@ again"
             slots.on_status_done(SlotId(0), job, Some(Ok(Outcome::Done)));
         }
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: Some(502),
         });
@@ -35693,6 +35854,7 @@ again"
         }
         // The turn's first content went as a new message.
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: Some(501),
         });
@@ -35887,6 +36049,7 @@ again"
         assert!(matches!(job, StatusJob::Create { .. }), "{job:?}");
         slots.hand_off(Work::Message, message_op(place, "prompt".to_owned()));
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: None,
         });
@@ -35900,6 +36063,7 @@ again"
             "nothing while the prompt is on its way"
         );
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: Some(501),
         });
@@ -35907,6 +36071,7 @@ again"
         let (job, _) = status_work(&mut work).remove(0);
         assert!(matches!(job, StatusJob::Create { .. }), "{job:?}");
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: Some(502),
         });
@@ -35975,6 +36140,7 @@ again"
         // A prompt of topic 100 supersedes it.
         slots.hand_off(Work::Message, message_op(place, "prompt".to_owned()));
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: None,
         });
@@ -35992,6 +36158,7 @@ again"
         );
         // The prompt went below the first one; its move waits for the other.
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: Some(610),
         });
@@ -35999,6 +36166,7 @@ again"
         let moves = answer_edits(&mut slots, status_work(&mut work));
         assert!(moves.is_empty(), "one old pin at a time: {moves:?}");
         slots.on_done(Done::Posted {
+            seq: 0,
             place: other,
             message_id: Some(700),
         });
@@ -36067,6 +36235,7 @@ again"
             );
             slots.hand_off(Work::Message, message_op(place, prompt.to_owned()));
             slots.on_done(Done::Posted {
+                seq: 0,
                 place,
                 message_id: None,
             });
@@ -36075,6 +36244,7 @@ again"
             let moves = answer_edits(&mut slots, status_work(&mut work));
             assert!(moves.is_empty(), "{prompt} is on its way: {moves:?}");
             slots.on_done(Done::Posted {
+                seq: 0,
                 place,
                 message_id: Some(posted),
             });
@@ -36088,6 +36258,7 @@ again"
             "{job:?}"
         );
         slots.on_done(Done::Posted {
+            seq: 0,
             place,
             message_id: Some(504),
         });
@@ -41095,6 +41266,7 @@ again"
                 panic!("expected only the separator")
             };
             slots.on_done(Done::Posted {
+                seq: 0,
                 place: b_200(),
                 message_id: Some(975),
             });

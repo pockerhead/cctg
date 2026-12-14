@@ -20,7 +20,6 @@ enum Source {
 struct Proposal {
     source: Source,
     binding: Binding,
-    place: Place,
     key: Key,
 }
 
@@ -337,9 +336,6 @@ impl Slots {
         targets: Vec<Target>,
         session_name: String,
     ) {
-        let Some(place) = targets.first().map(|t| t.place) else {
-            return;
-        };
         // If no destination can take even the first part, refuse BEFORE
         // committing. A single saturated queue never vetoes the other views.
         if !targets.iter().any(|t| self.answer_room(t.place)) {
@@ -349,11 +345,21 @@ impl Slots {
             Source::Stop(post, _) => Key::stop(&post.event_id),
             Source::Reply(key, _) => *key,
         };
+        let mut separating = HashSet::new();
+        for t in &targets {
+            if self.registry.slots[binding.slot.0]
+                .views
+                .iter()
+                .any(|v| v.place() == Some(t.place) && v.pending_separator.is_some())
+            {
+                separating.insert(t.place);
+                self.mark_waiting(binding.slot, t.place, Instant::now());
+            }
+        }
         let Some(stops) = &mut self.stops else { return };
         let proposal = Box::new(Proposal {
             source,
             binding,
-            place,
             key,
         });
         // Keep the masks, origin/stream holds and barriers charged until the
@@ -367,7 +373,16 @@ impl Slots {
         };
         let copies: Vec<_> = targets
             .iter()
-            .map(|&target| Copy::held(key, target, binding.slot, &session_name, metadata.clone()))
+            .map(|&target| {
+                Copy::held(
+                    key,
+                    target,
+                    binding.slot,
+                    &session_name,
+                    metadata.clone(),
+                    separating.contains(&target.place),
+                )
+            })
             .collect();
         if stops
             .writes
@@ -395,7 +410,6 @@ impl Slots {
         let Proposal {
             source,
             binding,
-            place,
             key,
         } = *proposal;
         if !matches!(result, Ok(Ack::Stored)) {
@@ -430,26 +444,7 @@ impl Slots {
                 ack.complete(true);
             }
             Source::Reply(_, ack) => {
-                if let Some(session) = self
-                    .registry
-                    .slot(binding.slot)
-                    .and_then(|s| s.current_session.clone())
-                    && self.stop_binding(&session).is_some_and(|mut current| {
-                        current.conn = binding.conn;
-                        current == binding
-                    })
-                    && self.behind_drain(binding.slot, Instant::now())
-                {
-                    self.hold_after_separator(
-                        binding.slot,
-                        place,
-                        &session,
-                        "",
-                        TextKind::Reply(Some(key)),
-                    );
-                } else {
-                    self.release_answer(key, None, None);
-                }
+                self.release_answer(key, None, None);
                 ack.accepted();
             }
         }

@@ -34,6 +34,9 @@ pub(super) struct Copy {
     slot: SlotId,
     name: String,
     order: Option<u64>,
+    // Snapshot at admission, not when the writer returns. An old answer
+    // must not wait behind the next session's separator (or vice versa).
+    separating: bool,
     origin: Option<i64>,
     stream: Option<(String, u64)>,
     /// A faster view observed the end. This one may still enqueue its own
@@ -61,6 +64,7 @@ impl Copy {
         slot: SlotId,
         name: &str,
         metadata: Ticket,
+        separating: bool,
     ) -> Self {
         Self {
             _metadata: metadata,
@@ -70,6 +74,7 @@ impl Copy {
             slot,
             name: name.into(),
             order: None,
+            separating,
             origin: target.reply_to,
             stream: None,
             after: None,
@@ -192,7 +197,7 @@ impl Stops {
     fn first(&self, place: Place) -> Option<u64> {
         self.copies
             .iter()
-            .filter(|c| c.target.place == place)
+            .filter(|c| c.target.place == place && !c.separating)
             .filter_map(|c| c.order)
             .min()
     }
@@ -361,6 +366,24 @@ impl Slots {
         }
     }
 
+    /// Install a held answer's order only after its own separator. Installing
+    /// it before dispatching that separator would deadlock this destination.
+    pub(in crate::hub::slots) fn answer_separator(&mut self, slot: SlotId, at: Place) {
+        let Some(stops) = &mut self.stops else { return };
+        if self.registry.slots[slot.0]
+            .views
+            .iter()
+            .any(|v| v.place() == Some(at) && v.pending_separator.is_none())
+        {
+            for c in &mut stops.copies {
+                if c.slot == slot && c.target.place == at {
+                    c.separating = false;
+                }
+            }
+            self.dispatch.barrier(at, stops.first(at));
+        }
+    }
+
     fn retire_copy(&mut self, index: usize) {
         let stops = self.stops.as_mut().expect("enabled");
         let copy = stops.copies.remove(index).expect("tracked copy");
@@ -385,7 +408,7 @@ impl Slots {
         let now = Instant::now();
         let mut first = HashMap::new();
         for copy in &stops.copies {
-            if let Some(order) = copy.order {
+            if let Some(order) = copy.order.filter(|_| !copy.separating) {
                 let entry = first.entry(copy.target.place).or_insert(order);
                 *entry = order.min(*entry);
             }
@@ -516,7 +539,6 @@ impl Slots {
         // Dispatch owns the Store delivery lease, not a second legacy credit.
         self.bottoms.entry(at).or_default().posting += 1;
         self.close_turn_message(at);
-        self.below_mirror_status(at, false);
         let op = self.voiced(&Work::Content, op);
         self.dispatch.push_answer(seq, order, op, fence, ticket);
     }

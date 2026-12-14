@@ -142,6 +142,14 @@ impl Dispatch {
         }
     }
 
+    /// Cancellation fences both queued work and replies to calls that
+    /// already left. A paused journal lease isn't a revoked publication.
+    pub(super) fn stale(&self, seq: u64) -> bool {
+        self.active
+            .get(&seq)
+            .is_some_and(|a| !a.fence.tracked() && a.fence.cancelled())
+    }
+
     pub(super) fn finish(&mut self, seq: u64) -> bool {
         let Some(active) = self.active.remove(&seq) else {
             return false;
@@ -325,7 +333,11 @@ pub(super) fn result(
             Some(Ok(Outcome::Sent(message))) if message.message_id != 0 => Some(message.message_id),
             _ => None,
         };
-        emit(Done::Posted { place, message_id });
+        emit(Done::Posted {
+            seq,
+            place,
+            message_id,
+        });
         let landed = landed_of(&work, place.chat, delivery.as_ref(), message_id);
         emit(Done::Landed {
             place,

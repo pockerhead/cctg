@@ -113,6 +113,7 @@ impl Bench {
                 Done::Posted {
                     place,
                     message_id: Some(id),
+                    ..
                 } => self.posted.push((*place, *id)),
                 Done::Twin {
                     place: Some(place),
@@ -476,8 +477,90 @@ async fn status_refresh(hold: Chat) {
     assert!(b.calls().iter().any(|op| matches!(op,
         Op::Edit { chat: Chat::GROUP, message_id, text, .. } if *message_id == id && text == &next)),
         "the delivered forum status must refresh before release");
+    let held = if hold == private_owner() {
+        private_700()
+    } else {
+        b_200()
+    };
+    for p in [private_700(), group_topic(), b_200()] {
+        b.slots.sync_mirror_status(SlotId(0));
+        let status = b.slots.registry.slots[0].view_mut(p.chat).unwrap().status;
+        assert_eq!(status.is_some(), p != held);
+        if let Some(status) = status {
+            assert!(
+                b.calls()
+                    .iter()
+                    .any(|op| matches!(op, Op::Edit {chat, message_id, text, ..}
+                if *chat == p.chat && *message_id == status.message_id && *text == next))
+            );
+        }
+    }
     b.transport.release.notify_one();
     b.settle().await;
+    b.slots.pump_status();
+    b.settle().await;
+    let late = b.slots.registry.slots[0]
+        .view_mut(hold)
+        .unwrap()
+        .status
+        .unwrap();
+    assert!(
+        b.calls()
+            .iter()
+            .any(|op| matches!(op, Op::Edit {chat, message_id, text, ..}
+        if *chat == held.chat && *message_id == late.message_id && *text == next))
+    );
+    for p in [private_700(), group_topic(), b_200()] {
+        assert_eq!(
+            b.calls().iter().filter(|op| op.posts() == Some(p)).count(),
+            1
+        );
+        assert_eq!(b.slots.bottoms[&p].posting, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_status_and_separator_cannot_confirm_a_republished_view() {
+    for separator in [false, true] {
+        let dir = TempDir::new("delivery-late-status");
+        let mut b = Bench::new(&dir, group_b());
+        let slot = SlotId(0);
+        if separator {
+            b.slots.registry.slots[0]
+                .view_mut(group_b())
+                .unwrap()
+                .pending_separator = Some("same".into());
+            let job = b.slots.registry.separator_job(slot, group_b()).unwrap();
+            let op = topic_op(&job);
+            b.slots.hand_off(Work::Topic(job), op);
+        } else {
+            b.slots.options.status_every = Some(Duration::from_secs(1));
+            b.slots.pump_status();
+        }
+        b.settle().await;
+        assert!(b.transport.entered.load(Ordering::SeqCst));
+        b.slots.unshare_slot(slot, GroupChat::of(B_ID));
+        Bench::published(&mut b.slots.registry, slot, b_200());
+        b.slots.registry.slots[0]
+            .view_mut(group_b())
+            .unwrap()
+            .pending_separator = Some("same".into());
+        b.transport.release.notify_one();
+        b.settle().await;
+        let v = b.slots.registry.slots[0].view_mut(group_b()).unwrap();
+        assert_eq!(v.pending_separator.as_deref(), Some("same"));
+        assert!(v.status.is_none());
+        assert!(b.slots.status_at(slot, b_200()).is_none());
+        if !separator {
+            let id = b.posted.iter().find(|(p, _)| *p == b_200()).unwrap().1;
+            assert!(b.calls().iter().any(|op| matches!(op, Op::Delete { chat, message_id } if *chat == group_b() && *message_id == id)));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_private_status_unanswered_does_not_hold_forum_revisions() {
+    status_refresh(private_owner()).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -609,6 +692,107 @@ async fn stream_progress(held: Place, barrier: Barrier) {
     }
     b.transport.release.notify_one();
     b.settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_wakes_the_ready_cursor_while_private_separator_is_still_out() {
+    let dir = TempDir::new("delivery-selector");
+    let mut b = Bench::new(&dir, private_owner());
+    let mut agent = connect_typing(&mut b.slots, 1);
+    b.slots.conns.get_mut(&1).unwrap().reads = true;
+    b.slots.options.stream_every = Duration::from_secs(600);
+    let slot = SlotId(0);
+    b.slots.registry.slots[0]
+        .view_mut(private_owner())
+        .unwrap()
+        .pending_separator = Some("boundary".into());
+    let job = b
+        .slots
+        .registry
+        .separator_job(slot, private_owner())
+        .unwrap();
+    let op = topic_op(&job);
+    b.slots.hand_off(Work::Topic(job), op);
+    b.settle().await;
+    b.slots.pump_streams();
+    assert!(matches!(
+        agent.try_recv(),
+        Ok(HubMsg::TranscriptRead { from: Some(0), .. })
+    ));
+    b.slots.on_agent(stream_chunk(A, 0, Vec::new()));
+    b.slots.pump_streams();
+    assert!(agent.try_recv().is_err());
+    b.slots.on_hook(&stop(A, Some("final")));
+    b.slots.pump_streams();
+    assert!(matches!(
+        agent.try_recv(),
+        Ok(HubMsg::TranscriptRead { from: Some(0), .. })
+    ));
+    b.slots.pump_streams();
+    assert!(agent.try_recv().is_err(), "one read for both forums");
+    b.slots
+        .on_agent(stream_chunk(A, 0, turn_lines("question", 1, 2)));
+    b.settle().await;
+    assert_eq!(b.sends("final").len(), 2);
+    assert!(!b.sends("final").contains(&private_700()));
+    b.transport.release.notify_one();
+    b.settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_separator_does_not_block_forum_reads() {
+    stream_progress(private_700(), Barrier::Separator).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draining_turn_holds_only_its_own_separator_and_following_answer() {
+    for held in [private_700(), group_topic(), b_200()] {
+        let dir = TempDir::new("delivery-drain");
+        let mut b = Bench::new(&dir, held.chat);
+        let mut agent = connect_typing(&mut b.slots, 1);
+        b.slots.conns.get_mut(&1).unwrap().reads = true;
+        b.slots.pump_streams();
+        assert!(matches!(
+            agent.try_recv(),
+            Ok(HubMsg::TranscriptRead { from: Some(0), .. })
+        ));
+        b.slots
+            .on_agent(stream_chunk(A, 0, turn_lines("old", 1, 2)));
+        b.settle().await;
+        assert_eq!(b.posted.len(), 2);
+        b.slots.on_hook(&session_end(A, 10));
+        b.slots.on_hook(&start(C, 12));
+        assert_eq!(b.slots.current_slot(C), Some(SlotId(0)));
+        b.slots.on_hook(&stop(C, Some("next session")));
+        for _ in 0..3 {
+            b.slots.pump();
+            b.settle().await;
+        }
+        let places = [private_700(), group_topic(), b_200()];
+        for p in places {
+            assert_eq!(b.sends("next session").contains(&p), p != held);
+        }
+        b.transport.release.notify_one();
+        for _ in 0..3 {
+            b.slots.pump();
+            b.settle().await;
+        }
+        for p in places {
+            let calls: Vec<_> = b
+                .calls()
+                .into_iter()
+                .filter(|op| op.posts() == Some(p))
+                .filter_map(|op| match op {
+                    Op::Send { text, .. } | Op::Stream { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                calls,
+                ["> old", "── session cccccccc · new ──", "next session"]
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

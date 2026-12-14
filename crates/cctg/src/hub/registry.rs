@@ -2654,14 +2654,14 @@ impl Registry {
 
     /// Topic calls needed to make Telegram match the registry. Marks the
     /// slots busy. `edits`: false during the start-up grace, when agents are
-    /// still reconnecting and icons would flicker. `draining`: slots whose
+    /// still reconnecting and icons would flicker. `draining`: places whose
     /// topic still gets messages of a session that left them; their
     /// separator (and what comes after it) waits.
     pub fn topic_work_except(
         &mut self,
         icons: &Icons,
         edits: bool,
-        draining: &HashSet<SlotId>,
+        draining: &HashSet<Place>,
     ) -> Vec<TopicJob> {
         let mut jobs = Vec::new();
         for index in 0..self.slots.len() {
@@ -2704,7 +2704,7 @@ impl Registry {
                 // One call per view at a time; the separator stays pending
                 // until Telegram took it.
                 if let Some(text) = view.pending_separator.clone() {
-                    if draining.contains(&id) {
+                    if draining.contains(&Place::topic(chat, thread_id)) {
                         continue;
                     }
                     view.busy = true;
