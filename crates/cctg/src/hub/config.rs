@@ -280,6 +280,7 @@ pub struct Config {
     /// Supergroup id in the Bot API `-100...` form.
     pub chat_id: i64,
     pub group_rate: GroupRate,
+    pub telegram_status: bool,
     pub private_rate: GroupRate,
     pub flood_scope: FloodScope,
     pub allowlist: Allowlist,
@@ -489,6 +490,7 @@ impl Config {
             group_rate,
             private_rate,
             flood_scope,
+            telegram_status: optional("CCTG_DISABLE_TELEGRAM_STATUS").as_deref() != Some("1"),
             allowlist,
             state_dir,
             hub_secret,
@@ -745,6 +747,22 @@ mod tests {
                 "CCTG_PRIVATE_REQUESTS_PER_MINUTE must be an integer from 1 to 19"
             );
         }
+    }
+
+    #[test]
+    fn telegram_status_can_be_disabled_explicitly() {
+        let parse = |value: Option<&str>| {
+            let mut pairs = vec![
+                (TOKEN_VAR, TOKEN),
+                (CHAT_VAR, "-1001"),
+                (ALLOWLIST_VAR, "1"),
+            ];
+            pairs.extend(value.map(|value| ("CCTG_DISABLE_TELEGRAM_STATUS", value)));
+            Config::from_vars(vars(&pairs)).unwrap().telegram_status
+        };
+        assert!(parse(None));
+        assert!(parse(Some("0")));
+        assert!(!parse(Some("1")));
     }
 
     #[test]

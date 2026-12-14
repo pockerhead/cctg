@@ -14601,7 +14601,7 @@ impl Slots {
                 Detached::None => {}
             }
         }
-        if fresh {
+        if fresh && self.options.status_every.is_some() {
             let (text, keyboard) = self.status_view(slot, session, Instant::now());
             if self
                 .status_at(slot, place)
@@ -37716,6 +37716,7 @@ again"
         let dir = TempDir::new("slots-072-unshare-twin");
         let options = Options {
             can_delete: false,
+            status_every: Some(STATUS_EVERY),
             ..private_only_options()
         };
         let (mut slots, mut work) = shared_slot(&dir, options);
@@ -40827,6 +40828,20 @@ again"
             "{handed:#?}"
         );
         assert!(!slots.mirror.knows(MessageKey::new(owner, 900), Chat::GROUP));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabling_statuses_blocks_direct_mirror_refreshes() {
+        let dir = TempDir::new("slots-disabled-mirror-status");
+        let (mut slots, mut work) = shared_streaming(&dir, private_brief(), true);
+        slots.options.status_every = None;
+        let slot = SlotId(0);
+        let status = MessageKey::new(private_owner(), 900);
+        for place in slots.registry.mirrors(slot) {
+            slots.mirror_status(slot, A, status, place, false, true);
+        }
+        assert!(!slots.registry.mirrors(slot).is_empty());
+        assert!(all_work(&mut work).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
