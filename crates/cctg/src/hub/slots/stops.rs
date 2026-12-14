@@ -364,7 +364,7 @@ impl Slots {
         });
         // Keep the masks, origin/stream holds and barriers charged until the
         // last copy retires, including waits behind a previous answer.
-        let Ok(metadata) = stops.pool.ticket(
+        let Ok(copy_budget) = stops.pool.ticket(
             crate::hub::answers::pool::Lane::Admission,
             1,
             targets.len() * 1536,
@@ -379,7 +379,7 @@ impl Slots {
                     target,
                     binding.slot,
                     &session_name,
-                    metadata.clone(),
+                    copy_budget.clone(),
                     separating.contains(&target.place),
                 )
             })

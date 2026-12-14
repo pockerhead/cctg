@@ -12,6 +12,7 @@ use tokio::{
 };
 
 mod heap;
+mod http;
 
 struct Running {
     pool: answers::pool::Pool,

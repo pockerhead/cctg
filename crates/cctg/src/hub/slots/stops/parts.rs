@@ -27,7 +27,7 @@ use crate::hub::answers::{Dispatch, Error, Outcome as ResultOf};
 use crate::hub::scheduler::{Fence, is_rich_refusal};
 
 pub(super) struct Copy {
-    _metadata: Ticket,
+    _copy_budget: Ticket,
     pub(super) key: Key,
     pub(super) committed: bool,
     target: Target,
@@ -63,11 +63,11 @@ impl Copy {
         target: Target,
         slot: SlotId,
         name: &str,
-        metadata: Ticket,
+        copy_budget: Ticket,
         separating: bool,
     ) -> Self {
         Self {
-            _metadata: metadata,
+            _copy_budget: copy_budget,
             key,
             committed: false,
             target,

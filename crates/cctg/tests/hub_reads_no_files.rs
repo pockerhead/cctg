@@ -8,7 +8,25 @@
 use std::path::{Path, PathBuf};
 
 /// Files that keep the hub's own state; they may touch files anywhere.
-const OWN_STATE: [&str; 4] = ["config.rs", "devices.rs", "offset.rs", "testdir.rs"];
+const OWN_STATE: [&str; 6] = [
+    "config.rs",
+    "devices.rs",
+    "offset.rs",
+    "testdir.rs",
+    "answers/journal.rs",
+    "flood/store.rs",
+];
+
+/// Out-of-line children of cfg(test) modules. Keep exact paths: neither a
+/// directory called `tests` nor a basename like `store.rs` is an exemption.
+const TEST_HELPERS: [&str; 6] = [
+    "answers/tests.rs",
+    "answers/tests/limits.rs",
+    "flood/tests.rs",
+    "slots/tests/delivery_isolation.rs",
+    "slots/tests/delivery_isolation/accepted.rs",
+    "slots/tests/stop_admission.rs",
+];
 
 /// Items that keep the hub's own state inside other files: the file and the
 /// first line of the item, which ends at its matching closing brace.
@@ -62,10 +80,10 @@ const READERS: [(&str, &[&str]); 2] = [
     ),
 ];
 
-/// The code before the file's `#[cfg(test)]` module.
+/// Only an inline test module ends production code. `mod tests;` may precede it.
 fn production(source: &str) -> &str {
     source
-        .find("#[cfg(test)]\nmod tests")
+        .find("#[cfg(test)]\nmod tests {")
         .map_or(source, |at| &source[..at])
 }
 
@@ -302,7 +320,7 @@ fn hub_sources_read_no_session_files() {
     let mut checked = 0;
     let mut found = Vec::new();
     for (name, source) in sources(&dir) {
-        if OWN_STATE.contains(&name.as_str()) {
+        if OWN_STATE.contains(&name.as_str()) || TEST_HELPERS.contains(&name.as_str()) {
             continue;
         }
         checked += 1;
@@ -348,6 +366,16 @@ fn the_guard_sees_a_file_read() {
     ] {
         let source = format!("fn f() {{ {read} }}\n#[cfg(test)]\nmod tests {{}}\n");
         assert_eq!(offending("slots.rs", &source).len(), 1, "{read}");
+    }
+    for path in [
+        "slots/stops.rs",
+        "slots/stops/parts.rs",
+        "answers.rs",
+        "flood.rs",
+    ] {
+        assert!(!OWN_STATE.contains(&path) && !TEST_HELPERS.contains(&path));
+        let source = "#[cfg(test)]\nmod tests;\nfn read() { p.metadata(); }";
+        assert_eq!(offending(path, source), ["3: fn read() { p.metadata(); }"]);
     }
     // A string over lines hides nothing after it.
     let multi = "fn f() {\n let s = \"a\n // b\";\n let _ = std::fs::read(p);\n}\n";

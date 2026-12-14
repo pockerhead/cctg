@@ -391,6 +391,39 @@ async fn unshare_cancels_waiting_copies_even_after_republication() {
     assert_eq!(b.slots.mirror.waiting(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn unshare_during_a_long_pause_cancels_the_retry_even_if_the_topic_returns() {
+    let dir = TempDir::new("delivery-paused-unshare");
+    let mut b = Bench::with_pause(&dir, group_b(), true);
+    b.slots.on_hook(&stop(A, Some("before")));
+    b.settle().await;
+    assert_eq!(b.sends("before").len(), 3);
+    assert_eq!(b.posted.len(), 2);
+    b.slots.on_hook(&stop(A, Some("queued")));
+    b.settle().await;
+    b.slots.unshare_slot(SlotId(0), GroupChat::of(B_ID));
+    b.settle().await;
+    Bench::published(&mut b.slots.registry, SlotId(0), b_200());
+    b.slots.on_hook(&stop(A, Some("after")));
+    b.settle().await;
+    assert_eq!(
+        b.calls()
+            .iter()
+            .filter(|op| op.chat() == Some(group_b()))
+            .count(),
+        1
+    );
+    tokio::time::advance(Duration::from_secs(33_264)).await;
+    b.settle().await;
+    for (text, count) in [("before", 3), ("queued", 2), ("after", 3)] {
+        let sends = b.sends(text);
+        assert_eq!(sends.len(), count);
+        assert!(sends.contains(&private_700()) && sends.contains(&group_topic()));
+        assert_eq!(sends.contains(&b_200()), count == 3);
+    }
+    assert!(b.posted.iter().any(|(place, _)| *place == b_200()));
+}
+
 /// Fill through normal admission, not by writing the counters. The only
 /// physical request so far is B's first private post.
 async fn full_private(dir: &TempDir) -> Bench {
