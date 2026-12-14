@@ -180,8 +180,56 @@ pub enum Edit {
     Done,
 }
 
+/// Delivery only. The decision, waiter and verdict id belong to the book
+/// entry, never to an individual Telegram message. No queued body here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DisplayCopy {
+    pub place: Place,
+    pub primary: bool,
+    pub twin: Option<u64>,
+    pub sending: Option<u64>,
+    pub message: Option<i64>,
+    pub editing: Option<u64>,
+    pub version: u64,
+    pub shown: u64,
+    pub step: usize,
+    pub shown_step: usize,
+    pub retry: bool,
+    pub failures: u32,
+}
+
+impl DisplayCopy {
+    pub fn new(place: Place, primary: bool) -> Self {
+        Self {
+            place,
+            primary,
+            twin: None,
+            sending: None,
+            message: None,
+            editing: None,
+            version: 0,
+            shown: 0,
+            step: 0,
+            shown_step: 0,
+            retry: false,
+            failures: 0,
+        }
+    }
+
+    pub fn key(&self) -> Option<MessageKey> {
+        Some(MessageKey::new(self.place.chat, self.message?))
+    }
+
+    pub fn settled(&self, version: u64) -> bool {
+        self.sending.is_none()
+            && self.editing.is_none()
+            && (self.message.is_none() || self.shown >= version)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
+    pub(super) copies: Vec<DisplayCopy>,
     /// The agent connection that relayed the request.
     pub conn: u64,
     /// Device and claude process of that agent: after a link drop the same
@@ -236,6 +284,7 @@ impl Prompt {
             host,
             claude_pid,
             session,
+            copies: Vec::new(),
             request_id: request.request_id.clone(),
             text: prompt_text(request),
             sent: false,
@@ -276,12 +325,16 @@ impl Prompt {
 
     /// Ended with nothing left to tell Telegram: safe to forget.
     fn finished(&self) -> bool {
-        !self.state.is_active() && self.edit == Edit::Done
+        !self.state.is_active()
+            && self.edit == Edit::Done
+            && self.copies.iter().all(|c| c.settled(2))
     }
 
     /// Open, and not waiting for a sendMessage answer.
     fn expirable(&self) -> bool {
-        self.state == State::Open && (self.message_id.is_some() || !self.sent)
+        self.state == State::Open
+            && (self.message_id.is_some() || !self.sent)
+            && self.copies.iter().all(|c| c.sending.is_none())
     }
 }
 
@@ -373,6 +426,15 @@ impl Prompts {
     pub fn delivered(&mut self, key: u64, message_id: i64) {
         if let Some(prompt) = self.prompts.get_mut(&key) {
             prompt.message_id = Some(message_id);
+            if let Some(place) = prompt.place
+                && !prompt.copies.iter().any(|c| c.primary)
+            {
+                let mut copy = DisplayCopy::new(place, true);
+                copy.version = 1;
+                copy.shown = 1;
+                copy.message = Some(message_id);
+                prompt.copies.push(copy);
+            }
             if !prompt.state.is_active() {
                 prompt.edit = Edit::Due;
             }
@@ -423,7 +485,14 @@ impl Prompts {
     }
 
     pub fn by_message(&self, message: MessageKey) -> Option<u64> {
-        self.by_message.get(&message).copied()
+        self.by_message.get(&message).copied().or_else(|| {
+            self.iter().find_map(|(key, p)| {
+                p.copies
+                    .iter()
+                    .any(|c| c.key() == Some(message))
+                    .then_some(key)
+            })
+        })
     }
 
     /// The one prompt with `request_id` whose message is on its way to
@@ -523,6 +592,9 @@ impl Prompts {
     pub fn edit_done(&mut self, key: u64) {
         if let Some(prompt) = self.prompts.get_mut(&key) {
             prompt.edit = Edit::Done;
+            if let Some(copy) = prompt.copies.iter_mut().find(|c| c.primary) {
+                copy.shown = 2;
+            }
         }
     }
 
@@ -534,6 +606,9 @@ impl Prompts {
         };
         prompt.edit_failures += 1;
         prompt.edit = if prompt.edit_failures >= MAX_EDIT_ATTEMPTS {
+            if let Some(copy) = prompt.copies.iter_mut().find(|c| c.primary) {
+                copy.shown = 2;
+            }
             Edit::Done
         } else {
             Edit::Failed
@@ -544,6 +619,9 @@ impl Prompts {
     /// The retry tick: failed final edits are due again.
     pub fn retry_failed_edits(&mut self) {
         for prompt in self.prompts.values_mut() {
+            for copy in &mut prompt.copies {
+                copy.retry = false;
+            }
             if prompt.edit == Edit::Failed {
                 prompt.edit = Edit::Due;
             }

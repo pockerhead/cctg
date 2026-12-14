@@ -162,6 +162,13 @@ pub struct Mirror {
 }
 
 impl Mirror {
+    /// A book-owned prompt uses the same completion lane, but needs no
+    /// waiting link (or ghost deletion) while either side lacks an id.
+    pub(super) fn next_id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
     /// A twin in topic `to` of the send handed out as dispatch number `seq`;
     /// its id for [`Self::twin_answered`]. `None` when too many wait.
     /// `ghost`: it goes when that send makes no message; `lasting`: its
@@ -194,9 +201,9 @@ impl Mirror {
         {
             return None;
         }
-        self.next += 1;
+        let id = self.next_id();
         self.sends.insert(
-            self.next,
+            id,
             Send {
                 to,
                 primary,
@@ -206,7 +213,7 @@ impl Mirror {
                 lasting: false,
             },
         );
-        Some(self.next)
+        Some(id)
     }
 
     /// Telegram answered the send handed out as `seq`.

@@ -5,6 +5,7 @@ use super::*;
 use tokio::sync::Notify;
 
 mod accepted;
+mod interactions;
 mod streaming;
 
 struct DispatchProbe {
@@ -12,6 +13,7 @@ struct DispatchProbe {
     hold: Chat,
     release: Notify,
     entered: AtomicBool,
+    pause: bool,
 }
 
 impl Transport for DispatchProbe {
@@ -20,6 +22,9 @@ impl Transport for DispatchProbe {
         // hold the fake's mutex while waiting for the test to answer it.
         if op.chat() == Some(self.hold) && !self.entered.swap(true, Ordering::SeqCst) {
             self.fake.ops.lock().unwrap().push(op.clone());
+            if self.pause {
+                return Err(ApiError::RetryAfter(Duration::from_secs(33_264)));
+            }
             self.release.notified().await;
             return self.fake.answer(op).await;
         }
@@ -35,12 +40,16 @@ struct Bench {
 
 impl Bench {
     fn new(dir: &TempDir, hold: Chat) -> Self {
+        Self::with_pause(dir, hold, false)
+    }
+    fn with_pause(dir: &TempDir, hold: Chat, pause: bool) -> Self {
         let transport = Arc::new(DispatchProbe {
             fake: Fake {
                 stream_ids: true,
                 ..Fake::default()
             },
             hold,
+            pause,
             release: Notify::new(),
             entered: AtomicBool::new(false),
         });

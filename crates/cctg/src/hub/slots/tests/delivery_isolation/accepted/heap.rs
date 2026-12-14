@@ -261,6 +261,7 @@ async fn measure() {
     // Keep an actual assembled transcript and a roster reply in a stalled
     // scheduler. Both workers share the actor's pool, not separate test caps.
     let stalled = Arc::new(DispatchProbe {
+        pause: false,
         fake: Fake::default(),
         hold: Chat::GROUP,
         release: Notify::new(),

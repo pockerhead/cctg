@@ -392,6 +392,7 @@
 //! name or a caption.
 
 mod delivery;
+mod interactions;
 mod stops;
 mod stream_views;
 mod unread;
@@ -1163,6 +1164,7 @@ enum Done {
     /// The final edit of a prompt, by its key.
     PromptEdit {
         key: u64,
+        seq: u64,
         delivery: Option<Delivery>,
     },
     /// A question message sent as `version`, by its key in [`Asks`]; `seq`
@@ -1176,6 +1178,7 @@ enum Done {
     /// An edit of a question message to `version`.
     QuestionEdit {
         key: u64,
+        seq: u64,
         version: u64,
         delivery: Option<Delivery>,
     },
@@ -2033,22 +2036,8 @@ struct Lost {
     asked: Asked,
     /// The private chat it was lost in.
     chat: Chat,
-    /// The question's version that send showed (its kept twin shows it).
-    version: u64,
     /// When the loss was known ([`Options::lost_question_wait`]).
     since: Instant,
-}
-
-/// Where a lost prompt or question goes now.
-enum Again {
-    /// Nowhere yet: its private topic is being made again, or its twin in
-    /// the chat it would go to has not been answered.
-    Wait,
-    /// Its kept twin `MessageKey` of lost send `u64` is in the topic it
-    /// would go to: that twin is the prompt now.
-    Adopt(u64, MessageKey),
-    /// A new send; its kept twins, of lost send `u64`, take it.
-    Send(Option<u64>),
 }
 
 /// A reply, notice or echo lost in a private chat (TASK-063), sent again:
@@ -2572,6 +2561,8 @@ pub struct Slots {
     questions: Asks,
     /// Topic messages waiting for a question's message id, oldest first.
     held: VecDeque<Inbound>,
+    early: VecDeque<interactions::Early>,
+    old_questions: VecDeque<MessageKey>,
     /// Hooks waiting for the answers, by the key of their question.
     question_waiters: HashMap<u64, QuestionWaiter>,
     /// When each session's question hook last asked; pruned after
@@ -2732,7 +2723,7 @@ pub struct Slots {
     /// The group copies of prompts and questions moved out of an ended
     /// fallback topic, newest last, at most [`MAX_FALLBACK_ENDED`]
     /// (TASK-072): a press on one counts for the ask it was.
-    moved: VecDeque<(MessageKey, Asked)>,
+    moved: VecDeque<(MessageKey, Asked, Place, Instant, u64)>,
     /// Prompts and questions lost in a private chat, by the dispatch number
     /// of the lost send, until they went again or ended (TASK-063).
     again: HashMap<u64, Lost>,
@@ -2911,6 +2902,8 @@ impl Slots {
             question_asks: None,
             questions: Asks::default(),
             held: VecDeque::new(),
+            early: VecDeque::new(),
+            old_questions: VecDeque::new(),
             question_waiters: HashMap::new(),
             question_hooks: HashMap::new(),
             candidates: Candidates::default(),
@@ -5717,6 +5710,18 @@ impl Slots {
     /// the agent of its live current session, when there is one. General and
     /// topics that are not slots reach no agent and get no answer.
     fn on_topic_message(&mut self, input: Inbound) {
+        if self.removed.contains(&input.sender) {
+            return;
+        }
+        if !self.interaction_sender(input.sender, input.chat)
+            && (self.questions.sending_in(input.place())
+                || self
+                    .questions
+                    .text_target(input.place(), input.reply_to)
+                    .is_some())
+        {
+            return;
+        }
         // `/share` and `/unshare` (TASK-064) never reach the console.
         if self.registry.private
             && !input.forwarded
@@ -5816,8 +5821,10 @@ impl Slots {
 
         // Questions and prompts live in the primary topic: a reply to a
         // twin counts for its primary message (TASK-063).
-        let asked = self.as_primary(place, input.reply_to);
-        let Some(input) = self.hold(Place::topic(input.chat, thread_id), asked, input) else {
+        if self.hold_other_text(&input) {
+            return;
+        }
+        let Some(input) = self.hold(place, input) else {
             return;
         };
         // An answer to an open question never goes to the session.
@@ -5825,8 +5832,16 @@ impl Slots {
         // private chat, TASK-063) is answered there too.
         if let Some(text) = input.control_text()
             && !input.forwarded
-            && (self.answer_question(asked.0, asked.1, text)
-                || (asked.0 != place && self.answer_question(place, input.reply_to, text)))
+            && (self.answer_question(place, input.reply_to, text)
+                || input.reply_to.is_some_and(|id| {
+                    let m = MessageKey::new(place.chat, id);
+                    self.questions.by_message(m).is_some()
+                        || self.old_questions.contains(&m)
+                        || self
+                            .moved
+                            .iter()
+                            .any(|(copy, a, ..)| *copy == m && matches!(a, Asked::Question(_)))
+                }))
         {
             return;
         }
@@ -8570,27 +8585,6 @@ impl Slots {
         places
     }
 
-    /// Preserve TASK-024's bounded retry for a prompt waiting on a refused
-    /// primary line. A stalled publication does not veto another one.
-    fn behind_drain(&mut self, slot: SlotId, now: Instant) -> bool {
-        let Some(place) = self.registry.place(slot) else {
-            return false;
-        };
-        let blocked = self.draining_places(now);
-        if blocked.is_empty() {
-            return false;
-        }
-        let mut all = true;
-        for at in std::iter::once(place).chain(self.registry.mirrors(slot)) {
-            if !blocked.contains(&at) || !self.pending_at(slot, at) {
-                all = false;
-            } else {
-                self.mark_waiting(slot, at, now);
-            }
-        }
-        all
-    }
-
     fn pending_at(&self, slot: SlotId, at: Place) -> bool {
         self.registry.slots[slot.0]
             .views
@@ -9973,7 +9967,15 @@ impl Slots {
             session = short(&gone.session),
             "oldest open permission prompt expired to make room"
         );
-        if let Some(message) = gone.message() {
+        let mut messages: Vec<_> = gone
+            .copies
+            .iter()
+            .filter_map(permissions::DisplayCopy::key)
+            .collect();
+        if messages.is_empty() {
+            messages.extend(gone.message());
+        }
+        for message in messages {
             self.hand_off(
                 Work::Dismiss,
                 Op::Edit {
@@ -10128,6 +10130,7 @@ impl Slots {
                 .get(key)
                 .is_some_and(questions::Ask::finished)
             {
+                self.remember_question(key);
                 self.questions.remove(key);
             }
         }
@@ -10145,206 +10148,7 @@ impl Slots {
         }
     }
 
-    /// Hands every open question not sent yet whose session's slot has a
-    /// topic to Telegram, on the permission lane.
-    fn send_questions(&mut self) {
-        for key in self.questions.keys() {
-            let Some(ask) = self.questions.get(key) else {
-                continue;
-            };
-            if !ask.is_open() || ask.place.is_some() {
-                continue;
-            }
-            let lost = self
-                .again
-                .values()
-                .find(|lost| lost.asked == Asked::Question(key))
-                .map(|lost| lost.since);
-            let Some(place) = self.session_topic(&ask.session) else {
-                // Lost in a private chat: it waits for its topic (TASK-063),
-                // not for long (TASK-072).
-                if lost.is_some_and(|since| since.elapsed() < self.options.lost_question_wait) {
-                    continue;
-                }
-                // Nowhere to show it: the terminal dialog, not a silent wait.
-                self.end_question(key, questions::State::Expired);
-                continue;
-            };
-            let Some(slot) = self
-                .registry
-                .sessions
-                .get(&ask.session)
-                .and_then(|entry| entry.slot)
-            else {
-                continue;
-            };
-            if self.behind_drain(slot, Instant::now()) {
-                continue;
-            }
-            let again = match self.again_to(Asked::Question(key), slot, place) {
-                Again::Wait => {
-                    // Its private topic is not made again and no kept twin
-                    // shows it elsewhere (one cut or refused): the terminal
-                    // after the same wait (TASK-072).
-                    let late = lost
-                        .is_some_and(|since| since.elapsed() >= self.options.lost_question_wait);
-                    if late && !self.kept_twin_shown(Asked::Question(key)) {
-                        self.end_question(key, questions::State::Expired);
-                    }
-                    continue;
-                }
-                Again::Adopt(old, twin) => {
-                    self.adopt(old, twin, place);
-                    continue;
-                }
-                Again::Send(again) => again,
-            };
-            let Some(ask) = self.questions.get(key) else {
-                continue;
-            };
-            let op = Op::Send {
-                origin: None,
-                chat: place.chat,
-                thread_id: place.thread,
-                text: ask.text(),
-                html: None,
-                rich: None,
-                reply_markup: Some(ask.keyboard()),
-                permission: true,
-                reply_to: None,
-                notify: true,
-            };
-            let version = ask.version;
-            if let Some(ask) = self.questions.get_mut(key) {
-                ask.place = Some(place);
-                ask.sending = true;
-            }
-            if let Some(old) = again {
-                self.again.remove(&old);
-                info!("question lost in a private chat goes again");
-            }
-            self.hand_off_again(Work::Question { key, version }, op, again);
-        }
-    }
-
-    /// Edits every question message that shows an older version.
-    fn send_question_edits(&mut self) {
-        for key in self.questions.keys() {
-            let Some(ask) = self.questions.get_mut(key) else {
-                continue;
-            };
-            let Some(message) = ask.message().filter(|_| ask.edit_due()) else {
-                continue;
-            };
-            ask.editing = true;
-            let (version, text, keyboard) = (ask.version, ask.text(), ask.keyboard());
-            self.hand_off(
-                Work::QuestionEdit { key, version },
-                Op::Edit {
-                    chat: message.chat,
-                    message_id: message.id,
-                    text,
-                    reply_markup: Some(keyboard),
-                    background: false,
-                },
-            );
-        }
-    }
-
-    fn on_question_done(&mut self, key: u64, version: u64, seq: u64, delivery: Option<Delivery>) {
-        // Lost in a private chat (TASK-063): like a prompt, it goes again.
-        let lost_in = self
-            .questions
-            .get(key)
-            .and_then(|ask| ask.place)
-            .map(|place| place.chat)
-            .filter(|chat| lost_in_private(*chat, delivery.as_ref()));
-        if let Some(chat) = lost_in {
-            self.again.insert(
-                seq,
-                Lost {
-                    asked: Asked::Question(key),
-                    chat,
-                    version,
-                    since: Instant::now(),
-                },
-            );
-        }
-        let Some(ask) = self.questions.get_mut(key) else {
-            return;
-        };
-        ask.sending = false;
-        if lost_in.is_some() && ask.is_open() {
-            ask.place = None;
-            info!(
-                session = short(&ask.session),
-                "question lost in a private chat; it goes again"
-            );
-            return;
-        }
-        match delivery {
-            Some(Ok(Outcome::Sent(message))) if message.message_id != 0 => {
-                ask.message_id = Some(message.message_id);
-                ask.shown = version;
-                // Into a fallback topic that ended meanwhile: it goes on in
-                // the private chat (TASK-072).
-                let place = ask.place;
-                if self.moves_home(place)
-                    && let Some(place) = place
-                {
-                    self.move_asks_home(place);
-                }
-                return;
-            }
-            Some(Ok(_)) => warn!("question sent without a message id; its buttons cannot work"),
-            Some(Err(error)) => {
-                warn!(%error, "question not delivered; it goes to the terminal");
-            }
-            None => warn!("question got no answer from Telegram; it goes to the terminal"),
-        }
-        self.end_question(key, questions::State::Expired);
-    }
-
-    fn on_question_edit_done(&mut self, key: u64, version: u64, delivery: Option<Delivery>) {
-        let applied = match &delivery {
-            Some(Ok(_)) => true,
-            Some(delivery) => telegram_error(
-                delivery,
-                &[
-                    "message is not modified",
-                    "message to edit not found",
-                    "message can't be edited",
-                ],
-            ),
-            None => false,
-        };
-        let Some(ask) = self.questions.get_mut(key) else {
-            return;
-        };
-        ask.editing = false;
-        if applied {
-            ask.shown = ask.shown.max(version);
-            ask.edit_failures = 0;
-            return;
-        }
-        ask.edit_failures += 1;
-        if ask.edit_failures >= questions::MAX_EDIT_ATTEMPTS {
-            warn!("question edit keeps failing; given up");
-            ask.shown = ask.version;
-        } else {
-            debug!(
-                attempts = ask.edit_failures,
-                "question edit failed; retrying later"
-            );
-            ask.retry = true;
-        }
-    }
-
-    /// A question button. Only the question of that message and its current
-    /// step count; a press after the hook left closes the question. A press
-    /// that beats Telegram's answer to the send (the message id is not known
-    /// yet) counts for the one question of that topic with its id still in
-    /// flight.
+    /// Only a confirmed copy can change the question.
     fn press_question(
         &mut self,
         input: &CallbackInput,
@@ -10352,39 +10156,38 @@ impl Slots {
         question: usize,
         press: questions::Press,
     ) -> Option<&'static str> {
-        let found = input
-            .message()
-            .and_then(|message| self.questions.by_message(message))
-            .or_else(|| self.questions.in_flight(id, input.topic()))
-            // A twin pressed before Telegram's answer linked it (TASK-063).
-            .or_else(|| {
-                let primary = self.mirror_primary(input.topic()?)?;
-                self.questions.open_in(id, primary)
-            });
-        // The kept twin of a question lost in a private chat (TASK-063).
-        let found = found.or_else(|| match self.adopt_pressed(input) {
-            Some(Asked::Question(key)) => Some(key),
-            _ => None,
-        });
-        // The group copy of a question moved into the private chat (TASK-072).
-        let found = found.or_else(|| match self.moved_ask(input.message()) {
-            Some(Asked::Question(key)) => Some(key),
-            _ => None,
-        });
-        let Some(key) = found else {
+        let Some(Asked::Question(key)) = self.authorized_press(input, true) else {
             debug!("button of a question this hub does not know");
             return Some(questions::ANSWER_STALE);
         };
         let listening = self
             .question_waiters
             .get(&key)
-            .is_some_and(|waiter| !waiter.answer.is_closed());
-        let ask = self.questions.get_mut(key).filter(|ask| ask.id == id)?;
+            .is_some_and(|waiter| !waiter.answer.is_closed() && Instant::now() < waiter.until);
+        let Some(ask) = self.questions.get_mut(key).filter(|ask| ask.id == id) else {
+            return Some(questions::ANSWER_STALE);
+        };
         if ask.is_open() && !listening {
             self.end_question(key, questions::State::Gone);
             return Some(questions::ANSWER_STALE);
         }
+        // A button from the current step is also evidence for a following
+        // text reply when the edit's HTTP response is still in flight.
+        if ask.is_open()
+            && question == ask.step
+            && let Some(copy) = ask.copies.iter_mut().find(|c| c.key() == input.message())
+        {
+            copy.shown_step = question;
+        }
         let answer = ask.press(question, press);
+        if ask.typing && press == questions::Press::Other && question == ask.step {
+            ask.typing_at = input.topic().or_else(|| {
+                ask.copies
+                    .iter()
+                    .find(|c| c.key() == input.message())
+                    .map(|c| c.place)
+            });
+        }
         if !ask.is_open() {
             let (session, state) = (ask.session.clone(), ask.state);
             info!(
@@ -10402,24 +10205,20 @@ impl Slots {
     /// reply to a message the hub cannot match, in a topic with such a
     /// question (TASK-060). Later messages of that topic wait behind it, so
     /// the session gets them in order. `Some`: it goes on now.
-    /// `asked`: the topic and reply of `input` as the questions see them
-    /// ([`Self::as_primary`]).
-    fn hold(
-        &mut self,
-        place: Place,
-        asked: (Place, Option<i64>),
-        input: Inbound,
-    ) -> Option<Inbound> {
+    fn hold(&mut self, place: Place, input: Inbound) -> Option<Inbound> {
         let behind = self.held.iter().any(|held| held.place() == place);
-        let (asked_place, asked_reply) = asked;
+        let asked_reply = input.reply_to;
         let unknown_reply = input.control_text().is_some()
             && !input.forwarded
             && asked_reply.is_some_and(|reply_to| {
                 self.questions
-                    .by_message(MessageKey::new(asked_place.chat, reply_to))
+                    .by_message(MessageKey::new(place.chat, reply_to))
                     .is_none()
             })
-            && self.questions.sending_in(asked_place);
+            && self.questions.sending_in(place);
+        if unknown_reply && self.held.len() >= MAX_HELD {
+            return None;
+        }
         if !(behind || unknown_reply) || self.held.len() >= MAX_HELD {
             return Some(input);
         }
@@ -10446,14 +10245,23 @@ impl Slots {
         let listening = self
             .question_waiters
             .get(&key)
-            .is_some_and(|waiter| !waiter.answer.is_closed());
+            .is_some_and(|waiter| !waiter.answer.is_closed() && Instant::now() < waiter.until);
         if !listening {
             self.end_question(key, questions::State::Gone);
-            return false;
+            return true;
         }
         let Some(ask) = self.questions.get_mut(key) else {
             return false;
         };
+        // A reply to a lagging copy must not answer the next step or go to
+        // the session as ordinary text. The Other button carries its step.
+        if !ask.copies.iter().any(|c| {
+            c.place == place
+                && c.message.is_some()
+                && (c.shown_step == ask.step || ask.typing_at == Some(place))
+        }) {
+            return true;
+        }
         if !ask.type_answer(text) {
             return false;
         }
@@ -10482,6 +10290,7 @@ impl Slots {
             return;
         };
         if self.prompts.finish(key, state) {
+            self.cancel_keyboards(Asked::Prompt(key));
             self.sync_waiting(&session);
         }
     }
@@ -10504,146 +10313,6 @@ impl Slots {
         }
     }
 
-    /// Hands every active prompt whose session's slot has a topic to
-    /// Telegram, on the permission lane. Prompts are never counted against
-    /// [`MAX_QUEUED_MESSAGES`]; [`permissions::MAX_PROMPTS`] bounds them.
-    fn send_prompts(&mut self) {
-        for key in self.prompts.unsent() {
-            let Some(session) = self.prompts.get(key).map(|prompt| prompt.session.clone()) else {
-                continue;
-            };
-            let Some(entry) = self.registry.sessions.get(&session) else {
-                // Agent-before-SessionStart: retain it until the hook arrives.
-                continue;
-            };
-            if entry.ended {
-                self.finish(key, State::Closed);
-                continue;
-            }
-            let Some(slot) = entry.slot else {
-                continue;
-            };
-            let Some(place) = self.registry.place(slot) else {
-                continue;
-            };
-            if self.behind_drain(slot, Instant::now()) {
-                continue;
-            }
-            let again = match self.again_to(Asked::Prompt(key), slot, place) {
-                Again::Wait => continue,
-                Again::Adopt(old, twin) => {
-                    self.adopt(old, twin, place);
-                    continue;
-                }
-                Again::Send(again) => again,
-            };
-            let Some(prompt) = self.prompts.get(key) else {
-                continue;
-            };
-            // A lost prompt whose answer a press on its twin fixed meanwhile
-            // goes without buttons; the ack edits it (TASK-072).
-            let reply_markup =
-                (prompt.state == State::Open).then(|| permissions::keyboard(&prompt.request_id));
-            let op = Op::Send {
-                origin: None,
-                chat: place.chat,
-                thread_id: place.thread,
-                text: prompt.text.clone(),
-                html: None,
-                rich: None,
-                reply_markup,
-                permission: true,
-                reply_to: None,
-                notify: true,
-            };
-            if let Some(prompt) = self.prompts.get_mut(key) {
-                prompt.sent = true;
-                prompt.place = Some(place);
-            }
-            if let Some(old) = again {
-                self.again.remove(&old);
-                info!("permission prompt lost in a private chat goes again");
-            }
-            self.hand_off_again(Work::Permission(key), op, again);
-        }
-    }
-
-    /// Lost prompt or question `asked` has a kept twin Telegram shows.
-    fn kept_twin_shown(&self, asked: Asked) -> bool {
-        self.again
-            .iter()
-            .filter(|(_, lost)| lost.asked == asked)
-            .any(|(old, _)| {
-                self.mirror
-                    .kept(*old)
-                    .iter()
-                    .any(|(_, answer)| matches!(answer, Some(Some(_))))
-            })
-    }
-
-    /// Where lost prompt or question `asked` of `slot` goes now that the
-    /// slot's primary topic is `place` (TASK-063): back into its private
-    /// chat once the topic there is made again (the group's view of a
-    /// shared slot is primary meanwhile, and keeps the twin), anywhere once
-    /// that chat is closed. A kept twin already in that topic becomes the
-    /// prompt. Not lost: a plain send.
-    fn again_to(&self, asked: Asked, slot: SlotId, place: Place) -> Again {
-        let Some((&old, lost)) = self.again.iter().find(|(_, lost)| lost.asked == asked) else {
-            return Again::Send(None);
-        };
-        let back_home = self
-            .registry
-            .slot(slot)
-            .is_some_and(|entry| entry.views.iter().any(|view| view.chat == lost.chat));
-        if place.chat != lost.chat && self.registry.usable(lost.chat) && back_home {
-            return Again::Wait;
-        }
-        match self
-            .mirror
-            .kept(old)
-            .into_iter()
-            .find(|(chat, _)| *chat == place.chat)
-        {
-            Some((_, None)) => Again::Wait,
-            Some((chat, Some(Some(id)))) => Again::Adopt(old, MessageKey::new(chat, id)),
-            _ => Again::Send(Some(old)),
-        }
-    }
-
-    /// Lost prompt or question of send `old` is its kept twin `twin` in
-    /// topic `place` now (TASK-063): shown and pressed there, edited there
-    /// when it ends. Its other kept twins lose their buttons.
-    fn adopt(&mut self, old: u64, twin: MessageKey, place: Place) {
-        let Some(lost) = self.again.remove(&old) else {
-            return;
-        };
-        match lost.asked {
-            Asked::Prompt(key) => {
-                if let Some(prompt) = self.prompts.get_mut(key) {
-                    prompt.sent = true;
-                    prompt.place = Some(place);
-                }
-                self.prompts.delivered(key, twin.id);
-            }
-            Asked::Question(key) => {
-                if let Some(ask) = self.questions.get_mut(key) {
-                    ask.place = Some(place);
-                    ask.sending = false;
-                    ask.message_id = Some(twin.id);
-                    ask.shown = lost.version;
-                }
-            }
-        }
-        info!("a prompt lost in a private chat goes on as its twin");
-        let others: Vec<MessageKey> = self
-            .mirror
-            .release(old)
-            .into_iter()
-            .filter(|other| *other != twin)
-            .collect();
-        self.clear_kept(lost.asked, others);
-    }
-
     /// Lost prompt or question `asked` still waits to go again: open, and
     /// not handed out.
     fn waits_again(&self, asked: Asked) -> bool {
@@ -10659,70 +10328,15 @@ impl Slots {
         }
     }
 
-    /// A press on the kept twin of a lost prompt or question (TASK-063):
-    /// that twin is the prompt now. `None`: `input` is no such press.
-    fn adopt_pressed(&mut self, input: &CallbackInput) -> Option<Asked> {
-        let twin = input.message()?;
-        let old = self.mirror.kept_of(twin)?;
-        let asked = self.again.get(&old)?.asked;
-        if !self.waits_again(asked) {
-            return None;
-        }
-        let place = input
-            .topic()
-            .filter(|place| place.chat == twin.chat)
-            .unwrap_or(Place::new(twin.chat, None));
-        self.adopt(old, twin, place);
-        Some(asked)
-    }
-
-    /// Lost prompts and questions that no longer go again (they ended or
-    /// were forgotten meanwhile): their kept twins lose the buttons.
-    fn release_kept(&mut self) {
-        let done: Vec<u64> = self
+    fn release_lost_asks(&mut self) {
+        let done: Vec<_> = self
             .again
             .iter()
-            .filter(|(_, lost)| !self.waits_again(lost.asked))
-            .map(|(old, _)| *old)
+            .filter(|(_, l)| !self.waits_again(l.asked))
+            .map(|(&seq, _)| seq)
             .collect();
-        for old in done {
-            let Some(lost) = self.again.remove(&old) else {
-                continue;
-            };
-            let kept = self.mirror.release(old);
-            self.clear_kept(lost.asked, kept);
-        }
-    }
-
-    /// Kept twins of `asked` it does not show in: edited to how it ended,
-    /// without buttons.
-    fn clear_kept(&mut self, asked: Asked, twins: Vec<MessageKey>) {
-        if twins.is_empty() {
-            return;
-        }
-        let text = match asked {
-            Asked::Prompt(key) => self
-                .prompts
-                .get(key)
-                .and_then(Prompt::final_text)
-                .unwrap_or_else(|| permissions::ANSWER_EXPIRED.to_owned()),
-            Asked::Question(key) => self
-                .questions
-                .get(key)
-                .filter(|ask| !ask.is_open())
-                .map_or_else(|| questions::EXPIRED_TITLE.to_owned(), questions::Ask::text),
-        };
-        for twin in twins {
-            self.hand_off(
-                Work::Dismiss,
-                Op::Edit {
-                    chat: twin.chat,
-                    message_id: twin.id,
-                    text: text.clone(),
-                    reply_markup: Some(permissions::no_keyboard()),
-                    background: false,
-                },
-            );
+        for seq in done {
+            self.again.remove(&seq);
         }
     }
 
@@ -10823,34 +10437,22 @@ impl Slots {
         }
     }
 
-    /// Hands out the final edits that are due: the decision or the end of
-    /// the session, always without buttons.
-    fn send_prompt_edits(&mut self) {
-        for key in self.prompts.due_edits() {
-            let Some(prompt) = self.prompts.get_mut(key) else {
-                continue;
-            };
-            let (Some(message), Some(text)) = (prompt.message(), prompt.final_text()) else {
-                continue;
-            };
-            prompt.edit = Edit::InFlight;
-            self.hand_off(
-                Work::PromptEdit(key),
-                Op::Edit {
-                    chat: message.chat,
-                    message_id: message.id,
-                    text,
-                    reply_markup: Some(permissions::no_keyboard()),
-                    background: false,
-                },
-            );
-        }
-    }
-
     /// Answers every button press at once; the final edit follows when the
     /// prompt ends.
     fn on_callback(&mut self, input: CallbackInput) {
         let source = input.chat.into();
+        if let Some(data) = input.data.as_deref() {
+            let question = questions::parse_callback(data).is_some();
+            if question || permissions::parse_callback(data).is_some() {
+                if let Some(chat @ Chat::Private(_)) = input.chat
+                    && self.interaction_sender(input.sender, chat)
+                {
+                    self.reopen(chat);
+                }
+                self.interaction_callback(input, question);
+                return;
+            }
+        }
         // A menu press counts only in its private chat (TASK-073).
         if self.options.menu
             && let Some(press) = input.data.as_deref().and_then(menu::parse_callback)
@@ -11039,30 +10641,7 @@ impl Slots {
             return None;
         };
         let expired = Some(permissions::ANSWER_EXPIRED);
-        // A press that beats Telegram's answer to the send (the message id
-        // is not known yet) counts for the one prompt of that topic with its
-        // id still in flight (TASK-060).
-        let found = input
-            .message()
-            .and_then(|message| self.prompts.by_message(message))
-            .or_else(|| self.prompts.in_flight(request_id, input.topic()))
-            // A twin pressed before Telegram's answer linked it (TASK-063).
-            .or_else(|| {
-                let primary = self.mirror_primary(input.topic()?)?;
-                self.prompts.active_in(request_id, primary)
-            });
-        // The kept twin of a prompt lost in a private chat (TASK-063).
-        let found = found.or_else(|| match self.adopt_pressed(input) {
-            Some(Asked::Prompt(key)) => Some(key),
-            _ => None,
-        });
-        // The group copy of a prompt moved into the private chat, pressed
-        // before its edit took the buttons (TASK-072).
-        let found = found.or_else(|| match self.moved_ask(input.message()) {
-            Some(Asked::Prompt(key)) => Some(key),
-            _ => None,
-        });
-        let Some(key) = found else {
+        let Some(Asked::Prompt(key)) = self.authorized_press(input, false) else {
             debug!("button of a prompt this hub does not know");
             return expired;
         };
@@ -11111,7 +10690,7 @@ impl Slots {
             let listening = self
                 .hook_waiters
                 .get(&key)
-                .is_some_and(|waiter| !waiter.answer.is_closed());
+                .is_some_and(|waiter| !waiter.answer.is_closed() && Instant::now() < waiter.until);
             if !listening {
                 self.finish(key, State::Expired);
                 return Decision::Gone(permissions::ANSWER_EXPIRED);
@@ -11149,6 +10728,17 @@ impl Slots {
                         ?behavior,
                         "permission answer chosen {source}"
                     );
+                }
+                self.cancel_keyboards(Asked::Prompt(key));
+                // A decision on the surviving forum copy while its private
+                // topic is being rebuilt needs no new post in the replacement.
+                if self
+                    .again
+                    .values()
+                    .any(|lost| lost.asked == Asked::Prompt(key))
+                    && let Some(prompt) = self.prompts.get_mut(key)
+                {
+                    prompt.sent = true;
                 }
                 if self.push_verdict(key) {
                     Decision::Accepted(permissions::answer(behavior))
@@ -13267,7 +12857,7 @@ impl Slots {
         let listening = self
             .question_waiters
             .get(&n)
-            .is_some_and(|waiter| !waiter.answer.is_closed());
+            .is_some_and(|waiter| !waiter.answer.is_closed() && Instant::now() < waiter.until);
         let Some(ask) = self.questions.get_mut(n) else {
             return Exec::Done(refused(RefusalKind::Stale, questions::ANSWER_STALE));
         };
@@ -14286,10 +13876,7 @@ impl Slots {
             *self.queued_apart.entry(chat).or_default() += count;
         }
         for op in ops {
-            if self
-                .dispatch_primary(work(), op, None, Some(answer))
-                .is_none()
-            {
+            if self.dispatch_primary(work(), op, Some(answer)).is_none() {
                 all = false;
             }
         }
@@ -14356,23 +13943,10 @@ impl Slots {
     /// about a message there, goes to its mirrors too (TASK-063). Its
     /// dispatch number, when the dispatch task took it.
     fn hand_off(&mut self, work: Work, op: Op) -> Option<u64> {
-        self.hand_off_again(work, op, None)
+        self.dispatch_primary(work, op, None)
     }
 
-    /// [`Self::hand_off`] of a prompt or question that goes again after it
-    /// was lost as dispatch number `again` (TASK-063): the twins kept of
-    /// that send take this one, and no new twin goes to their chats.
-    fn hand_off_again(&mut self, work: Work, op: Op, again: Option<u64>) -> Option<u64> {
-        self.dispatch_primary(work, op, again, None)
-    }
-
-    fn dispatch_primary(
-        &mut self,
-        work: Work,
-        op: Op,
-        again: Option<u64>,
-        retry: Option<bool>,
-    ) -> Option<u64> {
+    fn dispatch_primary(&mut self, work: Work, op: Op, retry: Option<bool>) -> Option<u64> {
         let posts = op.posts();
         if let Some(place) = posts {
             self.bottoms.entry(place).or_default().posting += 1;
@@ -14381,7 +13955,6 @@ impl Slots {
             }
         }
         let twins = self.twin_calls(&work, &op);
-        let kept = again.map(|old| self.mirror.kept_chats(old));
         self.handed += 1;
         let seq = self.handed;
         let priority = work.priority(&op);
@@ -14414,9 +13987,6 @@ impl Slots {
                 TwinTarget::New(to, _) => to.chat,
                 TwinTarget::Existing(key) => key.chat,
             };
-            if kept.as_ref().is_some_and(|kept| kept.contains(&chat)) {
-                continue;
-            }
             let Ok(credit) = self.reserve_dispatch(
                 Some(chat),
                 &op,
@@ -14445,9 +14015,6 @@ impl Slots {
                     credit,
                 ));
             }
-        }
-        if let Some(old) = again {
-            self.mirror.carry(old, seq);
         }
         let Ok(ticket) = ticket else {
             if !self.overflow_warned && matches!(work, Work::Message | Work::Content | Work::Answer)
@@ -14498,6 +14065,11 @@ impl Slots {
                 work,
                 Work::Topic(_)
                     | Work::Status { .. }
+                    | Work::Dismiss
+                    | Work::Permission(_)
+                    | Work::PromptEdit(_)
+                    | Work::Question { .. }
+                    | Work::QuestionEdit { .. }
                     | Work::Delete
                     | Work::Reaction
                     | Work::Answer
@@ -14516,10 +14088,7 @@ impl Slots {
         if let Some(place) = op.posts() {
             let mirrors = self.primary_mirrors(place);
             // Made again or ended when the primary send makes no message.
-            let ghost = matches!(
-                work,
-                Work::Stream { .. } | Work::Permission(_) | Work::Question { .. }
-            );
+            let ghost = matches!(work, Work::Stream { .. });
             // Edited long after, maybe after a restart.
             let lasting = matches!(work, Work::Block(_) | Work::Resume { .. });
             return mirrors
@@ -15478,7 +15047,10 @@ impl Slots {
                 });
             if let Some((message, text)) = shown {
                 self.prompts.unsend(key);
-                self.moved_copy(message, text, Asked::Prompt(key));
+                if let Some(p) = self.prompts.get_mut(key) {
+                    p.copies.retain(|c| c.place != place);
+                }
+                self.moved_from(place, message, text, Asked::Prompt(key));
                 info!("permission prompt of an ended fallback topic goes into the private chat");
             }
         }
@@ -15498,7 +15070,8 @@ impl Slots {
             ask.message_id = None;
             ask.editing = false;
             ask.retry = false;
-            self.moved_copy(message, text, Asked::Question(key));
+            ask.copies.retain(|c| c.place != place);
+            self.moved_from(place, message, text, Asked::Question(key));
             info!("question of an ended fallback topic goes into the private chat");
         }
     }
@@ -15513,12 +15086,22 @@ impl Slots {
 
     /// The copy of moved prompt or question `asked`, `message`, shows `text`
     /// with [`MOVED_MARK`] and no buttons; until then a press on it counts
-    /// for `asked` ([`Self::moved_ask`]).
+    /// for the owner and the recorded place only, until the edit completes.
+    #[cfg(test)]
     fn moved_copy(&mut self, message: MessageKey, text: String, asked: Asked) {
+        self.moved_from(Place::new(message.chat, None), message, text, asked);
+    }
+    fn moved_from(&mut self, place: Place, message: MessageKey, text: String, asked: Asked) {
         if self.moved.len() >= MAX_FALLBACK_ENDED {
             self.moved.pop_front();
         }
-        self.moved.push_back((message, asked));
+        self.moved.push_back((
+            message,
+            asked,
+            place,
+            Instant::now() + Duration::from_secs(10),
+            self.handed + 1,
+        ));
         let room = transcript::TELEGRAM_TEXT_LIMIT - telegram_len(MOVED_MARK);
         self.hand_off(
             Work::Callback,
@@ -15530,15 +15113,6 @@ impl Slots {
                 background: false,
             },
         );
-    }
-
-    /// The moved prompt or question whose group copy `message` is.
-    fn moved_ask(&self, message: Option<MessageKey>) -> Option<Asked> {
-        let message = message?;
-        self.moved
-            .iter()
-            .find(|(copy, _)| *copy == message)
-            .map(|(_, asked)| *asked)
     }
 
     /// The fallback view of `slot`, out of the registry, waits for its
@@ -15626,6 +15200,9 @@ impl Slots {
             self.dispatch.cancel(topic.chat, Some(topic));
             self.forget_stream_view(topic);
             self.mirror.forget_topic(topic);
+            if !self.fallback_ended.contains(&topic) {
+                self.forget_displays(topic.chat, Some(topic));
+            }
         }
         if mirrored {
             // The status moves: its old message takes its twin along,
@@ -16160,6 +15737,7 @@ impl Slots {
                 }
                 if self.registry.leave_group(chat) {
                     self.revoke_stream_chat(Chat::Group(chat));
+                    self.forget_displays(Chat::Group(chat), None);
                     info!(
                         group = self.registry.group_number(chat),
                         "the bot left a group; its sessions stop showing there"
@@ -16314,6 +15892,7 @@ impl Slots {
                             Membership::Gone => {
                                 if self.registry.leave_group(chat) {
                                     self.revoke_stream_chat(Chat::Group(chat));
+                                    self.forget_displays(Chat::Group(chat), None);
                                     info!(group, "the bot is no longer in a group");
                                     self.publish_groups();
                                 }
@@ -16338,6 +15917,7 @@ impl Slots {
                     {
                         if self.registry.leave_group(chat) {
                             self.revoke_stream_chat(Chat::Group(chat));
+                            self.forget_displays(Chat::Group(chat), None);
                             info!(group, code, "the bot is no longer in a group");
                             self.publish_groups();
                         }
@@ -16708,6 +16288,7 @@ impl Slots {
         self.withdraw_answers(Chat::Private(gone), None);
         self.revoke_stream_chat(Chat::Private(gone));
         self.dispatch.cancel(Chat::Private(gone), None);
+        self.forget_displays(Chat::Private(gone), None);
         self.dispatch.pause_answers(Chat::Private(gone));
         self.publish_members();
         self.remove_confirm.remove(&owner);
@@ -18242,6 +17823,7 @@ impl Slots {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
+        self.expire_presses(now);
         self.prune_key_asks(now);
         self.prune_front_fetches(now);
         self.prune_command_asks(now);
@@ -18323,6 +17905,7 @@ impl Slots {
     fn on_done(&mut self, done: Done) {
         match done {
             Done::Dispatched { seq, event } => {
+                self.moved.retain(|(_, _, _, _, job)| *job != seq);
                 let stale = self.dispatch.stale(seq);
                 if self.dispatch.finish(seq) {
                     if stale {
@@ -18444,7 +18027,12 @@ impl Slots {
                 turn,
                 delivery,
             } => {
-                self.on_twin_done(id, place, turn, delivery);
+                if let Some((asked, seq)) = id.and_then(|id| self.twin_display(id)) {
+                    self.display_done(asked, seq, delivery.as_ref());
+                    self.on_twin_done(None, place, turn, delivery);
+                } else {
+                    self.on_twin_done(id, place, turn, delivery);
+                }
             }
             Done::Retire { retire, delivery } => self.on_retire_done(retire, delivery),
             Done::Topic { job, delivery } => self.on_topic_done(job, delivery),
@@ -18465,86 +18053,29 @@ impl Slots {
                 }
             }
             Done::Permission { key, seq, delivery } => {
-                // Lost in a private chat (TASK-063): it stays open and goes
-                // again once the slot has a primary topic (the one made
-                // again, or the group's); the twins of this send are kept.
-                let lost_in = self
-                    .prompts
-                    .get(key)
-                    .and_then(|prompt| prompt.place)
-                    .map(|place| place.chat)
-                    .filter(|chat| lost_in_private(*chat, delivery.as_ref()));
-                if let Some(chat) = lost_in {
-                    if let Some(prompt) = self
-                        .prompts
-                        .get_mut(key)
-                        .filter(|prompt| prompt.state.is_active())
-                    {
-                        prompt.sent = false;
-                        prompt.place = None;
-                        info!(
-                            session = short(&prompt.session),
-                            "permission prompt lost in a private chat; it goes again"
-                        );
-                        self.again.insert(
-                            seq,
-                            Lost {
-                                asked: Asked::Prompt(key),
-                                chat,
-                                version: 0,
-                                since: Instant::now(),
-                            },
-                        );
-                        return;
-                    }
-                    // Decided on a kept twin before the loss was known
-                    // (TASK-072): the twins show how it ended, before the
-                    // prompt is forgotten.
-                    let kept = self.mirror.release(seq);
-                    self.clear_kept(Asked::Prompt(key), kept);
-                }
-                match delivery {
-                    Some(Ok(Outcome::Sent(message))) if message.message_id != 0 => {
-                        self.prompts.delivered(key, message.message_id);
-                        // Into a fallback topic that ended meanwhile: it
-                        // goes on in the private chat (TASK-072).
-                        let place = self.prompts.get(key).and_then(|prompt| prompt.place);
-                        if self.moves_home(place)
-                            && let Some(place) = place
-                        {
-                            self.move_asks_home(place);
-                        }
-                        return;
-                    }
-                    Some(Ok(_)) => {
-                        warn!(
-                            "permission prompt sent without a message id; its buttons cannot work"
-                        );
-                    }
-                    Some(Err(error)) => {
-                        warn!(%error, "permission prompt not delivered; it can be answered in the terminal");
-                    }
-                    None => warn!("permission prompt got no answer"),
-                }
-                if let Some(gone) = self.prompts.remove(key) {
-                    self.sync_waiting(&gone.session);
-                }
+                self.display_done(Asked::Prompt(key), seq, delivery.as_ref())
             }
-            Done::PromptEdit { key, delivery } => self.on_prompt_edit_done(key, delivery),
             Done::Question {
                 key,
-                version,
                 seq,
                 delivery,
+                version,
             } => {
-                self.on_question_done(key, version, seq, delivery);
-                self.release_held();
+                debug_assert!(version > 0);
+                self.display_done(Asked::Question(key), seq, delivery.as_ref());
+            }
+            Done::PromptEdit { key, seq, delivery } => {
+                self.display_edit_done(Asked::Prompt(key), seq, delivery)
             }
             Done::QuestionEdit {
                 key,
+                seq,
                 version,
                 delivery,
-            } => self.on_question_edit_done(key, version, delivery),
+            } => {
+                debug_assert!(version > 0);
+                self.display_edit_done(Asked::Question(key), seq, delivery);
+            }
             Done::Callback(delivery) => {
                 if let Some(Err(error)) = delivery {
                     debug!(%error, "button answer or expired prompt edit failed");
@@ -18893,7 +18424,7 @@ impl Slots {
         self.expire_replies();
         self.admit_new_topics();
         self.send_lost_messages();
-        self.release_kept();
+        self.release_lost_asks();
         self.send_after_separator(false);
         let room = MAX_BLOCK_JOBS.saturating_sub(self.block_jobs);
         for job in self.registry.block_work(room) {

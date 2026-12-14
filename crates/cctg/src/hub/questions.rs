@@ -141,6 +141,8 @@ pub enum State {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
+    pub(super) copies: Vec<permissions::DisplayCopy>,
+    pub(super) typing_at: Option<Place>,
     pub session: String,
     /// Five letters like a permission request id; buttons carry it.
     pub id: String,
@@ -176,6 +178,8 @@ impl Ask {
             session,
             id,
             questions,
+            copies: Vec::new(),
+            typing_at: None,
             step: 0,
             answers: Vec::new(),
             picked: BTreeSet::new(),
@@ -342,6 +346,7 @@ impl Ask {
         self.answers.push(answer);
         self.step += 1;
         self.picked.clear();
+        self.typing_at = None;
         self.typing = false;
         self.version += 1;
         if self.step >= self.questions.len() {
@@ -358,6 +363,7 @@ impl Ask {
             return false;
         }
         self.state = state;
+        self.typing_at = None;
         self.typing = false;
         self.version += 1;
         true
@@ -493,6 +499,7 @@ impl Ask {
     /// Ended, and nothing left to tell Telegram: safe to forget.
     pub fn finished(&self) -> bool {
         !self.is_open()
+            && self.copies.iter().all(|c| c.settled(self.version))
             && !self.sending
             && !self.editing
             && (self.message_id.is_none() || self.shown >= self.version)
@@ -543,7 +550,10 @@ impl Asks {
     pub fn by_message(&self, message: MessageKey) -> Option<u64> {
         self.asks
             .iter()
-            .find(|(_, ask)| ask.message() == Some(message))
+            .find(|(_, ask)| {
+                ask.message() == Some(message)
+                    || ask.copies.iter().any(|c| c.key() == Some(message))
+            })
             .map(|(key, _)| *key)
     }
 
@@ -575,7 +585,11 @@ impl Asks {
     /// a reply there may answer it before the hub can tell.
     pub fn sending_in(&self, place: Place) -> bool {
         self.asks.values().any(|ask| {
-            ask.is_open() && ask.sending && ask.message_id.is_none() && ask.place == Some(place)
+            (ask.sending && ask.message_id.is_none() && ask.place == Some(place))
+                || ask
+                    .copies
+                    .iter()
+                    .any(|c| c.place == place && c.sending.is_some())
         })
     }
 
@@ -586,15 +600,17 @@ impl Asks {
     pub fn text_target(&self, place: Place, reply_to: Option<i64>) -> Option<u64> {
         let open = |ask: &Ask| ask.is_open() && ask.place == Some(place);
         let found = match reply_to {
-            Some(reply_to) => self
-                .asks
-                .iter()
-                .find(|(_, ask)| open(ask) && ask.message_id == Some(reply_to)),
-            None => self
-                .asks
-                .iter()
-                .rev()
-                .find(|(_, ask)| open(ask) && ask.typing),
+            Some(reply_to) => self.asks.iter().find(|(_, ask)| {
+                ask.is_open()
+                    && ((open(ask) && ask.message_id == Some(reply_to))
+                        || ask
+                            .copies
+                            .iter()
+                            .any(|c| c.place == place && c.message == Some(reply_to)))
+            }),
+            None => self.asks.iter().rev().find(|(_, ask)| {
+                ask.is_open() && ask.typing && ask.typing_at.or(ask.place) == Some(place)
+            }),
         };
         found.map(|(key, _)| *key)
     }
@@ -616,6 +632,9 @@ impl Asks {
     /// The retry tick: failed edits are due again.
     pub fn retry_edits(&mut self) {
         for ask in self.asks.values_mut() {
+            for copy in &mut ask.copies {
+                copy.retry = false;
+            }
             ask.retry = false;
         }
     }

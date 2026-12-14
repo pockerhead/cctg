@@ -13,6 +13,7 @@ const INTERACTIVE: usize = 32;
 pub(super) const LIVE_BYTES: usize = 96 << 10;
 
 struct Active {
+    closing_keyboard: bool,
     _ticket: Option<Ticket>,
     chat: Option<Chat>,
     place: Option<Place>,
@@ -128,6 +129,7 @@ impl Dispatch {
         self.active.insert(
             seq,
             Active {
+                closing_keyboard: false,
                 _ticket: request.ticket.clone(),
                 chat,
                 place,
@@ -147,7 +149,7 @@ impl Dispatch {
     pub(super) fn stale(&self, seq: u64) -> bool {
         self.active
             .get(&seq)
-            .is_some_and(|a| !a.fence.tracked() && a.fence.cancelled())
+            .is_some_and(|a| !a.closing_keyboard && !a.fence.tracked() && a.fence.cancelled())
     }
 
     pub(super) fn finish(&mut self, seq: u64) -> bool {
@@ -163,6 +165,18 @@ impl Dispatch {
             self.counts.remove(&active.chat);
         }
         true
+    }
+
+    /// Stop queued attempts, but unlike publication withdrawal keep the
+    /// completion: a successful HTTP request still needs its buttons closed.
+    pub(super) fn cancel_keyboard(&mut self, seq: u64) {
+        if let Some(active) = self.active.get_mut(&seq)
+            && !active.fence.cancelled()
+        {
+            active.closing_keyboard = true;
+            active.fence.cancel();
+            self.outbox.invalidate();
+        }
     }
 
     pub(super) fn pause_answers(&self, chat: Chat) {
@@ -368,7 +382,7 @@ pub(super) fn result(
             delivery,
         },
         Work::Permission(key) => Done::Permission { key, seq, delivery },
-        Work::PromptEdit(key) => Done::PromptEdit { key, delivery },
+        Work::PromptEdit(key) => Done::PromptEdit { key, seq, delivery },
         Work::Question { key, version } => Done::Question {
             key,
             version,
@@ -376,6 +390,7 @@ pub(super) fn result(
             delivery,
         },
         Work::QuestionEdit { key, version } => Done::QuestionEdit {
+            seq,
             key,
             version,
             delivery,
