@@ -2,10 +2,13 @@
 //! debit and accounting; never held over I/O. A scheduler's readiness
 //! check is advisory: another producer can win the same interval.
 
+mod diagnostics;
 #[cfg(test)]
 #[path = "flood/tests.rs"]
 mod durable_tests;
 mod store;
+
+pub(super) use diagnostics::{Label, WaitSource};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -55,6 +58,32 @@ pub(super) enum Method {
 }
 
 impl Method {
+    // Dense indices for the diagnostic ring, in declaration order.
+    const ALL: [Self; Self::GetForumTopicIconStickers as usize + 1] = [
+        Self::GetMe,
+        Self::GetChatMember,
+        Self::GetChat,
+        Self::LeaveChat,
+        Self::GetUpdates,
+        Self::SendMessage,
+        Self::SendRichMessage,
+        Self::EditMessageText,
+        Self::SendDocument,
+        Self::SendPhoto,
+        Self::SendMediaGroup,
+        Self::GetFile,
+        Self::Download,
+        Self::SetMessageReaction,
+        Self::PinChatMessage,
+        Self::UnpinChatMessage,
+        Self::DeleteMessage,
+        Self::AnswerCallbackQuery,
+        Self::CreateForumTopic,
+        Self::EditForumTopic,
+        Self::DeleteForumTopic,
+        Self::GetForumTopicIconStickers,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::GetMe => "getMe",
@@ -115,6 +144,8 @@ pub(super) struct Attempt {
     chat: Option<Chat>,
     class: Class,
     depth: usize,
+    recent: diagnostics::Snapshot,
+    pub(super) wait_source: WaitSource,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -134,6 +165,7 @@ impl Scope {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Count {
     attempts: u64,
@@ -154,6 +186,8 @@ struct State {
     reservations: Arc<tokio::sync::Mutex<()>>,
     // An unrepresentable wait is a hold, never an instant retry.
     pauses: HashMap<Scope, Option<Instant>>,
+    recent: diagnostics::Recent,
+    #[cfg(test)]
     counts: HashMap<(BotKey, Method, Class), Count>,
 }
 
@@ -163,9 +197,19 @@ pub(super) struct Gate {
     shared: Arc<Mutex<State>>,
 }
 
+/// A read of one explicitly selected destination. Never confuse the
+/// scheduler's next check (which includes pacing) with a Telegram expiry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Hold {
+    Untrusted,
+    Verification,
+    Committing,
+    Telegram(Instant),
+}
+
 pub(super) struct Ready {
     pub at: Instant,
-    pub paused: bool,
+    pub hold: Option<Hold>,
     pub refill_per_min: f64,
 }
 
@@ -182,6 +226,7 @@ impl State {
     }
 
     fn prune(&mut self, now: Instant) {
+        self.recent.prune(now);
         self.pauses.retain(|_, at| at.is_none_or(|at| at > now));
         self.gaps.retain(|_, at| at.is_none_or(|at| at > now));
         self.idle.retain(|scope, at| {
@@ -195,17 +240,23 @@ impl State {
 
     fn ready(&mut self, bot: BotKey, chat: Option<Chat>, now: Instant, check: bool) -> Ready {
         let mut at = now;
+        let mut hold = None;
         if self.failed {
             at = now + RECHECK;
+            hold = Some(Hold::Untrusted);
         } else if self
             .store
             .as_ref()
             .is_some_and(|store| !store.trustworthy(now))
-            || (!check
-                && (self.verifying
-                    || matches!(chat, Some(Chat::Group(g)) if self.unchecked.contains(&g))))
         {
             at = now + REVISIT;
+            hold = Some(Hold::Untrusted);
+        } else if !check
+            && (self.verifying
+                || matches!(chat, Some(Chat::Group(g)) if self.unchecked.contains(&g)))
+        {
+            at = now + REVISIT;
+            hold = Some(Hold::Verification);
         }
         let mut apply = |scope| {
             if self
@@ -214,9 +265,20 @@ impl State {
                 .is_some_and(|store| store.committing_pause(scope))
             {
                 at = at.max(now + REVISIT);
+                hold.get_or_insert(Hold::Committing);
             }
             if let Some(deadline) = self.pauses.get(&scope) {
                 at = at.max(deadline.unwrap_or(now + RECHECK));
+                match *deadline {
+                    None => hold = Some(Hold::Untrusted),
+                    Some(end) if end > now && hold != Some(Hold::Untrusted) => {
+                        hold = Some(Hold::Telegram(match hold {
+                            Some(Hold::Telegram(prev)) => end.max(prev),
+                            _ => end,
+                        }));
+                    }
+                    _ => {}
+                }
             }
         };
         apply(Scope::All);
@@ -227,8 +289,10 @@ impl State {
                 apply(Scope::Forum(group));
             }
         }
-        let paused = at > now;
         if let Some(gap) = chat.and_then(|key| self.gaps.get(&Scope::budget(bot, key))) {
+            if gap.is_none() {
+                hold = Some(Hold::Untrusted);
+            }
             at = at.max(gap.unwrap_or(now + RECHECK));
         }
         let mut refill_per_min = 0.0;
@@ -238,7 +302,7 @@ impl State {
         }
         Ready {
             at,
-            paused,
+            hold,
             refill_per_min,
         }
     }
@@ -280,6 +344,8 @@ impl Gate {
                 unchecked: HashSet::new(),
                 reservations: Arc::default(),
                 pauses: HashMap::new(),
+                recent: diagnostics::Recent::new(),
+                #[cfg(test)]
                 counts: HashMap::new(),
             })),
         }
@@ -303,6 +369,10 @@ impl Gate {
 
     pub fn failed(&self) -> bool {
         self.state().failed
+    }
+
+    pub fn label(&self, chat: Option<Chat>) -> Label {
+        diagnostics::label(self.bot, chat)
     }
 
     pub fn bot_key(&self) -> BotKey {
@@ -452,14 +522,21 @@ impl Gate {
             } else {
                 chat.into()
             },
-            depth: queue.depth.max(1),
+            depth: super::scheduler::current_depth(chat)
+                .unwrap_or(queue.depth)
+                .max(1),
+            recent: state.recent.record(now, self.bot, chat, method),
+            wait_source: WaitSource::Transport,
         };
-        let count = state
-            .counts
-            .entry((attempt.bot, attempt.method, attempt.class))
-            .or_default();
-        count.attempts = count.attempts.saturating_add(1);
-        count.depth = attempt.depth;
+        #[cfg(test)]
+        {
+            let count = state
+                .counts
+                .entry((attempt.bot, attempt.method, attempt.class))
+                .or_default();
+            count.attempts = count.attempts.saturating_add(1);
+            count.depth = attempt.depth;
+        }
         let _ = super::scheduler::ATTEMPT_FENCE.try_with(|f| f.mark_attempt(true));
         Ok(attempt)
     }
@@ -501,6 +578,9 @@ impl Gate {
                 );
             }
         }
+        let policy = state.policy;
+        drop(state);
+        attempt.report(policy, wait);
     }
 
     #[cfg(test)]

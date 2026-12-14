@@ -126,7 +126,7 @@ use super::api::{ApiError, BotApi, Document, ForumTopic, Message};
 use super::chat::{Chat, MessageKey, Place};
 use super::config::FloodScope;
 pub use super::flood::Queue;
-use super::flood::{BotKey, Class, Gate, Method};
+use super::flood::{BotKey, Class, Gate, Hold, Label, Method};
 
 pub(super) const QUEUE_CAPACITY: usize = 1024;
 // Leave independent destinations room even when one HTTP call never returns.
@@ -928,8 +928,8 @@ pub struct Limits {
     /// Every request into the group but a callback answer, on top of the
     /// two above (TASK-068); `None`: only those.
     pub group: Option<BucketConfig>,
-    /// A configured forum ceiling, not the aggregate bucket of a private chat.
-    forum_rate: Option<GroupRate>,
+    /// Configured per-chat ceiling for local pacing diagnostics.
+    aggregate_rate: Option<GroupRate>,
     /// Quiet time a `merge` stream line waits for more lines of its topic;
     /// zero turns the debounce off.
     pub debounce: Duration,
@@ -973,7 +973,7 @@ impl Limits {
             messages: PRIVATE_MESSAGES,
             edits: Some(PRIVATE_EDITS),
             group: Some(private_bucket(rate)),
-            forum_rate: None,
+            aggregate_rate: Some(rate),
             debounce: DEBOUNCE,
             debounce_max: DEBOUNCE_MAX,
         }
@@ -987,7 +987,7 @@ impl Limits {
                 min_gap: rate.min_gap(),
                 ..GROUP_BUCKET
             }),
-            forum_rate: Some(rate),
+            aggregate_rate: Some(rate),
             debounce: DEBOUNCE,
             debounce_max: DEBOUNCE_MAX,
         }
@@ -1008,7 +1008,7 @@ impl From<BucketConfig> for Limits {
             messages,
             edits: None,
             group: None,
-            forum_rate: None,
+            aggregate_rate: None,
             debounce: Duration::ZERO,
             debounce_max: Duration::ZERO,
         }
@@ -1217,6 +1217,68 @@ impl Priority {
 struct Counts {
     total: usize,
     chats: HashMap<Option<Chat>, usize>,
+    // Pending deliveries, not permits: includes pre-offer waiters, merged
+    // replies and laid-out parts. No extra entry for a retry of the same job.
+    backlog: HashMap<Option<Chat>, usize>,
+}
+
+pub(super) struct Backlog {
+    capacity: Arc<Capacity>,
+    chat: Option<Chat>,
+}
+
+impl Backlog {
+    fn new(capacity: &Arc<Capacity>, chat: Option<Chat>) -> Self {
+        let mut used = capacity.used.lock().unwrap_or_else(PoisonError::into_inner);
+        *used.backlog.entry(chat).or_default() += 1;
+        Self {
+            capacity: capacity.clone(),
+            chat,
+        }
+    }
+
+    fn depth(&self) -> usize {
+        self.capacity.depth(self.chat)
+    }
+}
+
+impl Drop for Backlog {
+    fn drop(&mut self) {
+        let mut used = self
+            .capacity
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let n = used.backlog.get_mut(&self.chat).expect("owned delivery");
+        *n -= 1;
+        if *n == 0 {
+            used.backlog.remove(&self.chat);
+        }
+    }
+}
+
+impl Capacity {
+    fn depth(&self, chat: Option<Chat>) -> usize {
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .backlog
+            .get(&chat)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+tokio::task_local! {
+    // Same lifetime as ATTEMPT_FENCE. Sample again after fsync and when
+    // a response arrives: more jobs may have arrived during either await.
+    static CURRENT_BACKLOG: Arc<Capacity>;
+}
+
+pub(super) fn current_depth(chat: Option<Chat>) -> Option<usize> {
+    CURRENT_BACKLOG
+        .try_with(|capacity| capacity.depth(chat))
+        .ok()
 }
 
 #[derive(Debug, Default)]
@@ -1228,6 +1290,7 @@ struct Capacity {
 
 pub(super) struct Permit {
     pub(super) ticket: Option<Ticket>,
+    pub(super) pending: Option<Backlog>,
     capacity: Arc<Capacity>,
     chat: Option<Chat>,
 }
@@ -1304,6 +1367,7 @@ impl Fence {
 
 struct Reply {
     tx: oneshot::Sender<Delivery>,
+    backlog: Backlog,
     _permit: Arc<Permit>,
     fence: Fence,
 }
@@ -1495,6 +1559,10 @@ impl Outbox {
         self.capacity.freed.send_replace(());
     }
 
+    pub(super) fn waiting(&self, chat: Option<Chat>) -> Backlog {
+        Backlog::new(&self.capacity, chat)
+    }
+
     pub(super) fn try_reserve(&self, chat: Option<Chat>) -> Option<Permit> {
         let mut used = self
             .capacity
@@ -1510,6 +1578,7 @@ impl Outbox {
         used.total += 1;
         *used.chats.entry(chat).or_default() += 1;
         Some(Permit {
+            pending: None,
             ticket: self.ticket.clone(),
             capacity: self.capacity.clone(),
             chat,
@@ -1519,7 +1588,7 @@ impl Outbox {
     /// Commit an already reserved offer, without waiting or cloning its body.
     pub(super) fn offer(
         &self,
-        permit: Permit,
+        mut permit: Permit,
         op: Op,
         priority: Priority,
         status: Option<LiveText>,
@@ -1535,6 +1604,10 @@ impl Outbox {
             queued_at: Instant::now(),
             reply: Reply {
                 tx,
+                backlog: permit
+                    .pending
+                    .take()
+                    .unwrap_or_else(|| self.waiting(permit.chat)),
                 _permit: Arc::new(permit),
                 fence,
             },
@@ -1595,12 +1668,32 @@ impl Outbox {
         source: Class,
     ) -> oneshot::Receiver<Delivery> {
         let mut capacity = self.capacity_changes();
+        let pending = self.waiting(op.chat());
         loop {
-            if let Some(permit) = self.try_reserve(op.chat()) {
+            if let Some(mut permit) = self.try_reserve(op.chat()) {
+                permit.pending = Some(pending);
                 return self.offer(permit, op, priority, status, source, Fence::default());
             }
             let _ = capacity.changed().await;
         }
+    }
+}
+
+// One episode per continuously backlogged chat, not one per token. Its
+// end says nothing about a particular request's delivery or acceptance.
+struct Throttle {
+    chat: Chat,
+    bot: Label,
+    key: Label,
+    start: Instant,
+}
+
+impl Drop for Throttle {
+    fn drop(&mut self) {
+        info!(event = "local_throttle", phase = "end", class = self.chat.label(),
+            bot_key = %self.bot, scope_key = %self.key,
+            episode_ms = self.start.elapsed().as_millis() as u64,
+            "telegram local budget episode ended");
     }
 }
 
@@ -1616,8 +1709,8 @@ pub struct Scheduler<T> {
     /// Every request but a callback answer (TASK-068); `None`: unmetered.
     gate: Gate,
     group: Option<BucketConfig>,
-    forum_rate: Option<GroupRate>,
-    throttle_logged: bool,
+    aggregate_rate: Option<GroupRate>,
+    throttle: Option<Throttle>,
     debounce: Duration,
     debounce_max: Duration,
     deferred_until: Option<Instant>,
@@ -1675,8 +1768,8 @@ impl<T: Transport> Scheduler<T> {
             edit_bucket: limits.edits.map(|edits| Bucket::new(edits, now)),
             group: limits.group,
             gate,
-            forum_rate: limits.forum_rate,
-            throttle_logged: false,
+            aggregate_rate: limits.aggregate_rate,
+            throttle: None,
             debounce: limits.debounce,
             debounce_max: limits.debounce_max,
             deferred_until: None,
@@ -1915,7 +2008,7 @@ impl<T: Transport> Scheduler<T> {
         let pick = self.choose_ready(now, messages, edits);
         let Pick::Now(lane) = pick else {
             if matches!(pick, Pick::Idle) {
-                self.throttle_logged = false;
+                self.throttle = None;
             }
             return pick;
         };
@@ -1924,19 +2017,53 @@ impl<T: Transport> Scheduler<T> {
             Lane::Edit(i) => &self.edit[i],
             Lane::Topic => &self.topic[self.topic_index()],
         };
-        let ready = self.gate.ready(job.op.chat(), now);
+        let destination = job.op.chat();
+        if self
+            .throttle
+            .as_ref()
+            .is_some_and(|t| Some(t.chat) != destination)
+        {
+            self.throttle = None;
+        }
+        if job.reply.fence.cancelled() || job.status.as_ref().is_some_and(LiveText::cancelled) {
+            // Dispatch discards it without a request, so there is no local wait.
+            return pick;
+        }
+        let ready = self.gate.ready(destination, now);
+        if let Some(hold) = ready.hold {
+            self.throttle = None;
+            // A short Telegram pause can end before the local gap. Re-evaluate
+            // then so the remaining local wait isn't attributed to Telegram.
+            return Pick::At(match hold {
+                Hold::Telegram(end) => end,
+                _ => ready.at,
+            });
+        }
         if ready.at > now {
-            if !ready.paused
-                && !self.throttle_logged
-                && let Some(limit) = self.forum_rate
+            if self.throttle.is_none()
+                && let (Some(limit), Some(chat)) = (self.aggregate_rate, destination)
             {
+                let bot = self.gate.label(None);
+                let key = self.gate.label(destination);
+                let message = if chat.is_private() {
+                    "telegram private budget delaying requests"
+                } else {
+                    "telegram group budget delaying requests"
+                };
                 info!(
+                    event = "local_throttle", phase = "start", class = chat.label(),
+                    bot_key = %bot, scope_key = %key, queue_depth = job.reply.backlog.depth(),
                     limit_per_min = limit.0,
                     refill_per_min = ready.refill_per_min,
                     wait_ms = (ready.at - now).as_millis() as u64,
-                    "telegram group budget delaying requests"
+                    "{message}"
                 );
-                self.throttle_logged = true;
+                self.throttle = Some(Throttle {
+                    chat,
+                    bot,
+                    key,
+                    start: now,
+                });
             }
             return Pick::At(ready.at);
         }
@@ -2278,8 +2405,18 @@ impl<T: Transport> Scheduler<T> {
         if let Some(status) = &job.status {
             status.fill(&mut job.op);
         }
+        if self.throttle.is_some()
+            && self.message.is_empty()
+            && self.edit.is_empty()
+            && self.topic.is_empty()
+            && self.rx.is_empty()
+        {
+            // The last ready job can leave now. A slow HTTP response isn't
+            // local throttling (and may itself be the next Telegram 429).
+            self.throttle = None;
+        }
         let queue = Queue {
-            depth: 1 + self.rx.len() + self.message.len() + self.topic.len() + self.edit.len(),
+            depth: job.reply.backlog.depth(),
             source: job.source,
         };
         let started = Instant::now();
@@ -2304,6 +2441,7 @@ impl<T: Transport> Scheduler<T> {
                     },
                 }
             };
+            let request = CURRENT_BACKLOG.scope(job.reply.backlog.capacity.clone(), request);
             let request = ATTEMPT_FENCE.scope(job.reply.fence.clone(), request);
             tokio::pin!(request);
             loop {
@@ -2319,7 +2457,13 @@ impl<T: Transport> Scheduler<T> {
             }
             // Lost the interval after pick. No attempt, class token or
             // fairness turn was spent; let newer work compete at wakeup.
-            self.deferred_until = Some(at);
+            // Re-enter pick for a lost chat interval or concurrent pause so
+            // diagnostics see the actual reason. Only park here for a
+            // non-gate deferral (e.g. unavailable multipart reservation).
+            let now = Instant::now();
+            if self.gate.ready(job.op.chat(), now).at < at {
+                self.deferred_until = Some(at);
+            }
             self.lane_mut(lane).push_front(job);
             return;
         }
@@ -2413,8 +2557,8 @@ impl<T: Transport> Scheduler<T> {
             return;
         }
         match result {
-            Err(ApiError::RetryAfter(wait)) => {
-                warn!(?wait, "telegram flood control, outbound queue paused");
+            Err(ApiError::RetryAfter(_)) => {
+                self.throttle = None;
                 if let Some(newer) = self.edit.iter_mut().find(|q| q.replaces(&job)) {
                     if let (
                         Op::Edit { background, .. },
@@ -2528,6 +2672,7 @@ impl<T: Transport> Scheduler<T> {
                     queued_at: job.queued_at,
                     reply: Reply {
                         tx: oneshot::channel().0,
+                        backlog: Backlog::new(&job.reply.backlog.capacity, job.reply.backlog.chat),
                         _permit: job.reply._permit.clone(),
                         fence: job.reply.fence.clone(),
                     },
@@ -4460,7 +4605,7 @@ mod tests {
                 min_gap: Duration::ZERO,
                 ..GROUP_BUCKET
             }),
-            forum_rate: None,
+            aggregate_rate: None,
             ..Limits::default()
         };
         run_limited(fake, ops, limits).await
@@ -6263,6 +6408,41 @@ mod tests {
         assert_eq!(api.gate.count(Method::GetChat, Class::Group).0, 1);
         assert_eq!(api.gate.count(Method::SendMessage, Class::Group).0, 0);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn diagnostic_depth_counts_waiters_and_parts_not_retries_or_other_chats() {
+        #[derive(Default)]
+        struct Trace(Mutex<Vec<usize>>);
+        impl Transport for Trace {
+            async fn execute(&self, op: &Op) -> Delivery {
+                let mut trace = self.0.lock().unwrap();
+                trace.push(current_depth(op.chat()).unwrap());
+                if trace.len() == 1 {
+                    return Err(ApiError::RetryAfter(Duration::from_secs(12)));
+                }
+                Ok(Outcome::Sent(Message::default()))
+            }
+        }
+        let trace = Arc::new(Trace::default());
+        let (worker, queue) = Scheduler::new(trace.clone(), Limits::default());
+        let local = queue.waiting(Some(Chat::GROUP));
+        let other = queue.waiting(Some(private()));
+        let first = queue.submit(line(1, "a")).await;
+        let merged = queue.submit(line(1, "b")).await;
+        let parts = queue.submit(rich_send(None, &["p"], "q")).await;
+        assert_eq!(local.depth(), 4);
+        drop(queue);
+        worker.run().await;
+        assert!(matches!(first.await, Ok(Ok(Outcome::Sent(_)))));
+        assert!(matches!(merged.await, Ok(Ok(Outcome::Merged))));
+        parts.await.unwrap().unwrap();
+        assert_eq!(*trace.0.lock().unwrap(), [4, 4, 3, 2]);
+        assert_eq!(local.depth(), 1);
+        assert_eq!(other.depth(), 1);
+        let capacity = local.capacity.clone();
+        drop((local, other));
+        assert!(capacity.used.lock().unwrap().backlog.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

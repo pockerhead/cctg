@@ -4,7 +4,7 @@
 use super::*;
 use crate::hub::answers::pool::{Lane, Ticket};
 use crate::hub::handoff::weight;
-use crate::hub::scheduler::{Fence, Permit, QUEUE_CAPACITY};
+use crate::hub::scheduler::{Backlog, Fence, Permit, QUEUE_CAPACITY};
 
 // Even one stalled chat with a full message, mirror and reaction backlog
 // cannot take every credit. Reserve the last slots for interactive jobs.
@@ -34,6 +34,7 @@ pub(super) struct Dispatch {
 }
 
 struct Request {
+    pending: Backlog,
     ticket: Option<Ticket>,
     seq: u64,
     order: u64,
@@ -87,6 +88,7 @@ impl Dispatch {
         self.enqueue(
             op.place(),
             Request {
+                pending: self.outbox.waiting(op.chat()),
                 seq,
                 order,
                 work: Work::Content,
@@ -108,6 +110,7 @@ impl Dispatch {
         self.enqueue(
             place,
             Request {
+                pending: self.outbox.waiting(op.chat()),
                 seq,
                 order: seq,
                 work,
@@ -239,6 +242,7 @@ impl Slots {
 impl Request {
     fn offer(self, outbox: &Outbox, mut permit: Permit, done: mpsc::UnboundedSender<Done>) {
         permit.ticket = self.ticket;
+        permit.pending = Some(self.pending);
         let status = match &self.work {
             Work::Status {
                 job:

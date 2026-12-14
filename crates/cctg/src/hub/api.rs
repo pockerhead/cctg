@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::chat::{Chat, Place};
 use super::config::{BotToken, FloodScope, ProxyUrl};
-use super::flood::{Attempt, BotKey, Gate, Method, Queue};
+use super::flood::{Attempt, BotKey, Gate, Method, Queue, WaitSource};
 use super::scheduler::Limits;
 
 pub const TELEGRAM_API: &str = "https://api.telegram.org";
@@ -32,19 +32,31 @@ const POLL_GRACE: Duration = Duration::from_secs(15);
 const FALLBACK_RETRY_AFTER: Duration = Duration::from_secs(5);
 const MIN_RETRY_AFTER: Duration = Duration::from_secs(1);
 
-#[derive(Debug, thiserror::Error)]
+// Keep typed fields for fallback decisions, but never render untrusted
+// descriptions, serde values or HTTP sources, even through anyhow chains.
+#[derive(thiserror::Error)]
 pub enum ApiError {
-    #[error("telegram request failed: {0}")]
-    Http(#[source] reqwest::Error),
+    #[error("telegram request failed")]
+    Http(reqwest::Error),
     #[error("telegram flood control: retry after {0:?}")]
     RetryAfter(Duration),
     /// No request started. Reconsider the job at this monotonic deadline.
     #[error("telegram request deferred before dispatch")]
     Deferred(tokio::time::Instant),
-    #[error("telegram error {code}: {description}")]
+    #[error("telegram error {status}", status = safe_status(*.code))]
     Telegram { code: i64, description: String },
-    #[error("unexpected telegram response: {0}")]
-    Decode(#[source] serde_json::Error),
+    #[error("unexpected telegram response")]
+    Decode(serde_json::Error),
+}
+
+fn safe_status(code: i64) -> i64 {
+    if (100..=599).contains(&code) { code } else { 0 }
+}
+
+impl fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 impl ApiError {
@@ -571,8 +583,9 @@ impl BotApi {
         chat: Option<Chat>,
         request: reqwest::RequestBuilder,
     ) -> Result<T, ApiError> {
-        let (attempt, response) = self.start(method, chat, request).await?;
-        self.committed(attempt, decode(response).await).await
+        let (mut attempt, response) = self.start(method, chat, request).await?;
+        let result = decode(response, &mut attempt.wait_source).await;
+        self.committed(attempt, result).await
     }
 
     /// The Bot API `chat_id` of `chat`; only request bodies carry it.
@@ -858,7 +871,7 @@ impl BotApi {
                 file_path.trim_start_matches('/')
             ))
             .timeout(DOCUMENT_TIMEOUT);
-        let (attempt, mut response) = self.start(Method::Download, None, request).await?;
+        let (mut attempt, mut response) = self.start(Method::Download, None, request).await?;
         let status = response.status();
         if !status.is_success() {
             // Bound even an error page returned by the file server.
@@ -870,8 +883,13 @@ impl BotApi {
                 }
                 body.extend_from_slice(&piece);
             }
-            let error = match parse_envelope::<IgnoredAny>(status.as_u16(), &body) {
-                Err(ApiError::RetryAfter(wait)) => ApiError::RetryAfter(wait.max(header)),
+            let error = match response_result::<IgnoredAny>(
+                status.as_u16(),
+                &body,
+                header,
+                &mut attempt.wait_source,
+            ) {
+                Err(error @ ApiError::RetryAfter(_)) => error,
                 _ => ApiError::Telegram {
                     code: i64::from(status.as_u16()),
                     description: "file download failed".to_owned(),
@@ -1053,23 +1071,47 @@ fn retry_header(response: &reqwest::Response) -> Duration {
         .unwrap_or_default()
 }
 
-async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, ApiError> {
+async fn decode<T: DeserializeOwned>(
+    response: reqwest::Response,
+    source: &mut WaitSource,
+) -> Result<T, ApiError> {
     let status = response.status().as_u16();
     let header = retry_header(&response);
     let bytes = match response.bytes().await {
         Ok(body) => body,
-        Err(_) if status == 429 => {
-            return Err(ApiError::RetryAfter(header.max(FALLBACK_RETRY_AFTER)));
-        }
+        Err(_) if status == 429 => return response_result(status, &[], header, source),
         Err(error) => return Err(ApiError::http(error)),
     };
-    match parse_envelope(status, &bytes) {
-        Err(ApiError::RetryAfter(wait)) => Err(ApiError::RetryAfter(wait.max(header))),
+    response_result(status, &bytes, header, source)
+}
+
+fn response_result<T: DeserializeOwned>(
+    status: u16,
+    body: &[u8],
+    header: Duration,
+    source: &mut WaitSource,
+) -> Result<T, ApiError> {
+    *source = WaitSource::Fallback;
+    match parse_body(status, body, source) {
+        Err(ApiError::RetryAfter(wait)) if header > wait => {
+            *source = WaitSource::Header;
+            Err(ApiError::RetryAfter(header))
+        }
         other => other,
     }
 }
 
-fn retry_hint(body: &[u8]) -> Option<Duration> {
+fn parameter_wait(seconds: u64, source: &mut WaitSource) -> Duration {
+    let wait = Duration::from_secs(seconds);
+    *source = if wait < MIN_RETRY_AFTER {
+        WaitSource::Minimum
+    } else {
+        WaitSource::Parameters
+    };
+    wait.max(MIN_RETRY_AFTER)
+}
+
+fn retry_hint(body: &[u8], source: &mut WaitSource) -> Option<Duration> {
     #[derive(Deserialize)]
     struct Hint {
         error_code: Option<Value>,
@@ -1078,9 +1120,10 @@ fn retry_hint(body: &[u8]) -> Option<Duration> {
     let hint = serde_json::from_slice::<Hint>(body).ok()?;
     if let Some(seconds) = hint.parameters.as_ref().and_then(|p| p.get("retry_after")) {
         if let Some(n) = seconds.as_u64() {
-            return Some(Duration::from_secs(n).max(MIN_RETRY_AFTER));
+            return Some(parameter_wait(n, source));
         }
         if seconds.as_f64().is_some_and(|n| n >= u64::MAX as f64) {
+            *source = WaitSource::Parameters;
             return Some(Duration::MAX);
         }
     }
@@ -1088,13 +1131,22 @@ fn retry_hint(body: &[u8]) -> Option<Duration> {
 }
 
 /// Maps a Bot API response body to a result. Pure, so it is unit-tested.
+#[cfg(test)]
 fn parse_envelope<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, ApiError> {
+    response_result(status, body, Duration::ZERO, &mut WaitSource::Fallback)
+}
+
+fn parse_body<T: DeserializeOwned>(
+    status: u16,
+    body: &[u8],
+    source: &mut WaitSource,
+) -> Result<T, ApiError> {
     let envelope: Envelope<T> = match serde_json::from_slice(body) {
         Ok(envelope) => envelope,
         // An invalid result/description or an overflowing JSON integer must
         // not erase an independent flood hint. Never pass the body on.
         Err(error) => {
-            if let Some(wait) = retry_hint(body) {
+            if let Some(wait) = retry_hint(body, source) {
                 return Err(ApiError::RetryAfter(wait));
             }
             if status == 429 {
@@ -1115,9 +1167,8 @@ fn parse_envelope<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Ap
     let retry_after = envelope.parameters.and_then(|p| p.retry_after);
     if status == 429 || code == 429 || retry_after.is_some() {
         let wait = retry_after
-            .map(Duration::from_secs)
-            .unwrap_or(FALLBACK_RETRY_AFTER)
-            .max(MIN_RETRY_AFTER);
+            .map(|seconds| parameter_wait(seconds, source))
+            .unwrap_or(FALLBACK_RETRY_AFTER);
         return Err(ApiError::RetryAfter(wait));
     }
     if envelope.ok {
