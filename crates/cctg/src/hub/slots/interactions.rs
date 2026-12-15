@@ -165,7 +165,6 @@ impl Slots {
             }
         }
         let now = Instant::now();
-        let blocked = self.draining_places(now);
         let ready: Vec<_> = self
             .copies(asked)
             .iter()
@@ -176,7 +175,9 @@ impl Slots {
             if !self.current_copy(asked, place) {
                 continue;
             }
-            if blocked.contains(&place) && self.pending_at(slot, place) {
+            // The drain can expire after topic_work_except skipped the separator.
+            // A busy view may still be editing the topic, not sending the separator.
+            if self.pending_at(slot, place) {
                 self.mark_waiting(slot, place, now);
                 continue;
             }
