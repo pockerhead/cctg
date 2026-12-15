@@ -196,6 +196,7 @@ async fn slot_logs_warn_once_and_carry_no_private_text() {
         .send(post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: None,
+            background: None,
         }))
         .await
         .expect("hook");

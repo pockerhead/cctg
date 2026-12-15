@@ -462,6 +462,7 @@ use super::updates::{
     MemberUpdate, Origin,
 };
 use super::voice::{self, Hear, Heard};
+use crate::background;
 use crate::channel::is_request_id;
 use crate::files;
 use crate::fleet::{InteractionKey, Via};
@@ -2582,6 +2583,9 @@ pub struct Slots {
     /// yet: agent id -> (session, when the entry stops counting). See
     /// [`Slots::agents_running`] (TASK-047).
     started_agents: HashMap<String, (String, Instant)>,
+    /// Active background tasks of live top-level sessions, from structured
+    /// hook updates and snapshots ([`background`]); shown in the status.
+    background: HashMap<String, background::Tasks>,
     /// `Agent` calls per session transcript, read incrementally.
     indexes: HashMap<String, AgentIndex>,
     /// Sessions whose transcript is being read for `Agent` calls.
@@ -2917,6 +2921,7 @@ impl Slots {
             question_hooks: HashMap::new(),
             candidates: Candidates::default(),
             started_agents: HashMap::new(),
+            background: HashMap::new(),
             indexes: HashMap::new(),
             indexing: HashSet::new(),
             reports: Reports::default(),
@@ -3498,6 +3503,14 @@ impl Slots {
         let deadline = self
             .compaction_deadlines(now)
             .into_iter()
+            .filter(|at| *at > now)
+            .fold(deadline, Instant::min);
+        // The elapsed seconds of active background tasks change at their
+        // next whole second; status edits stay paced by `status_every`.
+        let deadline = self
+            .background
+            .values()
+            .filter_map(|tasks| tasks.next_change(now))
             .filter(|at| *at > now)
             .fold(deadline, Instant::min);
         let deadline = self
@@ -4120,6 +4133,7 @@ impl Slots {
         if let HookEvent::Stop {
             last_assistant_message: Some(answer),
             prompt_id,
+            ..
         } = &post.event
         {
             // Kept in the registry, so a restart before the run ends keeps it.
@@ -4136,6 +4150,7 @@ impl Slots {
                 agent_type,
                 agent_transcript_path,
                 last_assistant_message,
+                ..
             } => {
                 let stop = Stopped {
                     agent_type: agent_type.clone(),
@@ -4161,6 +4176,11 @@ impl Slots {
             _ => {}
         }
         self.track_activity(session, &post.event);
+        self.track_background(
+            session,
+            &post.event,
+            post.at_ms.unwrap_or_else(crate::wire::wall_ms),
+        );
         self.unread
             .hook(session, &post.event, self.options.hold_answer);
         self.track_agents(session, &post.event);
@@ -4173,6 +4193,8 @@ impl Slots {
             .retain(|session, _| registry.is_live_top_level(session));
         self.started_agents
             .retain(|_, (session, _)| registry.is_live_top_level(session));
+        self.background
+            .retain(|session, _| registry.is_live_top_level(session));
         self.unseen
             .retain(|session, _| registry.is_live_top_level(session));
         self.channel_off_told
@@ -4384,7 +4406,7 @@ impl Slots {
             HookEvent::UserPromptSubmit { .. } => activity.prompt(),
             HookEvent::Stop { .. } => activity.stop(),
             HookEvent::ToolStart { tool_use_id, line } => activity.tool_start(tool_use_id, line),
-            HookEvent::ToolEnd { tool_use_id } => activity.tool_end(tool_use_id),
+            HookEvent::ToolEnd { tool_use_id, .. } => activity.tool_end(tool_use_id),
             // The numbers live in the registry (`SessionEntry::metrics`).
             _ => return,
         }
@@ -4399,6 +4421,84 @@ impl Slots {
             self.prompts.quiet_settled(session, Instant::now(), settle);
             self.sync_waiting(session);
         }
+    }
+
+    /// Background tasks of a live top-level session: structured updates of
+    /// tool calls and the snapshots `Stop`/`SubagentStop` carry. Events of
+    /// nested, unknown or ended sessions are not kept.
+    fn track_background(&mut self, session: &str, event: &HookEvent, at_ms: u64) {
+        if !self.registry.is_live_top_level(session) {
+            return;
+        }
+        let now = Instant::now();
+        match event {
+            HookEvent::ToolEnd {
+                background: Some(update),
+                ..
+            } => self
+                .background
+                .entry(session.to_owned())
+                .or_default()
+                .update(update, at_ms, now),
+            HookEvent::Stop {
+                background: Some(report),
+                ..
+            } => self
+                .background
+                .entry(session.to_owned())
+                .or_default()
+                .snapshot(&report.tasks, at_ms, now, None),
+            HookEvent::SubagentStop {
+                agent_id,
+                background,
+                ..
+            } => {
+                let tasks = self.background.entry(session.to_owned()).or_default();
+                if let Some(report) = background {
+                    tasks.snapshot(&report.tasks, at_ms, now, Some(agent_id));
+                }
+                tasks.end(agent_id, at_ms);
+            }
+            HookEvent::SubagentStart {
+                agent_id,
+                agent_type,
+            } if !agent_type.trim().is_empty() => {
+                self.background
+                    .entry(session.to_owned())
+                    .or_default()
+                    .agent_start(agent_id, agent_type, at_ms, now);
+            }
+            _ => {}
+        }
+    }
+
+    /// The status view of the session's active background tasks; a subagent
+    /// the hooks gave no description shows the `Agent` call's description
+    /// once the transcript index has it.
+    fn background_views(&self, session: &str, now: Instant) -> Vec<background::TaskView> {
+        let Some(tasks) = self.background.get(session) else {
+            return Vec::new();
+        };
+        tasks
+            .active()
+            .iter()
+            .map(|task| {
+                if task.kind() == crate::wire::BackgroundKind::Agent
+                    && task.description().is_none()
+                    && let Some(call) = self
+                        .indexes
+                        .get(session)
+                        .and_then(|index| index.call(task.id()))
+                {
+                    return task.view_with(
+                        now,
+                        call.description.as_deref(),
+                        call.subagent_type.as_deref(),
+                    );
+                }
+                task.view(now)
+            })
+            .collect()
     }
 
     /// Typed subagents a live top-level session started and did not stop
@@ -13036,7 +13136,12 @@ impl Slots {
             update,
             share: self.share_button(slot, now),
         };
-        status::render(&phase, metrics, buttons)
+        let tasks = if ended {
+            Vec::new()
+        } else {
+            self.background_views(session, now)
+        };
+        status::render_with_tasks(&phase, metrics, buttons, &tasks)
     }
 
     /// The share button of `slot`'s status message (TASK-064): only in its
@@ -20167,6 +20272,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: answer.map(str::to_owned),
+                background: None,
             },
         )
     }
@@ -22291,6 +22397,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ))
         .await;
@@ -23684,6 +23791,7 @@ again"
                 agent_type: "Explore".into(),
                 agent_transcript_path: None,
                 last_assistant_message: None,
+                background: None,
             },
         ))
         .await;
@@ -23768,6 +23876,7 @@ again"
                 agent_type: kind.into(),
                 agent_transcript_path: Some(path.to_string_lossy().into_owned()),
                 last_assistant_message: Some(last.into()),
+                background: None,
             },
         )
     }
@@ -25703,6 +25812,7 @@ again"
                 HookEvent::Stop {
                     prompt_id: None,
                     last_assistant_message: None,
+                    background: None,
                 },
             )
         };
@@ -25745,6 +25855,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ))
         .await;
@@ -25774,6 +25885,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ))
         .await;
@@ -25807,6 +25919,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ] {
             rig.hook(hook(A, event)).await;
@@ -28352,6 +28465,7 @@ again"
             A,
             HookEvent::ToolEnd {
                 tool_use_id: "t1".into(),
+                background: None,
             },
         ));
         assert!(slots.waiting(A));
@@ -28674,6 +28788,7 @@ again"
                     let _ = hooks.send(tool_start(&session, step)).await;
                     let end = HookEvent::ToolEnd {
                         tool_use_id: format!("t{}", step - 1),
+                        background: None,
                     };
                     let _ = hooks.send(hook(&session, end)).await;
                 }
@@ -28923,6 +29038,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: Some("Готово".into()),
+                background: None,
             },
         ))
         .await;
@@ -29223,6 +29339,7 @@ again"
                             HookEvent::Stop {
                                 prompt_id: None,
                                 last_assistant_message: Some(format!("ответ {n}-{step}")),
+                                background: None,
                             },
                         ))
                         .await;
@@ -29733,6 +29850,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ));
         slots.pump();
@@ -29902,6 +30020,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ));
         slots.pump();
@@ -29944,6 +30063,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ));
         slots.pump();
@@ -40004,6 +40124,7 @@ again"
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ));
         slots.pump();
@@ -48339,6 +48460,7 @@ again"
             A,
             HookEvent::ToolEnd {
                 tool_use_id: "t1".into(),
+                background: None,
             },
         ))
         .await;
@@ -48411,6 +48533,7 @@ again"
                 A,
                 HookEvent::ToolEnd {
                     tool_use_id: format!("t{step}"),
+                    background: None,
                 },
             ))
             .await;
@@ -49450,6 +49573,7 @@ again"
                 HookEvent::Stop {
                     prompt_id: Some(prompt.into()),
                     last_assistant_message: Some(answer.into()),
+                    background: None,
                 },
             ));
         }

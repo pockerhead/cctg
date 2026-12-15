@@ -27,8 +27,9 @@ use cctg::hub::status;
 use cctg::hub::updates::{CallbackInput, Inbound};
 use cctg::hub::{console, stream};
 use cctg::wire::{
-    self, AgentMsg, CommandOutcome, ConsoleKey, HookEvent, HookPost, HubMsg, PermissionRequest,
-    Register, SecondWindow, Secret,
+    self, AgentMsg, BackgroundKind, BackgroundReport, BackgroundTask, BackgroundUpdate,
+    CommandOutcome, ConsoleKey, HookEvent, HookPost, HubMsg, PermissionRequest, Register,
+    SecondWindow, Secret,
 };
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
@@ -378,6 +379,23 @@ impl Hub {
             String::new(),
             event,
         );
+        self.post(post).await;
+    }
+
+    /// Sends one hook event with the hook process's wall clock set to `at_ms`.
+    async fn hook_at(&self, session: &str, event: HookEvent, at_ms: u64) {
+        let mut post = HookPost::new(
+            HOST.into(),
+            session.into(),
+            CWD.into(),
+            String::new(),
+            event,
+        );
+        post.at_ms = Some(at_ms);
+        self.post(post).await;
+    }
+
+    async fn post(&self, post: HookPost) {
         let secret = Secret::parse(SECRET).unwrap();
         hook::post(
             &cctg::tls::HubAddr::plain(self.hook_addr.as_str()),
@@ -629,6 +647,48 @@ fn tool(id: &str, line: &str) -> HookEvent {
     }
 }
 
+fn bg(id: &str, kind: BackgroundKind, description: &str) -> BackgroundTask {
+    BackgroundTask {
+        id: id.into(),
+        kind,
+        description: Some(description.into()),
+        agent_type: None,
+    }
+}
+
+fn bg_agent(id: &str, agent_type: &str, description: &str) -> BackgroundTask {
+    BackgroundTask {
+        id: id.into(),
+        kind: BackgroundKind::Agent,
+        description: Some(description.into()),
+        agent_type: Some(agent_type.into()),
+    }
+}
+
+fn bg_start(id: &str, kind: BackgroundKind, description: &str) -> HookEvent {
+    HookEvent::ToolEnd {
+        tool_use_id: format!("call-{id}"),
+        background: Some(BackgroundUpdate::Start {
+            task: bg(id, kind, description),
+        }),
+    }
+}
+
+fn bg_end(id: &str) -> HookEvent {
+    HookEvent::ToolEnd {
+        tool_use_id: format!("stop-{id}"),
+        background: Some(BackgroundUpdate::End { task_id: id.into() }),
+    }
+}
+
+fn bg_snapshot(tasks: Vec<BackgroundTask>) -> HookEvent {
+    HookEvent::Stop {
+        prompt_id: None,
+        last_assistant_message: None,
+        background: Some(BackgroundReport { tasks }),
+    }
+}
+
 // ---------------------------------------------------------------- tests
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -728,6 +788,7 @@ async fn the_status_message_follows_the_session_and_its_button_writes_esc() {
         HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: None,
+            background: None,
         },
     )
     .await;
@@ -1158,6 +1219,7 @@ async fn edits_are_paced_and_a_deleted_status_message_comes_back() {
             A,
             HookEvent::ToolEnd {
                 tool_use_id: format!("t{index}"),
+                background: None,
             },
         )
         .await;
@@ -1188,6 +1250,7 @@ async fn edits_are_paced_and_a_deleted_status_message_comes_back() {
         A,
         HookEvent::ToolEnd {
             tool_use_id: "last".into(),
+            background: None,
         },
     )
     .await;
@@ -1727,4 +1790,351 @@ async fn a_stop_the_hub_took_but_answered_late_shows_once() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(answer_sends(&hub.fake.ops(), 100), 1);
     assert_eq!(relay.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_tasks_show_update_and_disappear_in_the_status() {
+    let hub = start_hub("background", Duration::from_millis(50)).await;
+    hub.start(A, 10).await;
+    let _agent = Agent::connect(&hub, A, 10).await;
+    hub.status_message(100).await;
+    hub.shows("idle", 100, shown("💤 Ждёт вас", &[])).await;
+
+    // A background shell; its repeated start changes nothing.
+    hub.hook(
+        A,
+        bg_start("s1", BackgroundKind::Shell, "cargo test --workspace"),
+    )
+    .await;
+    hub.hook(
+        A,
+        bg_start("s1", BackgroundKind::Shell, "cargo test --workspace"),
+    )
+    .await;
+    hub.until("shell shown", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| {
+            text.contains("🖥 Shell · 1") && text.contains("└ cargo test --workspace · ")
+        })
+    })
+    .await;
+
+    // A monitor and a subagent with its description from the Agent call.
+    hub.hook(
+        A,
+        bg_start("m1", BackgroundKind::Monitor, "Watching CI pipeline"),
+    )
+    .await;
+    hub.hook(
+        A,
+        HookEvent::SubagentStart {
+            agent_id: "a1".into(),
+            agent_type: "Explore".into(),
+        },
+    )
+    .await;
+    hub.hook(
+        A,
+        HookEvent::ToolEnd {
+            tool_use_id: "call-a1".into(),
+            background: Some(BackgroundUpdate::Agent {
+                agent_id: "a1".into(),
+                agent_type: Some("Explore".into()),
+                description: Some("исследование архитектуры".into()),
+                background: false,
+            }),
+        },
+    )
+    .await;
+    hub.until("all three kinds shown", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| {
+            text.contains("🖥 Shell · 1")
+                && text.contains("👁 Monitor · 1")
+                && text.contains("🤖 Agents · 1")
+                && text.contains("Watching CI pipeline · ")
+                && text.contains("Explore: исследование архитектуры · ")
+        })
+    })
+    .await;
+    let ops = hub.fake.ops();
+    assert_eq!(
+        status_sends(&ops).len(),
+        1,
+        "only the status message is edited"
+    );
+    assert_status_last(&ops, 100);
+
+    // TaskStop ends the shell at once; the other sections stay.
+    hub.hook(A, bg_end("s1")).await;
+    hub.until("shell gone", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| {
+            !text.contains("Shell") && text.contains("Monitor · 1") && text.contains("Agents · 1")
+        })
+    })
+    .await;
+
+    // The Stop snapshot lists only what still runs: the monitor ends, the
+    // listed agent stays.
+    hub.hook(
+        A,
+        bg_snapshot(vec![bg_agent("a1", "Explore", "исследование архитектуры")]),
+    )
+    .await;
+    hub.until("monitor gone, agent listed", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| {
+            !text.contains("Monitor")
+                && text.contains("🤖 Agents · 1")
+                && text.contains("Explore: исследование архитектуры · ")
+        })
+    })
+    .await;
+
+    // A later empty snapshot ends the rest; the status is exactly as before.
+    hub.hook(A, bg_snapshot(Vec::new())).await;
+    hub.shows("back to the plain status", 100, shown("💤 Ждёт вас", &[]))
+        .await;
+    assert_eq!(status_sends(&hub.fake.ops()).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_tasks_stay_in_their_own_session_and_topic() {
+    let hub = start_hub("background-isolation", Duration::from_millis(50)).await;
+    hub.start(A, 10).await;
+    let _agent_a = Agent::connect(&hub, A, 10).await;
+    hub.status_message(100).await;
+    hub.start(B, 11).await;
+    let _agent_b = Agent::connect(&hub, B, 11).await;
+    hub.status_message(101).await;
+
+    // Same task id in both sessions: each keeps its own.
+    hub.hook(A, bg_start("same", BackgroundKind::Shell, "A shell"))
+        .await;
+    hub.hook(B, bg_start("same", BackgroundKind::Monitor, "B monitor"))
+        .await;
+    hub.until("A sees only its task", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| {
+            text.contains("Shell · 1") && text.contains("A shell") && !text.contains("B monitor")
+        })
+    })
+    .await;
+    hub.until("B sees only its task", |ops| {
+        current_status(ops, 101).is_some_and(|(_, (text, _))| {
+            text.contains("Monitor · 1") && text.contains("B monitor") && !text.contains("A shell")
+        })
+    })
+    .await;
+
+    hub.hook(A, bg_end("same")).await;
+    hub.shows("A back to idle", 100, shown("💤 Ждёт вас", &[]))
+        .await;
+    // B is untouched by A's end and by A's session ending.
+    hub.end(A, 10).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let ops = hub.fake.ops();
+    assert!(
+        current_status(&ops, 101).is_some_and(
+            |(_, (text, _))| text.contains("B monitor") && text.contains("Monitor · 1")
+        ),
+        "B still shows its task: {:#?}",
+        current_status(&ops, 101)
+    );
+    hub.hook(B, bg_snapshot(Vec::new())).await;
+    hub.shows("B back to idle", 101, shown("💤 Ждёт вас", &[]))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reordered_and_duplicate_background_events_keep_the_right_tasks() {
+    let hub = start_hub("background-order", Duration::from_millis(50)).await;
+    hub.start(A, 10).await;
+    let _agent = Agent::connect(&hub, A, 10).await;
+    hub.status_message(100).await;
+
+    hub.hook_at(A, bg_start("s1", BackgroundKind::Shell, "one"), 200)
+        .await;
+    // An end older than its start is ignored; the next event flushes the status.
+    hub.hook_at(A, bg_end("s1"), 100).await;
+    hub.hook_at(A, bg_start("m1", BackgroundKind::Monitor, "watch"), 210)
+        .await;
+    hub.until("stale end ignored", |ops| {
+        current_status(ops, 100)
+            .is_some_and(|(_, (text, _))| text.contains("one") && text.contains("watch"))
+    })
+    .await;
+
+    // A real end and then a late start older than it: the task stays gone.
+    hub.hook_at(A, bg_end("s1"), 300).await;
+    hub.hook_at(A, bg_start("s1", BackgroundKind::Shell, "one"), 250)
+        .await;
+    hub.until("newer end wins", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| !text.contains("one"))
+    })
+    .await;
+
+    // A newer snapshot wins over an older one that arrives late.
+    hub.hook_at(A, bg_start("s2", BackgroundKind::Shell, "two"), 400)
+        .await;
+    hub.hook_at(A, bg_snapshot(Vec::new()), 500).await;
+    hub.hook_at(
+        A,
+        bg_snapshot(vec![bg("s2", BackgroundKind::Shell, "two")]),
+        450,
+    )
+    .await;
+    hub.until("stale snapshot ignored", |ops| {
+        current_status(ops, 100)
+            .is_some_and(|(_, (text, _))| !text.contains("two") && !text.contains("Shell"))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elapsed_time_ticks_in_the_same_status_message() {
+    let hub = start_hub("background-elapsed", Duration::from_millis(100)).await;
+    hub.start(A, 10).await;
+    let _agent = Agent::connect(&hub, A, 10).await;
+    hub.status_message(100).await;
+    hub.hook(A, bg_start("s1", BackgroundKind::Shell, "slow job"))
+        .await;
+    hub.until("elapsed ticks in the same message", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| text.contains("slow job · 1 с"))
+    })
+    .await;
+    let ops = hub.fake.ops();
+    assert_eq!(
+        status_sends(&ops).len(),
+        1,
+        "no new status message for the tick"
+    );
+    hub.hook(A, bg_snapshot(Vec::new())).await;
+    hub.shows("idle after the end", 100, shown("💤 Ждёт вас", &[]))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_background_labels_are_cut_and_overflow_fits_the_message() {
+    let hub = start_hub("background-overflow", Duration::from_millis(50)).await;
+    hub.start(A, 10).await;
+    let _agent = Agent::connect(&hub, A, 10).await;
+    hub.status_message(100).await;
+    for index in 0..60 {
+        let label = format!(
+            "task {index} with a long descriptive name {}",
+            "x".repeat(120)
+        );
+        hub.hook(
+            A,
+            bg_start(&format!("t{index}"), BackgroundKind::Shell, &label),
+        )
+        .await;
+    }
+    let ops = hub
+        .until("overflow shown", |ops| {
+            current_status(ops, 100).is_some_and(|(_, (text, _))| text.contains("… ещё"))
+        })
+        .await;
+    let (text, _) = current_status(&ops, 100).unwrap().1;
+    assert!(text.contains("🖥 Shell · 60"), "{text}");
+    assert!(
+        text.chars().count() <= 4096,
+        "{} chars",
+        text.chars().count()
+    );
+    assert!(text.encode_utf16().count() <= 4096);
+    assert!(text.lines().any(|line| line.contains('…')), "{text}");
+    assert_eq!(status_sends(&ops).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_stop_removes_the_agent_from_the_status() {
+    let hub = start_hub("background-agent-stop", Duration::from_millis(50)).await;
+    hub.start(A, 10).await;
+    hub.status_message(100).await;
+    hub.hook(
+        A,
+        HookEvent::SubagentStart {
+            agent_id: "a9".into(),
+            agent_type: "Explore".into(),
+        },
+    )
+    .await;
+    hub.hook(
+        A,
+        HookEvent::ToolEnd {
+            tool_use_id: "call-a9".into(),
+            background: Some(BackgroundUpdate::Agent {
+                agent_id: "a9".into(),
+                agent_type: Some("Explore".into()),
+                description: Some("research".into()),
+                background: true,
+            }),
+        },
+    )
+    .await;
+    hub.until("agent shown", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| {
+            text.contains("🤖 Agents · 1") && text.contains("Explore: research · ")
+        })
+    })
+    .await;
+    hub.hook(
+        A,
+        HookEvent::SubagentStop {
+            agent_id: "a9".into(),
+            agent_type: "Explore".into(),
+            agent_transcript_path: None,
+            last_assistant_message: None,
+            background: Some(BackgroundReport { tasks: Vec::new() }),
+        },
+    )
+    .await;
+    hub.until("agent gone", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| !text.contains("Agents"))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_hub_clears_tasks_and_the_next_snapshot_restores_them() {
+    let hub = start_hub("background-restart", Duration::from_millis(50)).await;
+    hub.start(A, 10).await;
+    let _agent = Agent::connect(&hub, A, 10).await;
+    let status = hub.status_message(100).await;
+    hub.hook(A, bg_start("s1", BackgroundKind::Shell, "cargo build"))
+        .await;
+    hub.until("task shown before the restart", |ops| {
+        current_status(ops, 100).is_some_and(|(_, (text, _))| text.contains("cargo build · "))
+    })
+    .await;
+
+    let hub = hub.restart(Duration::from_millis(50)).await;
+    // The new hub keeps no task from the old process's memory: the status
+    // returns to its plain form without sending a second message.
+    hub.until("tasks cleared after the restart", |ops| {
+        edits(ops, status)
+            .last()
+            .is_some_and(|(text, _)| text == "💤 Ждёт вас")
+    })
+    .await;
+    assert!(status_sends(&hub.fake.ops()).is_empty());
+
+    // A snapshot carries the running tasks to the new hub.
+    hub.hook(
+        A,
+        bg_snapshot(vec![bg("s1", BackgroundKind::Shell, "cargo build")]),
+    )
+    .await;
+    hub.until("snapshot restored the task", |ops| {
+        edits(ops, status).last().is_some_and(|(text, _)| {
+            text.contains("🖥 Shell · 1") && text.contains("cargo build · ")
+        })
+    })
+    .await;
+    hub.hook(A, bg_snapshot(Vec::new())).await;
+    hub.until("snapshot clear", |ops| {
+        edits(ops, status)
+            .last()
+            .is_some_and(|(text, _)| text == "💤 Ждёт вас")
+    })
+    .await;
+    assert!(status_sends(&hub.fake.ops()).is_empty());
 }

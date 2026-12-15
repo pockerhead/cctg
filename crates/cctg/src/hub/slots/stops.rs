@@ -186,6 +186,7 @@ impl Slots {
         let HookEvent::Stop {
             last_assistant_message: Some(text),
             prompt_id,
+            background,
         } = &mut post.event
         else {
             return;
@@ -208,6 +209,7 @@ impl Slots {
         post.event = HookEvent::Stop {
             prompt_id: prompt_id.take(),
             last_assistant_message: None,
+            background: background.take(),
         };
         let session_name = short(session).to_owned();
         let source = Source::Stop(Box::new(post), ack);

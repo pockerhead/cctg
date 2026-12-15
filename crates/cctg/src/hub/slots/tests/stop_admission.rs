@@ -145,6 +145,7 @@ fn answer() -> HookPost {
         HookEvent::Stop {
             last_assistant_message: Some("synthetic answer".into()),
             prompt_id: Some("turn".into()),
+            background: None,
         },
     )
 }

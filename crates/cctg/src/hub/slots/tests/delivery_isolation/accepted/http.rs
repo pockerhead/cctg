@@ -252,6 +252,7 @@ async fn exercise(blocked: Place, healthy: Place, flood: bool) {
         HookEvent::Stop {
             prompt_id: Some("turn".into()),
             last_assistant_message: Some(answer),
+            background: None,
         },
     );
     h.post(&post).await;

@@ -326,6 +326,7 @@ async fn message_logs_carry_no_text_and_no_user_id() {
         .send(post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some(answer_text.clone()),
+            background: None,
         }))
         .await
         .expect("hook");

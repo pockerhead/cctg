@@ -59,14 +59,16 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, warn};
 
+use crate::background::{MAX_ACTIVE as MAX_BACKGROUND_TASKS, clean_label, is_task_id};
 use crate::device::{self, DeviceConfig};
 use crate::proctree::{self, Lineage};
 use crate::spool;
 use crate::tls::HubAddr;
 use crate::wire::{
-    Answered, AskedOption, AskedQuestion, Behavior, HOOK_PATH, HookEvent, HookPost, MAX_OPTIONS,
-    MAX_QUESTIONS, PERMISSION_PATH, PING_PATH, PermissionAnswer, PermissionPost, QUESTION_PATH,
-    QUESTION_TOOL, QuestionAnswer, QuestionPost, Secret, VERSION,
+    Answered, AskedOption, AskedQuestion, BackgroundKind, BackgroundReport, BackgroundTask,
+    BackgroundUpdate, Behavior, HOOK_PATH, HookEvent, HookPost, MAX_OPTIONS, MAX_QUESTIONS,
+    PERMISSION_PATH, PING_PATH, PermissionAnswer, PermissionPost, QUESTION_PATH, QUESTION_TOOL,
+    QuestionAnswer, QuestionPost, Secret, VERSION,
 };
 
 /// Budget of the POST, connect included. `SessionEnd` hooks share 1.5 s in
@@ -774,12 +776,27 @@ struct Input {
     agent_transcript_path: Option<String>,
     tool_name: Option<String>,
     tool_input: Option<ToolInput>,
+    /// The running background tasks (`Stop`, `SubagentStop`).
+    background_tasks: Option<Vec<RawBackgroundTask>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ToolInput {
     message: Option<String>,
+}
+
+/// One entry of the `background_tasks` snapshot; `command`, `prompt` and
+/// output paths are never read.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawBackgroundTask {
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    status: Option<String>,
+    description: Option<String>,
+    agent_type: Option<String>,
 }
 
 /// The fields of a `PreToolUse` / `PostToolUse` / `PostToolUseFailure` input
@@ -794,7 +811,142 @@ struct ToolStatusInput {
     tool_name: String,
     tool_use_id: String,
     tool_input: Option<Value>,
+    tool_response: Option<Value>,
     agent_id: Option<String>,
+}
+
+/// The running tasks of a `Stop`/`SubagentStop` snapshot as safe wire data:
+/// only running ones with a plain id, without the stopping subagent itself,
+/// and never a command or prompt.
+fn background_report(
+    raw: Option<Vec<RawBackgroundTask>>,
+    stopping: Option<&str>,
+) -> Option<BackgroundReport> {
+    let raw = raw?;
+    let tasks = raw
+        .into_iter()
+        .filter_map(|task| {
+            if task.status.as_deref() != Some("running") {
+                return None;
+            }
+            let id = task.id.filter(|id| is_task_id(id))?;
+            if stopping == Some(id.as_str()) {
+                return None;
+            }
+            let kind = match task.kind.as_deref() {
+                Some("shell") => BackgroundKind::Shell,
+                Some("monitor") => BackgroundKind::Monitor,
+                Some("subagent") => BackgroundKind::Agent,
+                _ => return None,
+            };
+            let description = task.description.as_deref().and_then(clean_label);
+            let agent_type = if kind == BackgroundKind::Agent {
+                task.agent_type.as_deref().and_then(clean_label)
+            } else {
+                None
+            };
+            Some(BackgroundTask {
+                id,
+                kind,
+                description,
+                agent_type,
+            })
+        })
+        .take(MAX_BACKGROUND_TASKS)
+        .collect();
+    Some(BackgroundReport { tasks })
+}
+
+/// What a successful `PostToolUse` says about background work: a background
+/// shell/monitor/agent it launched, a task it stopped, or the subagent an
+/// `Agent` call names. The command and prompt stay in the hook.
+fn background_update(
+    tool_name: &str,
+    input: &Value,
+    response: Option<&Value>,
+) -> Option<BackgroundUpdate> {
+    let response = response?;
+    match tool_name {
+        "Bash" | "PowerShell" => {
+            let id = response
+                .get("backgroundTaskId")
+                .and_then(Value::as_str)
+                .filter(|id| is_task_id(id))?;
+            let description = input
+                .get("description")
+                .and_then(Value::as_str)
+                .and_then(clean_label)
+                .or_else(|| clean_label(tool_name));
+            Some(BackgroundUpdate::Start {
+                task: BackgroundTask {
+                    id: id.to_owned(),
+                    kind: BackgroundKind::Shell,
+                    description,
+                    agent_type: None,
+                },
+            })
+        }
+        "Monitor" => {
+            let id = response
+                .get("taskId")
+                .and_then(Value::as_str)
+                .filter(|id| is_task_id(id))?;
+            let description = input
+                .get("description")
+                .and_then(Value::as_str)
+                .and_then(clean_label)
+                .or_else(|| Some("Monitor".to_owned()));
+            Some(BackgroundUpdate::Start {
+                task: BackgroundTask {
+                    id: id.to_owned(),
+                    kind: BackgroundKind::Monitor,
+                    description,
+                    agent_type: None,
+                },
+            })
+        }
+        "TaskStop" | "KillShell" | "KillBash" => {
+            let id = response
+                .get("task_id")
+                .or_else(|| response.get("shell_id"))
+                .and_then(Value::as_str)
+                .or_else(|| input.get("task_id").and_then(Value::as_str))
+                .or_else(|| input.get("shell_id").and_then(Value::as_str))
+                .filter(|id| is_task_id(id))?;
+            Some(BackgroundUpdate::End {
+                task_id: id.to_owned(),
+            })
+        }
+        "Agent" => {
+            let agent_id = response
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_task_id(id))?;
+            let agent_type = input
+                .get("subagent_type")
+                .and_then(Value::as_str)
+                .and_then(clean_label);
+            let description = input
+                .get("description")
+                .and_then(Value::as_str)
+                .and_then(clean_label)
+                .or_else(|| {
+                    response
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .and_then(clean_label)
+                });
+            let background = response.get("isAsync").and_then(Value::as_bool) == Some(true)
+                || response.get("status").and_then(Value::as_str) == Some("async_launched");
+            Some(BackgroundUpdate::Agent {
+                agent_id: agent_id.to_owned(),
+                agent_type,
+                description,
+                background,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// `cctg hook ToolStatus`: the start or the end of a tool call of the main
@@ -815,19 +967,27 @@ fn build_tool_status(input: &[u8], probe: &Probe<'_>) -> Result<HookPost, Skip> 
     if input.tool_name == HANDBACK_TOOL {
         return Err(Skip("handback has its own hook"));
     }
+    let tool_use_id = cap_to(input.tool_use_id, MAX_TOOL_NAME);
+    let tool_input = input.tool_input.unwrap_or(Value::Null);
     let hook_event = match input.hook_event_name.as_deref() {
-        Some("PreToolUse") => {
-            let tool_input = input.tool_input.unwrap_or(Value::Null);
-            HookEvent::ToolStart {
-                line: cap_to(
-                    transcript::call_line(&input.tool_name, &tool_input),
-                    MAX_CALL_LINE,
-                ),
-                tool_use_id: cap_to(input.tool_use_id, MAX_TOOL_NAME),
-            }
-        }
-        Some("PostToolUse" | "PostToolUseFailure") => HookEvent::ToolEnd {
-            tool_use_id: cap_to(input.tool_use_id, MAX_TOOL_NAME),
+        Some("PreToolUse") => HookEvent::ToolStart {
+            line: cap_to(
+                transcript::call_line(&input.tool_name, &tool_input),
+                MAX_CALL_LINE,
+            ),
+            tool_use_id,
+        },
+        Some("PostToolUse") => HookEvent::ToolEnd {
+            tool_use_id,
+            background: background_update(
+                &input.tool_name,
+                &tool_input,
+                input.tool_response.as_ref(),
+            ),
+        },
+        Some("PostToolUseFailure") => HookEvent::ToolEnd {
+            tool_use_id,
+            background: None,
         },
         _ => return Err(Skip("input is for another hook event")),
     };
@@ -877,6 +1037,7 @@ pub fn build(event: &str, input: &[u8], probe: &Probe<'_>) -> Result<HookPost, S
         "Stop" => HookEvent::Stop {
             prompt_id: input.prompt_id,
             last_assistant_message: input.last_assistant_message.map(cap_text),
+            background: background_report(input.background_tasks, None),
         },
         "SubagentStart" => {
             // Start payloads observed in TASK-003 have no
@@ -899,11 +1060,13 @@ pub fn build(event: &str, input: &[u8], probe: &Probe<'_>) -> Result<HookPost, S
                 .agent_transcript_path
                 .filter(|path| !path.is_empty() && has_agent_files(path, probe.exists))
                 .ok_or(Skip("internal agent"))?;
+            let background = background_report(input.background_tasks, Some(&agent_id));
             HookEvent::SubagentStop {
                 agent_id,
                 agent_type,
                 agent_transcript_path: Some(agent_transcript_path),
                 last_assistant_message: input.last_assistant_message.map(cap_text),
+                background,
             }
         }
         "PreToolUse" | "PostToolUse" => {
@@ -1740,6 +1903,7 @@ mod tests {
             large.event = HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: Some("x".repeat(kib * 1024)),
+                background: None,
             };
             let result = post(&hub, &secret(), &large, Duration::from_secs(3)).await;
             assert_eq!(result, Ok(()), "{kib} KiB");
@@ -1816,9 +1980,11 @@ mod build_tests {
                     "cwd",
                     "transcript_path",
                     "event",
+                    "at_ms",
                     "client_version"
                 ])
             );
+            assert!(value["at_ms"].as_u64().is_some_and(|at| at > 0));
             assert_eq!(keys(&value["event"]), set(want), "{event}");
             let walks = u32::from(matches!(event, "SessionStart" | "SessionEnd"));
             assert_eq!(asked.get(), walks, "{event}: process tree asked");
@@ -1873,9 +2039,10 @@ mod build_tests {
             "Stop",
             &fixture("stop"),
             OWN,
-            &["type", "prompt_id", "last_assistant_message"],
+            &["type", "prompt_id", "last_assistant_message", "background"],
         );
         assert_eq!(v["event"]["last_assistant_message"], "Ok.");
+        assert_eq!(v["event"]["background"], serde_json::json!({ "tasks": [] }));
 
         let v = check(
             "SubagentStart",
@@ -1896,6 +2063,7 @@ mod build_tests {
                 "agent_type",
                 "agent_transcript_path",
                 "last_assistant_message",
+                "background",
             ],
         );
         assert!(
@@ -1911,6 +2079,8 @@ mod build_tests {
                 .contains("cctg")
         );
         assert!(!v.to_string().contains("background_tasks"));
+        // The snapshot's own agent is stopping: it is left out.
+        assert_eq!(v["event"]["background"], serde_json::json!({ "tasks": [] }));
 
         for (event, name) in [
             ("PreToolUse", "pre_tool_use_handback"),
@@ -2143,6 +2313,224 @@ mod build_tests {
         }
     }
 
+    fn tool_post(tool: &str, input: Value, response: Value) -> Value {
+        serde_json::json!({
+            "session_id": "s",
+            "cwd": "/w",
+            "transcript_path": "/t/s.jsonl",
+            "hook_event_name": "PostToolUse",
+            "tool_name": tool,
+            "tool_use_id": "toolu_01",
+            "tool_input": input,
+            "tool_response": response,
+        })
+    }
+
+    #[test]
+    fn background_launches_and_stops_are_carried_without_commands() {
+        with_probe(OWN, true, |probe, _| {
+            let bash = tool_post(
+                "Bash",
+                serde_json::json!({ "command": "curl -H 'Authorization: Bearer SECRET'", "description": "check api", "run_in_background": true }),
+                serde_json::json!({ "backgroundTaskId": "b1" }),
+            );
+            let post = build(TOOL_STATUS_EVENT, bash.to_string().as_bytes(), probe).unwrap();
+            assert_eq!(
+                post.event,
+                HookEvent::ToolEnd {
+                    tool_use_id: "toolu_01".into(),
+                    background: Some(BackgroundUpdate::Start {
+                        task: BackgroundTask {
+                            id: "b1".into(),
+                            kind: BackgroundKind::Shell,
+                            description: Some("check api".into()),
+                            agent_type: None,
+                        },
+                    }),
+                }
+            );
+            let json = serde_json::to_string(&post).unwrap();
+            assert!(!json.contains("SECRET"), "{json}");
+            assert!(!json.contains("Authorization"), "{json}");
+
+            // A foreground command timed out into the background: no
+            // `run_in_background` in the input, still a background task;
+            // with no description the tool name is the fallback.
+            let powershell = tool_post(
+                "PowerShell",
+                serde_json::json!({ "command": "Start-Sleep 30" }),
+                serde_json::json!({ "backgroundTaskId": "b2", "timedOutAfterMs": 120000 }),
+            );
+            let post = build(TOOL_STATUS_EVENT, powershell.to_string().as_bytes(), probe).unwrap();
+            assert_eq!(
+                post.event,
+                HookEvent::ToolEnd {
+                    tool_use_id: "toolu_01".into(),
+                    background: Some(BackgroundUpdate::Start {
+                        task: BackgroundTask {
+                            id: "b2".into(),
+                            kind: BackgroundKind::Shell,
+                            description: Some("PowerShell".into()),
+                            agent_type: None,
+                        },
+                    }),
+                }
+            );
+
+            let monitor = tool_post(
+                "Monitor",
+                serde_json::json!({ "description": "Watching CI", "command": "gh run watch $TOKEN" }),
+                serde_json::json!({ "taskId": "m1", "timeoutMs": 1000 }),
+            );
+            let post = build(TOOL_STATUS_EVENT, monitor.to_string().as_bytes(), probe).unwrap();
+            assert_eq!(
+                post.event,
+                HookEvent::ToolEnd {
+                    tool_use_id: "toolu_01".into(),
+                    background: Some(BackgroundUpdate::Start {
+                        task: BackgroundTask {
+                            id: "m1".into(),
+                            kind: BackgroundKind::Monitor,
+                            description: Some("Watching CI".into()),
+                            agent_type: None,
+                        },
+                    }),
+                }
+            );
+
+            let agent = tool_post(
+                "Agent",
+                serde_json::json!({ "description": "research", "subagent_type": "Explore", "run_in_background": true }),
+                serde_json::json!({ "isAsync": true, "status": "async_launched", "agentId": "a1" }),
+            );
+            let post = build(TOOL_STATUS_EVENT, agent.to_string().as_bytes(), probe).unwrap();
+            assert_eq!(
+                post.event,
+                HookEvent::ToolEnd {
+                    tool_use_id: "toolu_01".into(),
+                    background: Some(BackgroundUpdate::Agent {
+                        agent_id: "a1".into(),
+                        agent_type: Some("Explore".into()),
+                        description: Some("research".into()),
+                        background: true,
+                    }),
+                }
+            );
+
+            let stop = tool_post(
+                "TaskStop",
+                serde_json::json!({ "task_id": "b1" }),
+                serde_json::json!({ "task_id": "b1", "task_type": "local_bash", "command": "curl SECRET" }),
+            );
+            let post = build(TOOL_STATUS_EVENT, stop.to_string().as_bytes(), probe).unwrap();
+            assert_eq!(
+                post.event,
+                HookEvent::ToolEnd {
+                    tool_use_id: "toolu_01".into(),
+                    background: Some(BackgroundUpdate::End {
+                        task_id: "b1".into(),
+                    }),
+                }
+            );
+            assert!(!serde_json::to_string(&post).unwrap().contains("SECRET"));
+
+            // A failed launch and invalid ids carry nothing.
+            for bad in [
+                tool_post(
+                    "Bash",
+                    serde_json::json!({}),
+                    serde_json::json!({ "backgroundTaskId": "../secret" }),
+                ),
+                tool_post(
+                    "Monitor",
+                    serde_json::json!({}),
+                    serde_json::json!({ "taskId": "" }),
+                ),
+            ] {
+                let post = build(TOOL_STATUS_EVENT, bad.to_string().as_bytes(), probe).unwrap();
+                assert_eq!(
+                    post.event,
+                    HookEvent::ToolEnd {
+                        tool_use_id: "toolu_01".into(),
+                        background: None,
+                    }
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn stop_snapshots_carry_only_running_safe_task_fields() {
+        let input = serde_json::json!({
+            "session_id": "s",
+            "cwd": "/w",
+            "transcript_path": "/t/s.jsonl",
+            "hook_event_name": "Stop",
+            "last_assistant_message": "done",
+            "background_tasks": [
+                { "id": "b1", "type": "shell", "status": "running", "description": "cargo test", "command": "cargo test --token=SECRET" },
+                { "id": "m1", "type": "monitor", "status": "running", "description": "watch\nCI", "command": "SECRET" },
+                { "id": "a1", "type": "subagent", "status": "running", "description": "look around", "agent_type": "Explore", "prompt": "SECRET" },
+                { "id": "done", "type": "shell", "status": "completed", "description": "old", "command": "x" },
+                { "id": "failed", "type": "shell", "status": "failed", "description": "broken", "command": "x" },
+                { "id": "../bad", "type": "shell", "status": "running", "description": "bad" },
+                { "id": "x1", "type": "cron", "status": "running", "description": "other" },
+            ],
+        });
+        with_probe(OWN, true, |probe, _| {
+            let post = build("Stop", input.to_string().as_bytes(), probe).unwrap();
+            let json = serde_json::to_string(&post).unwrap();
+            assert!(!json.contains("SECRET"), "{json}");
+            assert!(!json.contains("token"), "{json}");
+            let HookEvent::Stop {
+                background: Some(report),
+                ..
+            } = post.event
+            else {
+                panic!("stop without background report");
+            };
+            assert_eq!(
+                report.tasks,
+                [
+                    BackgroundTask {
+                        id: "b1".into(),
+                        kind: BackgroundKind::Shell,
+                        description: Some("cargo test".into()),
+                        agent_type: None,
+                    },
+                    BackgroundTask {
+                        id: "m1".into(),
+                        kind: BackgroundKind::Monitor,
+                        description: Some("watch CI".into()),
+                        agent_type: None,
+                    },
+                    BackgroundTask {
+                        id: "a1".into(),
+                        kind: BackgroundKind::Agent,
+                        description: Some("look around".into()),
+                        agent_type: Some("Explore".into()),
+                    },
+                ]
+            );
+        });
+        // An input without the field (older Claude Code) has no report.
+        with_probe(OWN, true, |probe, _| {
+            let plain = serde_json::json!({
+                "session_id": "s",
+                "hook_event_name": "Stop",
+                "last_assistant_message": "x",
+            });
+            let post = build("Stop", plain.to_string().as_bytes(), probe).unwrap();
+            assert!(matches!(
+                post.event,
+                HookEvent::Stop {
+                    background: None,
+                    ..
+                }
+            ));
+        });
+    }
+
     #[test]
     fn tool_status_skips_subagent_calls_handbacks_and_other_events() {
         with_probe(OWN, true, |probe, asked| {
@@ -2266,6 +2654,7 @@ mod build_tests {
         for event in [
             HookEvent::ToolEnd {
                 tool_use_id: "t".into(),
+                background: None,
             },
             HookEvent::PreCompact { trigger: None },
             HookEvent::StatusLine {

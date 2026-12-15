@@ -5012,6 +5012,7 @@ mod tests {
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ));
         assert!(!registry.sessions[A].ended);
@@ -5142,6 +5143,7 @@ mod tests {
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         );
         registry.apply_hook(&listing(stop, &[2, 3]));
@@ -5261,6 +5263,7 @@ mod tests {
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ));
         assert_eq!(registry.state(id), SlotState::Alive);
@@ -5474,6 +5477,7 @@ mod tests {
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ] {
             let followup = registry.apply_hook(&post(A, CWD, event));
@@ -5500,6 +5504,7 @@ mod tests {
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: None,
+                background: None,
             },
         ));
         assert_eq!(followup.read_title, None);

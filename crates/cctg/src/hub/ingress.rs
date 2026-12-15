@@ -1549,6 +1549,7 @@ fn accept_hook(
         if let HookEvent::Stop {
             last_assistant_message: Some(text),
             prompt_id,
+            ..
         } = &post.event
             && !text.trim().is_empty()
         {
@@ -2376,6 +2377,7 @@ mod tests {
             &body(&post(HookEvent::Stop {
                 last_assistant_message: Some("turn".into()),
                 prompt_id: None,
+                background: None,
             })),
         );
         let send = || {
@@ -2468,6 +2470,7 @@ mod tests {
         let stop = || HookEvent::Stop {
             prompt_id: Some("p1".into()),
             last_assistant_message: Some("same".into()),
+            background: None,
         };
         for _ in 0..2 {
             assert_eq!(
@@ -2756,11 +2759,13 @@ mod tests {
         let mut sent = post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some(String::new()),
+            background: None,
         });
         let pad = MAX_HOOK_BODY - body(&sent).len();
         sent.event = HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some("x".repeat(pad)),
+            background: None,
         };
         assert_eq!(body(&sent).len(), MAX_HOOK_BODY);
         let raw = request(Some(&format!("Bearer {SECRET}")), &body(&sent));

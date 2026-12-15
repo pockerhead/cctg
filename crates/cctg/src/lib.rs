@@ -3,6 +3,7 @@
 
 pub mod acme;
 pub mod agent;
+pub mod background;
 pub mod channel;
 pub mod client;
 pub mod compress;

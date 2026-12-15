@@ -1105,6 +1105,7 @@ async fn e2e_a_new_session_shows_in_the_private_chat_and_the_group() {
     hub.hook(HookEvent::Stop {
         prompt_id: None,
         last_assistant_message: Some("Готово".into()),
+        background: None,
     })
     .await;
     hub.both("the answer in both views", &["привет", "Готово", "STATUS"])
@@ -1812,6 +1813,7 @@ async fn e2e_unshare_deletes_the_group_topic_and_the_session_goes_on_in_private(
     hub.hook(HookEvent::Stop {
         prompt_id: None,
         last_assistant_message: Some("Готово".into()),
+        background: None,
     })
     .await;
     hub.until("the reply and the answer in the private chat", |fake| {
@@ -2337,6 +2339,7 @@ async fn e2e_menu_sections_change_settings_and_they_survive_a_restart() {
     hub.hook(HookEvent::Stop {
         prompt_id: None,
         last_assistant_message: Some("готово".into()),
+        background: None,
     })
     .await;
     hub.until("the quiet answer", |fake| {
@@ -2363,6 +2366,7 @@ async fn e2e_the_owners_sound_setting_quiets_the_private_topic_only() {
     hub.hook(HookEvent::Stop {
         prompt_id: None,
         last_assistant_message: Some("готово".into()),
+        background: None,
     })
     .await;
     let answer = |fake: &Fake, chat: Chat| {
@@ -2559,6 +2563,7 @@ async fn stream_turn(hub: &Hub, transcript: &Transcript, n: u32) -> (Shown, usiz
     hub.hook(HookEvent::Stop {
         prompt_id: None,
         last_assistant_message: Some(answer.clone()),
+        background: None,
     })
     .await;
     transcript.push(vec![StreamItem::TurnEnd]);
@@ -2769,6 +2774,7 @@ async fn shared_turn(hub: &Hub, transcript: &Transcript, n: u32) {
     hub.hook(HookEvent::Stop {
         prompt_id: None,
         last_assistant_message: Some(answer.clone()),
+        background: None,
     })
     .await;
     transcript.push(vec![StreamItem::TurnEnd]);

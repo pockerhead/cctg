@@ -119,6 +119,7 @@ async fn exercise(name: &str, blocked: Chat, flood: bool) {
     hub.hook(HookEvent::Stop {
         prompt_id: None,
         last_assistant_message: Some(NEXT.into()),
+        background: None,
     })
     .await;
     let mut ready: Vec<_> = chats.into_iter().filter(|&c| c != blocked).collect();

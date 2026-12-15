@@ -470,6 +470,7 @@ async fn e2e_order_partial_line_and_stop_after_lines() {
         .send(s.post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some("FINAL ANSWER one".into()),
+            background: None,
         }))
         .await
         .unwrap();
@@ -548,6 +549,7 @@ async fn e2e_thinking_shows_and_the_reply_call_does_not() {
         .send(s.post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some("DONE".into()),
+            background: None,
         }))
         .await
         .unwrap();
@@ -877,6 +879,7 @@ async fn e2e_answer_after_a_refused_line_still_follows_its_lines() {
         .send(s.post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some("GAMMA DONE".into()),
+            background: None,
         }))
         .await
         .unwrap();
@@ -953,6 +956,7 @@ async fn stop(hub: &Hub, s: &Session, text: &str) {
         .send(s.post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some(text.into()),
+            background: None,
         }))
         .await
         .unwrap();

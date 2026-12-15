@@ -1226,6 +1226,16 @@ pub(crate) fn random_u64() -> u64 {
     hasher.finish()
 }
 
+/// Wall clock of the hook process, milliseconds since the Unix epoch: orders
+/// hook events that race (the tool-status hook is asynchronous). Absent on
+/// older hooks.
+pub(crate) fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
 /// Body of one hook POST. Paths are strings: they may come from another OS.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookPost {
@@ -1238,6 +1248,10 @@ pub struct HookPost {
     #[serde(default)]
     pub transcript_path: String,
     pub event: HookEvent,
+    /// The hook's wall clock when it read the input; absent on older hooks.
+    /// Compared only between events of one session (one device clock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
     /// Positive evidence from SessionStart that this run owns a terminal,
     /// even if another session's shell launched it. Absent on older hooks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1276,6 +1290,7 @@ impl HookPost {
             cwd,
             transcript_path,
             event,
+            at_ms: Some(wall_ms()),
             attended: false,
             live_claude_pids: None,
             client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
@@ -1324,6 +1339,9 @@ pub enum HookEvent {
         prompt_id: Option<String>,
         #[serde(default)]
         last_assistant_message: Option<String>,
+        /// Background tasks Claude Code reported running when the hook ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<BackgroundReport>,
     },
     SubagentStart {
         agent_id: String,
@@ -1338,6 +1356,10 @@ pub enum HookEvent {
         agent_transcript_path: Option<String>,
         #[serde(default)]
         last_assistant_message: Option<String>,
+        /// Background tasks Claude Code reported running when the hook ran;
+        /// the stopping subagent itself is left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<BackgroundReport>,
     },
     /// `SubagentHandback` report, taken from `PreToolUse`/`PostToolUse`.
     SubagentHandback { agent_id: String, message: String },
@@ -1346,7 +1368,12 @@ pub enum HookEvent {
     ToolStart { tool_use_id: String, line: String },
     /// A tool call of the main conversation ended (`PostToolUse` or
     /// `PostToolUseFailure`).
-    ToolEnd { tool_use_id: String },
+    ToolEnd {
+        tool_use_id: String,
+        /// Background work the call started or stopped (`PostToolUse`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<BackgroundUpdate>,
+    },
     /// Numbers from Claude Code's status line input (`cctg statusline`):
     /// percentages rounded to whole numbers, each absent when Claude Code
     /// did not give it.
@@ -1377,6 +1404,63 @@ pub enum HookEvent {
     PreCompact {
         #[serde(default)]
         trigger: Option<String>,
+    },
+}
+
+/// One running background task of a session, as Claude Code reports it in
+/// hook inputs. Only the safe display fields cross the wire: never the
+/// command, its arguments, paths or output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundKind {
+    Shell,
+    Monitor,
+    Agent,
+    /// A kind of a newer Claude Code; ignored.
+    #[serde(other)]
+    Other,
+}
+
+/// A background task known to be running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTask {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: BackgroundKind,
+    /// Human-readable one-line description, cleaned and capped by the hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Subagent type (`Explore`, `Review`, ...) for [`BackgroundKind::Agent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+}
+
+/// The running background tasks of a session at a turn boundary (`Stop`,
+/// `SubagentStop`). An empty list is authoritative: no task runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundReport {
+    #[serde(default)]
+    pub tasks: Vec<BackgroundTask>,
+}
+
+/// What a completed tool call changed about the session's background tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BackgroundUpdate {
+    /// The call launched a background shell, monitor or agent.
+    Start { task: BackgroundTask },
+    /// `TaskStop` (or a shell kill) stopped task `task_id`.
+    End { task_id: String },
+    /// An `Agent` call named the subagent `agent_id`; `background`: it runs
+    /// as a background task and may open the entry itself.
+    Agent {
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        background: bool,
     },
 }
 
@@ -1999,6 +2083,14 @@ mod tests {
             HookEvent::Stop {
                 prompt_id: Some("p1".into()),
                 last_assistant_message: Some("done".into()),
+                background: Some(BackgroundReport {
+                    tasks: vec![BackgroundTask {
+                        id: "b1".into(),
+                        kind: BackgroundKind::Shell,
+                        description: Some("cargo test".into()),
+                        agent_type: None,
+                    }],
+                }),
             },
             HookEvent::SubagentStart {
                 agent_id: "a1".into(),
@@ -2009,6 +2101,7 @@ mod tests {
                 agent_type: "Explore".into(),
                 agent_transcript_path: Some("/x/agent-a1.jsonl".into()),
                 last_assistant_message: None,
+                background: None,
             },
             HookEvent::SubagentHandback {
                 agent_id: "a1".into(),
@@ -2020,6 +2113,14 @@ mod tests {
             },
             HookEvent::ToolEnd {
                 tool_use_id: "toolu_1".into(),
+                background: Some(BackgroundUpdate::Start {
+                    task: BackgroundTask {
+                        id: "b1".into(),
+                        kind: BackgroundKind::Monitor,
+                        description: Some("watching CI".into()),
+                        agent_type: None,
+                    },
+                }),
             },
             HookEvent::StatusLine {
                 model: Some("Opus".into()),
@@ -2266,7 +2367,8 @@ mod tests {
         );
         assert!(
             HookEvent::ToolEnd {
-                tool_use_id: "t".into()
+                tool_use_id: "t".into(),
+                background: None,
             }
             .is_frequent()
         );

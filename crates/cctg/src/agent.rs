@@ -3246,6 +3246,7 @@ mod tests {
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: Some("answer".into()),
+                background: None,
             },
         )
     }

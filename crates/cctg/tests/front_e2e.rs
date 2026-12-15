@@ -1192,6 +1192,7 @@ async fn without_a_frontend_the_call_waits_for_telegram() {
         .unwrap()
         .send(work.post(HookEvent::ToolEnd {
             tool_use_id: "t1".into(),
+            background: None,
         }))
         .await
         .unwrap();
@@ -1355,6 +1356,7 @@ async fn live_watch_over_the_link() {
                 .send(work.post(HookEvent::Stop {
                     prompt_id: None,
                     last_assistant_message: Some("done".into()),
+                    background: None,
                 }))
                 .await
                 .unwrap();
@@ -1404,6 +1406,7 @@ async fn reconnect_mid_turn_loses_and_duplicates_nothing() {
         .send(work.post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some("done".into()),
+            background: None,
         }))
         .await
         .unwrap();

@@ -467,6 +467,7 @@ mod tests {
             HookEvent::Stop {
                 prompt_id: None,
                 last_assistant_message: Some(text.into()),
+                background: None,
             },
         )
     }
@@ -494,6 +495,7 @@ mod tests {
                     agent_type: "Explore".into(),
                     agent_transcript_path: None,
                     last_assistant_message: Some("report".into()),
+                    background: None,
                 },
             ),
             event(
@@ -532,6 +534,7 @@ mod tests {
                 SESSION,
                 HookEvent::ToolEnd {
                     tool_use_id: "t".into(),
+                    background: None,
                 },
             ),
             event(

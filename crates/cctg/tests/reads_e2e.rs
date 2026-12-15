@@ -469,6 +469,7 @@ fn subagent_stop(s: &Session, last: &str) -> HookPost {
         agent_type: "Explore".into(),
         agent_transcript_path: Some(s.subagent_file()),
         last_assistant_message: Some(last.into()),
+        background: None,
     })
 }
 

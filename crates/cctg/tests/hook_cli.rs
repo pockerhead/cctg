@@ -9,7 +9,7 @@ use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
 use cctg::hub::ingress;
-use cctg::wire::{HookEvent, HookPost, Secret};
+use cctg::wire::{BackgroundKind, BackgroundTask, BackgroundUpdate, HookEvent, HookPost, Secret};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
@@ -561,4 +561,104 @@ fn settings_snippet_registers_every_event_without_secrets_or_paths() {
     ] {
         assert!(!text.contains(needle), "{needle}");
     }
+}
+
+/// Background launches and the Stop snapshot cross the real hook process
+/// with their safe fields only: commands and tokens stay on this side.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_tasks_reach_the_hub_without_commands() {
+    let (addr, mut events) = hub().await;
+    let home = home("background", Some(&addr));
+    let token = "Bearer topsecret123";
+    let launch = serde_json::json!({
+        "session_id": "5e551017-0000-4000-8000-000000000111",
+        "transcript_path": "/p/s.jsonl",
+        "cwd": "/w",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_1",
+        "tool_input": {
+            "command": format!("curl -H 'Authorization: {token}' https://example.test"),
+            "description": "check api",
+            "run_in_background": true,
+        },
+        "tool_response": { "backgroundTaskId": "b1", "stdout": "secret output" },
+    });
+    let home_owned = home.clone();
+    let input = launch.to_string().into_bytes();
+    let (output, _) =
+        tokio::task::spawn_blocking(move || run_hook(&home_owned, "ToolStatus", &input))
+            .await
+            .unwrap();
+    assert_quiet(&output, &["topsecret123", "curl", "secret output"]);
+    let post = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("hub got the launch")
+        .unwrap();
+    assert_eq!(
+        post.event,
+        HookEvent::ToolEnd {
+            tool_use_id: "toolu_1".into(),
+            background: Some(BackgroundUpdate::Start {
+                task: BackgroundTask {
+                    id: "b1".into(),
+                    kind: BackgroundKind::Shell,
+                    description: Some("check api".into()),
+                    agent_type: None,
+                },
+            }),
+        }
+    );
+
+    let stop = serde_json::json!({
+        "session_id": "5e551017-0000-4000-8000-000000000111",
+        "transcript_path": "/p/s.jsonl",
+        "cwd": "/w",
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done",
+        "background_tasks": [
+            {
+                "id": "b1",
+                "type": "shell",
+                "status": "running",
+                "description": "check api",
+                "command": format!("curl -H 'Authorization: {token}'"),
+            },
+            {
+                "id": "m1",
+                "type": "monitor",
+                "status": "completed",
+                "description": "old watch",
+                "command": "echo old",
+            },
+        ],
+    });
+    let input = stop.to_string().into_bytes();
+    let home_owned = home.clone();
+    let (output, _) = tokio::task::spawn_blocking(move || run_hook(&home_owned, "Stop", &input))
+        .await
+        .unwrap();
+    assert_quiet(&output, &["topsecret123", "curl", "echo old"]);
+    let post = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("hub got the stop")
+        .unwrap();
+    let HookEvent::Stop {
+        background: Some(report),
+        ..
+    } = &post.event
+    else {
+        panic!("stop without background report: {:?}", post.event);
+    };
+    assert_eq!(
+        report.tasks,
+        [BackgroundTask {
+            id: "b1".into(),
+            kind: BackgroundKind::Shell,
+            description: Some("check api".into()),
+            agent_type: None,
+        }]
+    );
+    let json = serde_json::to_string(&post).unwrap();
+    assert!(!json.contains("topsecret123"), "{json}");
 }

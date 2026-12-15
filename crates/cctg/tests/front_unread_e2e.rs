@@ -201,6 +201,7 @@ async fn two_links_reconcile_while_telegram_is_paused_and_restart_in_place() {
         .send(a.post(HookEvent::Stop {
             last_assistant_message: Some("not an item".into()),
             prompt_id: None,
+            background: None,
         }))
         .await
         .unwrap();

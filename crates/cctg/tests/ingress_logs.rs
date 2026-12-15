@@ -165,6 +165,7 @@ async fn ingress_logs_carry_no_secrets_or_contents() {
         HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some(content.clone()),
+            background: None,
         },
     );
     let body = serde_json::to_vec(&post).expect("body");

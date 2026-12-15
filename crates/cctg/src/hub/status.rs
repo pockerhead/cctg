@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::permissions;
-use crate::wire::SecondWindow;
+use crate::background::TaskView;
+use crate::wire::{BackgroundKind, SecondWindow};
+use transcript::telegram_len;
 
 /// A first ⏹ press waits this long for the confirming second one, counted
 /// again from when Telegram shows the question (its edit may wait for the
@@ -44,6 +46,8 @@ pub const KEY_WAIT: Duration = Duration::from_secs(30);
 pub const MAX_KEY_ASKS: usize = 32;
 /// Tool calls shown as running at a time; an older one goes first.
 pub(super) const MAX_RUNNING: usize = 16;
+/// Longest background task label shown, in UTF-16 units.
+pub const MAX_TASK_LABEL: usize = 64;
 /// Ended calls remembered, so a start that arrives after its end (the tool
 /// hooks run in the background) does not show a finished call.
 const MAX_FINISHED: usize = 64;
@@ -435,9 +439,20 @@ pub enum ShareButton {
     Pick,
 }
 
-/// The text and keyboard of the status message. The keyboard is always
-/// explicit: an empty one removes buttons an earlier edit showed.
+/// The text and keyboard of the status message, without background tasks.
 pub fn render(phase: &Phase, metrics: Option<&Metrics>, buttons: Buttons) -> (String, Value) {
+    render_with_tasks(phase, metrics, buttons, &[])
+}
+
+/// The text and keyboard of the status message, with the session's active
+/// background tasks below the usual lines. The keyboard is always
+/// explicit: an empty one removes buttons an earlier edit showed.
+pub fn render_with_tasks(
+    phase: &Phase,
+    metrics: Option<&Metrics>,
+    buttons: Buttons,
+    tasks: &[TaskView],
+) -> (String, Value) {
     let head = match phase {
         Phase::Ended => "🏁 Сессия завершена".to_owned(),
         Phase::Waiting => "❓ Ждёт разрешения".to_owned(),
@@ -465,6 +480,7 @@ pub fn render(phase: &Phase, metrics: Option<&Metrics>, buttons: Buttons) -> (St
         text.push('\n');
         text.push_str(OUTDATED_LINE);
     }
+    append_background(&mut text, tasks);
     let mut row = Vec::new();
     if buttons.interrupt {
         row.push(if buttons.confirm {
@@ -495,6 +511,95 @@ pub fn render(phase: &Phase, metrics: Option<&Metrics>, buttons: Buttons) -> (St
         json!({ "inline_keyboard": rows })
     };
     (text, keyboard)
+}
+
+/// `3 мин 12 с`, `42 с`, `1 ч 5 мин`.
+fn elapsed_words(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    match (seconds / 3600, seconds % 3600 / 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds} с"),
+        (0, minutes, seconds) => format!("{minutes} мин {seconds} с"),
+        (hours, minutes, _) => format!("{hours} ч {minutes} мин"),
+    }
+}
+
+const SECTIONS: [(BackgroundKind, &str, &str); 3] = [
+    (BackgroundKind::Shell, "🖥 Shell", "Shell"),
+    (BackgroundKind::Monitor, "👁 Monitor", "Monitor"),
+    (BackgroundKind::Agent, "🤖 Agents", "Agent"),
+];
+
+/// Appends one section per non-empty kind while the whole text stays within
+/// Telegram's limit; a section that does not fit shows as many tasks as fit
+/// and `└ … ещё N`.
+fn append_background(text: &mut String, tasks: &[TaskView]) {
+    if tasks.is_empty() {
+        return;
+    }
+    let limit = transcript::TELEGRAM_TEXT_LIMIT;
+    for (kind, header_name, fallback) in SECTIONS {
+        let group: Vec<&TaskView> = tasks.iter().filter(|task| task.kind == kind).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let header = format!("{header_name} · {}", group.len());
+        let lines: Vec<String> = group
+            .iter()
+            .map(|task| {
+                let label = crate::background::clean_label(&task.label)
+                    .unwrap_or_else(|| fallback.to_owned());
+                let label = super::registry::cut(&label, MAX_TASK_LABEL);
+                format!("{label} · {}", elapsed_words(task.elapsed))
+            })
+            .collect();
+        let used = telegram_len(text) + telegram_len("\n\n");
+        if used >= limit {
+            break;
+        }
+        let section = section_text(&header, &lines, limit - used);
+        if !section.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&section);
+        }
+    }
+}
+
+/// One section: its header and as many task lines as fit in `budget` UTF-16
+/// units, with a `└ … ещё N` line when some were left out.
+fn section_text(header: &str, lines: &[String], budget: usize) -> String {
+    if telegram_len(header) >= budget {
+        return String::new();
+    }
+    let mut out = header.to_owned();
+    let total = lines.len();
+    let mut shown = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        let remaining = total - index - 1;
+        let branch = if remaining == 0 { "└ " } else { "├ " };
+        let content = format!("{branch}{line}");
+        let need = 1 + telegram_len(&content);
+        let reserve = if remaining > 0 {
+            telegram_len(&format!("\n└ … ещё {remaining}"))
+        } else {
+            0
+        };
+        if telegram_len(&out) + need + reserve <= budget {
+            out.push('\n');
+            out.push_str(&content);
+            shown += 1;
+        } else {
+            break;
+        }
+    }
+    if shown < total {
+        let more = format!("\n└ … ещё {}", total - shown);
+        if telegram_len(&out) + telegram_len(&more) <= budget {
+            out.push_str(&more);
+        } else {
+            return String::new();
+        }
+    }
+    out
 }
 
 /// The keyboard has a button with callback data `data`.
@@ -999,5 +1104,134 @@ mod tests {
             Buttons::default(),
         );
         assert!(transcript::telegram_len(&text) < 300, "{}", text.len());
+    }
+
+    fn task(kind: BackgroundKind, label: &str, seconds: u64) -> TaskView {
+        TaskView {
+            kind,
+            label: label.to_owned(),
+            elapsed: Duration::from_secs(seconds),
+        }
+    }
+
+    #[test]
+    fn background_tasks_are_sections_with_counts_branches_and_elapsed() {
+        let tasks = [
+            task(BackgroundKind::Shell, "cargo test --workspace", 192),
+            task(BackgroundKind::Shell, "npm run dev", 724),
+            task(BackgroundKind::Monitor, "Watching CI pipeline", 261),
+            task(
+                BackgroundKind::Agent,
+                "Explore: исследование архитектуры",
+                63,
+            ),
+            task(BackgroundKind::Agent, "Review: проверка изменений", 42),
+        ];
+        let (text, _) = render_with_tasks(
+            &Phase::Thinking,
+            Some(&metrics()),
+            Buttons::default(),
+            &tasks,
+        );
+        assert_eq!(
+            text,
+            "💭 Думает\nOpus 5.5 · high · ctx 50% · 5h 3%\n\n🖥 Shell · 2\n├ cargo test --workspace · 3 мин 12 с\n└ npm run dev · 12 мин 4 с\n\n👁 Monitor · 1\n└ Watching CI pipeline · 4 мин 21 с\n\n🤖 Agents · 2\n├ Explore: исследование архитектуры · 1 мин 3 с\n└ Review: проверка изменений · 42 с"
+        );
+    }
+
+    #[test]
+    fn without_tasks_the_status_is_exactly_as_before() {
+        let cases = [
+            (Phase::Idle, Some(metrics()), Buttons::default()),
+            (Phase::Thinking, None, Buttons::default()),
+            (Phase::Ended, Some(Metrics::default()), Buttons::default()),
+            (
+                Phase::Tool {
+                    line: "• Bash: sleep".into(),
+                    more: 1,
+                },
+                Some(metrics()),
+                Buttons {
+                    interrupt: true,
+                    confirm: false,
+                    update: true,
+                    share: None,
+                },
+            ),
+        ];
+        for (phase, metrics, buttons) in cases {
+            let before = render(&phase, metrics.as_ref(), buttons);
+            let after = render_with_tasks(&phase, metrics.as_ref(), buttons, &[]);
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn empty_sections_are_hidden_and_a_single_task_has_no_top_branch() {
+        let tasks = [task(BackgroundKind::Monitor, "logs", 5)];
+        let (text, _) = render_with_tasks(&Phase::Idle, None, Buttons::default(), &tasks);
+        assert_eq!(text, "💤 Ждёт вас\n\n👁 Monitor · 1\n└ logs · 5 с");
+        assert!(!text.contains("Shell"));
+        assert!(!text.contains("Agents"));
+    }
+
+    #[test]
+    fn long_labels_are_cut_cleanly() {
+        let long = "я".repeat(300);
+        let tasks = [task(BackgroundKind::Shell, &long, 1)];
+        let (text, _) = render_with_tasks(&Phase::Idle, None, Buttons::default(), &tasks);
+        let line = text.lines().last().unwrap();
+        let label = line
+            .trim_start_matches("└ ")
+            .rsplit_once(" · ")
+            .map(|(label, _)| label)
+            .unwrap();
+        assert!(label.ends_with('…'), "{label}");
+        assert!(
+            telegram_len(label) <= MAX_TASK_LABEL,
+            "{}",
+            telegram_len(label)
+        );
+        assert!(
+            telegram_len(line) < MAX_TASK_LABEL + 20,
+            "{}",
+            telegram_len(line)
+        );
+        // A label with control characters is folded to one clean line.
+        let dirty = [task(BackgroundKind::Shell, "a\nb\tc\u{1}", 0)];
+        let (text, _) = render_with_tasks(&Phase::Idle, None, Buttons::default(), &dirty);
+        assert_eq!(text, "💤 Ждёт вас\n\n🖥 Shell · 1\n└ a b c · 0 с");
+    }
+
+    #[test]
+    fn overflow_keeps_the_message_within_the_telegram_limit_and_says_how_many_are_left() {
+        let tasks: Vec<TaskView> = (0..60)
+            .map(|index| {
+                task(
+                    BackgroundKind::Shell,
+                    &format!(
+                        "task number {index} with a fairly long descriptive name {}",
+                        "x".repeat(50)
+                    ),
+                    3600 + index,
+                )
+            })
+            .collect();
+        let (text, _) =
+            render_with_tasks(&Phase::Idle, Some(&metrics()), Buttons::default(), &tasks);
+        assert!(
+            telegram_len(&text) <= transcript::TELEGRAM_TEXT_LIMIT,
+            "{} units",
+            telegram_len(&text)
+        );
+        assert!(text.ends_with("└ … ещё 10"), "{text}");
+        assert!(text.contains("🖥 Shell · 60"), "{text}");
+        // Every finished section ends with the bottom branch.
+        let lines: Vec<&str> = text.lines().collect();
+        let more = lines
+            .iter()
+            .position(|line| line.starts_with("└ … ещё"))
+            .unwrap();
+        assert!(lines[more - 1].starts_with("├ "), "{text}");
     }
 }

@@ -800,6 +800,7 @@ async fn rich_refusal_then_unknown_second_part_preserves_the_confirmed_prefix() 
         HookEvent::Stop {
             last_assistant_message: Some(text),
             prompt_id: Some("turn".into()),
+            background: None,
         },
     );
     let h = Running::start(&dir, b).await;

@@ -427,6 +427,7 @@ async fn e2e_the_status_message_rolls_below_the_turn() {
         .send(s.post(HookEvent::Stop {
             prompt_id: None,
             last_assistant_message: Some("Готово".into()),
+            background: None,
         }))
         .await
         .unwrap();
