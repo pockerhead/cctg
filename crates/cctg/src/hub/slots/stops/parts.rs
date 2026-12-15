@@ -20,14 +20,40 @@ pub(in crate::hub::slots) fn scratch_bytes(text: &str) -> usize {
     // lines, and the HTML renderer handles at most 4096 units at a time.
     let lines = (1 + text.matches('\n').count()).min(TELEGRAM_RICH_LIMIT / 2);
     let tables = 3 * size_of::<(&str, usize)>() * lines;
-    let working = (24 * text.len()).max(12 * text.len() + tables);
+    // Markup expansion is driven by characters, not the UTF-8 width of
+    // untouched text. Still reserve the byte-based buffers and line tables.
+    let working = (24 * telegram_len(text)).max(12 * text.len() + tables);
     (working + 8192).max(32 << 10)
 }
+
+// A journalled rich attempt cannot merge or retry as HTML in the scheduler.
+// Only markdown enters JSON: count the retained strings, the Value copy and
+// a growing Vec (old + new capacity, up to 6 escaped bytes per UTF-16 unit).
+pub(in crate::hub::slots) fn delivery_bytes(op: &Op) -> usize {
+    if let Op::Send {
+        text,
+        html,
+        rich: Some(rich),
+        ..
+    } = op
+        && let Some(markdown) = &rich.markdown
+    {
+        return 8192
+            + text.capacity()
+            + html.as_ref().map_or(0, String::capacity)
+            + markdown.capacity()
+            + markdown.len()
+            + 18 * telegram_len(markdown);
+    }
+    weight(op, true).1
+}
+
 use crate::hub::answers::{Dispatch, Error, Outcome as ResultOf};
 use crate::hub::scheduler::{Fence, is_rich_refusal};
 
 pub(super) struct Copy {
     _copy_budget: Ticket,
+    retained: usize,
     pub(super) key: Key,
     pub(super) committed: bool,
     target: Target,
@@ -43,6 +69,7 @@ pub(super) struct Copy {
     /// earlier lines up to the original hold deadline, never a new timeout.
     after: Option<(String, u64, Instant)>,
     revoked: bool,
+    fallback_parts: u8,
     stage: Stage,
     retry: Option<Instant>,
 }
@@ -64,10 +91,12 @@ impl Copy {
         slot: SlotId,
         name: &str,
         copy_budget: Ticket,
+        retained: usize,
         separating: bool,
     ) -> Self {
         Self {
             _copy_budget: copy_budget,
+            retained,
             key,
             committed: false,
             target,
@@ -79,6 +108,7 @@ impl Copy {
             stream: None,
             after: None,
             revoked: false,
+            fallback_parts: 1,
             stage: Stage::Ready,
             retry: None,
         }
@@ -91,7 +121,7 @@ impl Copy {
         }
     }
 
-    fn render(&self, send: &Dispatch) -> Op {
+    fn render(&mut self, send: &Dispatch) -> Op {
         let place = self.target.place;
         let notify = !self.key.is_reply();
         let origin = self
@@ -101,7 +131,8 @@ impl Copy {
         let (text, html, rich) = if self.target.rich {
             // No hidden split jobs: a definitive refusal comes back to the
             // actor for a journalled change of layout, before any HTML send.
-            let (markdown, _, last, _) = rich_parts(send.text()).expect("frozen rich layout");
+            let (markdown, before, last, _) = rich_parts(send.text()).expect("frozen rich layout");
+            self.fallback_parts = u8::try_from(before.len() + 1).unwrap_or(1);
             (
                 last.text,
                 Some(last.html),
@@ -173,11 +204,33 @@ fn plain_parts(text: &str) -> u8 {
 }
 
 impl Stops {
+    // Each outstanding destination can become the sole owner of the whole
+    // body and mask. Bound that debt before freezing a new audience, across
+    // all topics in the same chat. Allow a lone large answer on an idle chat.
+    pub(super) fn can_retain(&self, chat: Chat, bytes: usize) -> bool {
+        // A forum can legitimately have an entire burst of sessions waiting
+        // for its next token. Never trim its audience at the private debt cap.
+        if !chat.is_private() {
+            return true;
+        }
+        let mut count = 0;
+        let mut total = bytes;
+        for copy in self.copies.iter().filter(|c| c.target.place.chat == chat) {
+            count += 1;
+            total += copy.retained;
+            if count >= MAX_QUEUED_MESSAGES / 16 || total > 384 << 10 {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn retry_deadline(&self, deadline: Instant) -> Instant {
         self.copies
             .iter()
             .flat_map(|c| {
                 c.retry
+                    .filter(|_| matches!(c.stage, Stage::Ready))
                     .into_iter()
                     .chain(c.after.as_ref().map(|(_, _, at)| *at))
             })
@@ -332,7 +385,7 @@ impl Slots {
             && let Some((session, number, _)) = stream
             && let Some(live) = self.streams.get_mut(session)
         {
-            live.answered(number, true);
+            live.detach_marker(number);
         }
     }
 
@@ -407,7 +460,13 @@ impl Slots {
         let Some(stops) = &self.stops else { return };
         let now = Instant::now();
         let mut first = HashMap::new();
+        // Telegram serializes a physical chat. Keep its tail as unrendered
+        // Ready records instead of renting an InFlight buffer for every topic.
+        let mut busy = HashSet::new();
         for copy in &stops.copies {
+            if matches!(copy.stage, Stage::Starting | Stage::Sending(..)) {
+                busy.insert(copy.target.place.chat);
+            }
             if let Some(order) = copy.order.filter(|_| !copy.separating) {
                 let entry = first.entry(copy.target.place).or_insert(order);
                 *entry = order.min(*entry);
@@ -433,7 +492,9 @@ impl Slots {
             if missing {
                 copy.withdraw();
             }
-            if copy.retry.is_some_and(|t| t <= now) {
+            // Until Finish is durable this is also the evidence that a
+            // NotSent was transient. A slow fsync must not turn it permanent.
+            if matches!(copy.stage, Stage::Ready) && copy.retry.is_some_and(|t| t <= now) {
                 copy.retry = None;
             }
             match &copy.stage {
@@ -461,12 +522,14 @@ impl Slots {
                         && room
                         && copy.retry.is_none()
                         && copy.order.is_some()
+                        && !busy.contains(&at.chat)
                         && copy.order == first.get(&at).copied()
                         && stops
                             .writes
                             .try_send(Write::Start(copy.key, target))
                             .is_ok() =>
                 {
+                    busy.insert(at.chat);
                     copy.stage = Stage::Starting;
                 }
                 _ => {}
@@ -518,16 +581,9 @@ impl Slots {
             return;
         }
         let op = copy.render(&send);
-        // Rich refusal needs the split again when its Done arrives.
-        let bytes = weight(&op, true).1;
-        if ticket
-            .resize(if target.rich {
-                bytes.max(scratch)
-            } else {
-                bytes
-            })
-            .is_err()
-        {
+        // The layout is frozen. Only retain the op, not parser scratch for
+        // the entire duration of a Telegram pause.
+        if ticket.resize(delivery_bytes(&op)).is_err() {
             copy.retry = Some(Instant::now() + Duration::from_secs(1));
             copy.stage = Stage::Finish(send.part, ResultOf::NotSent);
             return;
@@ -564,15 +620,7 @@ impl Slots {
         let outcome = match delivery {
             Some(Ok(Outcome::Sent(m))) if m.message_id > 0 => ResultOf::Confirmed,
             Some(Err(e)) if copy.target.rich && is_rich_refusal(e) => {
-                let count = split_markdown_for_telegram(
-                    send.text(),
-                    SplitOptions {
-                        max_chunks: usize::MAX,
-                    },
-                )
-                .chunks
-                .len();
-                ResultOf::Fallback(u8::try_from(count).unwrap_or(1))
+                ResultOf::Fallback(copy.fallback_parts)
             }
             None if fence.cancelled_unsent() => ResultOf::NotSent,
             Some(Err(ApiError::RetryAfter(_))) => ResultOf::NotSent,

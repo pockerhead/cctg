@@ -333,9 +333,19 @@ impl Slots {
         binding: Binding,
         permit: Permit,
         text: String,
-        targets: Vec<Target>,
+        mut targets: Vec<Target>,
         session_name: String,
     ) {
+        let Some(stops) = &self.stops else { return };
+        let retained = text.capacity() + targets.len() * 1536 + 2048;
+        let wanted = targets.len();
+        targets.retain(|t| stops.can_retain(t.place.chat, retained));
+        if targets.len() < wanted && !targets.is_empty() {
+            warn!(
+                omitted = wanted - targets.len(),
+                "answer backlog full in slow chats; admitting only available copies"
+            );
+        }
         // If no destination can take even the first part, refuse BEFORE
         // committing. A single saturated queue never vetoes the other views.
         if !targets.iter().any(|t| self.answer_room(t.place)) {
@@ -380,6 +390,7 @@ impl Slots {
                     binding.slot,
                     &session_name,
                     copy_budget.clone(),
+                    retained,
                     separating.contains(&target.place),
                 )
             })

@@ -1440,6 +1440,8 @@ enum Retire {
 /// status message is still the last message there.
 #[derive(Debug, Default)]
 struct Bottom {
+    /// A burst of dropped copies should not itself fill the chat budget.
+    gap_notice_at: Option<Instant>,
     /// New messages handed out for the topic that Telegram has not answered.
     posting: usize,
     /// The newest message id seen in the topic: sent by the hub or by a user.
@@ -9372,6 +9374,12 @@ impl Slots {
                     actions.push(Action::Stream(number, op));
                 }
             }
+            // Commit independent lines separately: a later local refusal
+            // must not replay an already confirmed prefix of the same read.
+            // Avoid retaining extra snapshots of growing turns or call sets.
+            if primary && self.stops.is_some() && live.open.is_none() && live.calls.is_empty() {
+                live.barrier(line.end);
+            }
         }
         let reached = primary || mirrors.iter().any(|m| !m.stopped);
         let frontier = reached && stream.observed.is_none_or(|at| to >= at);
@@ -9455,6 +9463,16 @@ impl Slots {
                     // Only new messages count: a write into a message above
                     // is bounded per session (`stream::MAX_WAITING`).
                     self.count_queued(op.chat(), usize::from(op.posts().is_some()));
+                    // Planning precedes admission. Refuse the rest of this
+                    // primary batch too, even if a smaller job would fit.
+                    if self
+                        .streams
+                        .get(session)
+                        .is_some_and(|live| live.rewind_at.is_some())
+                    {
+                        self.on_stream_sent(session, number, op.chat(), None);
+                        continue;
+                    }
                     self.hand_off(
                         Work::Stream {
                             priority: Priority::Background,
@@ -9638,7 +9656,11 @@ impl Slots {
         // The stream reads again (or, when its session left the slot, sends
         // again) after the retry; until the answer to that read it keeps
         // what it sent (TASK-024).
-        if live.stuck() && live.rewind_at.is_none() {
+        // Stop read-ahead on the first failure. Waiting for the last Done
+        // to arm this timer misses a journal marker (it retires elsewhere)
+        // and lets new reads accumulate behind a refused prefix. ask_stream
+        // still waits for every outstanding operation before rewinding.
+        if !accepted && live.rewind_at.is_none() {
             live.rewind_at = Some(Instant::now() + self.options.stream_retry);
             // Other consumers of this request can still use it.
             if let Some(request) = self
@@ -13260,7 +13282,8 @@ impl Slots {
                         }
                         // One that moves within `status_every` waits for its
                         // move, but for a ⏹ press (TASK-068).
-                        if paced || (buried && settled && !urgent) {
+                        let moving_soon = window.is_none_or(|(_, at)| at <= now + every);
+                        if paced || (buried && settled && !urgent && moving_soon) {
                             continue;
                         }
                         StatusJob::Edit {
@@ -13501,7 +13524,14 @@ impl Slots {
                 let (text, keyboard) = content.shown();
                 shown.shows(text, keyboard, now);
                 shown.next_at = Some(now + every);
-                shown.move_at = Some(now + every);
+                // Replacing a forum status costs a post and a delete. Keep
+                // edits responsive while amortizing repeated moves.
+                let interval = if self.options.status_forum_only && old.is_some() {
+                    every.max(Duration::from_secs(30))
+                } else {
+                    every
+                };
+                shown.move_at = Some(now + interval);
                 shown.buried_move = None;
                 shown.retry_at = None;
                 shown.send_warned = false;
@@ -14418,7 +14448,12 @@ impl Slots {
             false,
             call.status.is_some(),
         ) else {
-            if let Some(place) = call.op.posts() {
+            // The turn reader rewinds on refusal. Only one-shot copies
+            // have actually been lost; status updates also have their own pump.
+            if call.turn.is_none()
+                && call.status.is_none()
+                && let Some(place) = call.op.posts()
+            {
                 self.gaps.insert(place);
             }
             return false;
@@ -14440,6 +14475,7 @@ impl Slots {
             return false;
         }
         let posts = call.op.posts();
+        let lossy = posts.filter(|_| call.turn.is_none() && call.status.is_none());
         let asks = matches!(
             call.op,
             Op::Send {
@@ -14453,7 +14489,7 @@ impl Slots {
             .dispatch
             .room(call.op.chat(), call.priority == Priority::Prompt)
         {
-            if let Some(place) = posts {
+            if let Some(place) = lossy {
                 self.gaps.insert(place);
             }
             return false;
@@ -14462,7 +14498,7 @@ impl Slots {
             && self.twin_posts_in(place.chat) >= MAX_TWIN_POSTS
             && !asks
         {
-            if self.gaps.insert(place) {
+            if lossy.is_some() && self.gaps.insert(place) {
                 warn!("a mirror topic falls behind; its twins are dropped until it caught up");
             }
             return false;
@@ -14476,7 +14512,7 @@ impl Slots {
             Link::None => None,
         };
         if !matches!(call.link, Link::None) && id.is_none() {
-            if let Some(place) = posts {
+            if let Some(place) = lossy {
                 self.gaps.insert(place);
             }
             return false;
@@ -14546,12 +14582,18 @@ impl Slots {
             return;
         };
         let number = op.number();
-        let restart = self
+        let track = self
             .mirror_turns
             .get(&place)
             .and_then(|turn| self.stream_views.get_mut(&turn.session))
-            .and_then(|r| r.tracks.get_mut(&place))
-            .is_none_or(|track| std::mem::take(&mut track.restart));
+            .and_then(|r| r.tracks.get_mut(&place));
+        // A whole read is planned before dispatch. A smaller later post
+        // must not overtake a refused one and reappear on rewind.
+        if track.as_ref().is_some_and(|track| track.retrying()) {
+            self.mirror_turn_answered(place, number, None, false, false);
+            return;
+        }
+        let restart = track.is_none_or(|track| std::mem::take(&mut track.restart));
         let op = match op {
             MirrorOp::New {
                 text,
@@ -14880,8 +14922,17 @@ impl Slots {
             .collect();
         for place in caught_up {
             self.gaps.remove(&place);
-            if self.registry.slot_by_topic(place).is_some() {
-                self.send_messages(vec![message_op(place, MIRROR_GAP_NOTICE.to_owned())]);
+            let now = Instant::now();
+            if self.registry.slot_by_topic(place).is_some()
+                && self
+                    .bottoms
+                    .get(&place)
+                    .and_then(|b| b.gap_notice_at)
+                    .is_none_or(|at| now >= at)
+                && self.send_messages(vec![message_op(place, MIRROR_GAP_NOTICE.to_owned())])
+            {
+                self.bottoms.entry(place).or_default().gap_notice_at =
+                    Some(now + Duration::from_secs(60));
             }
         }
     }
@@ -40899,11 +40950,83 @@ again"
     }
 
     #[tokio::test(start_paused = true)]
+    async fn pressure_retries_the_mirror_without_a_gap_or_overtaking() {
+        use crate::hub::{
+            answers::{Store, pool::Lane},
+            flood::BotKey,
+        };
+        use crate::wire::StreamItem;
+        let dir = TempDir::new("slots-mirror-pressure");
+        let (mut slots, mut work) = shared_streaming(&dir, private_brief(), false);
+        let pool = slots.stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+        let held = pool
+            .charge(Lane::Background(Chat::GROUP), (1 << 20) - 12000)
+            .unwrap();
+        let lines = vec![
+            StreamLine {
+                end: 10,
+                items: vec![StreamItem::Note {
+                    text: "a".repeat(4096),
+                }],
+            },
+            StreamLine {
+                end: 20,
+                items: vec![StreamItem::TurnEnd],
+            },
+            StreamLine {
+                end: 30,
+                items: vec![StreamItem::Note {
+                    text: "later".into(),
+                }],
+            },
+        ];
+        slots.on_agent(stream_chunk(A, 0, lines.clone()));
+        let before = group_turn(&all_work(&mut work));
+        assert_eq!((before.len(), slots.gaps.len()), (0, 0));
+        drop(held);
+        let (tx, mut agent) = mpsc::channel(8);
+        slots.conns.get_mut(&1).unwrap().to_agent = tx;
+        slots.streams.get_mut(A).unwrap().next_read =
+            Some(Instant::now() + Duration::from_secs(3600));
+        tokio::time::advance(slots.options.stream_retry).await;
+        slots.pump_streams();
+        assert!(matches!(
+            agent.try_recv(),
+            Ok(HubMsg::TranscriptRead { from: Some(0), .. })
+        ));
+        slots.on_agent(stream_chunk(A, 0, lines));
+        let retry = group_turn(&all_work(&mut work));
+        assert_eq!(retry.len(), 2);
+        assert_eq!(stream_text(&retry[0].1).0, "a".repeat(4096));
+        assert_eq!(stream_text(&retry[1].1).0, "later");
+        for (number, op) in retry {
+            group_took(&mut slots, number, &op, 880 + number as i64);
+        }
+        assert!(all_work(&mut work).is_empty());
+        let worker = slots.stops.take().unwrap().worker;
+        worker.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pressure_reports_real_gaps_once_per_topic_per_minute() {
+        let dir = TempDir::new("slots-mirror-gap-rate");
+        let (mut slots, mut work) = shared_streaming(&dir, private_brief(), false);
+        for expected in [1, 0, 0, 1] {
+            slots.gaps.insert(group_topic());
+            slots.on_twin_done(None, None, None, None);
+            let calls = all_work(&mut work);
+            assert_eq!(calls.len(), expected);
+            tokio::time::advance(Duration::from_secs(20)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn forum_only_status_moves_once_after_a_confirmed_forum_post() {
         use crate::wire::StreamItem;
         let dir = TempDir::new("slots-forum-only-status");
         let (mut slots, mut work) = shared_streaming(&dir, menu::Settings::default(), false);
         slots.options.status_forum_only = true;
+        slots.options.status_every = Some(STATUS_EVERY);
         let slot = SlotId(0);
         slots.pump_status();
         let [
@@ -41012,9 +41135,23 @@ again"
                 .status_message(),
             Some(MessageKey::new(Chat::GROUP, 952))
         );
+        slots.bottoms.get_mut(&group_topic()).unwrap().last = 953;
+        slots.pump_status();
         tokio::time::advance(STATUS_EVERY * 2).await;
         slots.pump_status();
         assert!(all_work(&mut work).is_empty());
+        tokio::time::advance(Duration::from_secs(20)).await;
+        slots.pump_status();
+        assert!(matches!(
+            all_work(&mut work).as_slice(),
+            [(
+                Work::Status {
+                    job: StatusJob::Replace { .. },
+                    ..
+                },
+                _
+            )]
+        ));
     }
 
     #[tokio::test(start_paused = true)]

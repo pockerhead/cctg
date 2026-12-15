@@ -146,6 +146,8 @@ async fn measure() {
         "x\n".repeat(8193) + "<",
         "`x`\n".repeat(8192),
         "界".repeat(32768),
+        "界\n".repeat(16383) + "<",
+        "\u{1}".repeat(32768),
     ] {
         begin();
         drop(split_markdown_for_telegram(&input, SplitOptions::default()));
@@ -154,6 +156,32 @@ async fn measure() {
         let reserved = stops::parts::scratch_bytes(&input);
         eprintln!("format {} peak {peak} vs reserved {reserved}", input.len());
         assert!(peak <= reserved);
+        if let Some((markdown, _, last, _)) = rich_parts(&input) {
+            let mut op = message_op(private_700(), last.text);
+            let Op::Send { rich, html, .. } = &mut op else {
+                unreachable!()
+            };
+            *html = Some(last.html);
+            *rich = Some(Box::new(Rich {
+                markdown: Some(markdown),
+                before: Vec::new(),
+                file: None,
+            }));
+            begin();
+            let copy = op.clone();
+            let Op::Send {
+                rich: Some(form), ..
+            } = &copy
+            else {
+                unreachable!()
+            };
+            let tree = serde_json::json!({"chat_id":1,"message_thread_id":1,"rich_message":{"markdown":form.markdown}});
+            let bytes = serde_json::to_vec(&tree).unwrap();
+            let actual = end();
+            let credit = stops::parts::delivery_bytes(&op);
+            eprintln!("rich {} peak {actual} vs reserved {credit}", bytes.len());
+            assert!(actual <= credit);
+        }
     }
     // A queued revision, the in-flight snapshot, JSON tree and its escaped
     // bytes coexist. Measure the payload separately from socket setup.

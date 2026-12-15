@@ -63,6 +63,338 @@ async fn private_delivery_backlog_preserves_forum_feedback() {
     drop(held);
 }
 
+#[tokio::test]
+async fn stall_shared_private_budget_does_not_trim_a_burst_of_forum_answers() {
+    let dir = TempDir::new("stall-forum-burst");
+    let mut b = Bench::new(&dir, private_owner());
+    let mut sessions = vec![A.to_owned(), B.to_owned()];
+    for i in 2..17 {
+        let session = format!("cccccccc-0000-4000-8000-{i:012}");
+        b.slots.on_hook(&start(&session, 10 + i as u32));
+        Bench::published(
+            &mut b.slots.registry,
+            SlotId(i),
+            Place::topic(private_owner(), 700 + i as i64),
+        );
+        sessions.push(session);
+    }
+    for i in 1..sessions.len() {
+        Bench::published(
+            &mut b.slots.registry,
+            SlotId(i),
+            Place::topic(Chat::GROUP, 100 + i as i64),
+        );
+    }
+    // Freeze the first forum request just for the burst: even a healthy
+    // scheduler cannot drain 17 answers within a single refill interval.
+    struct Burst(Arc<DispatchProbe>, Notify);
+    impl Transport for Burst {
+        async fn execute(&self, op: &Op) -> Delivery {
+            if op.posts() == Some(group_topic())
+                && matches!(op, Op::Send { text, .. } if text == "turn 0")
+            {
+                self.1.notified().await;
+            }
+            self.0.execute(op).await
+        }
+    }
+    let gate = Arc::new(Burst(b.transport.clone(), Notify::new()));
+    let outbox = Outbox::per_chat(gate.clone(), FAST.into(), FAST.into());
+    b.slots.dispatch = delivery::Dispatch::new(outbox, b.slots.done_tx.clone());
+    let h = Running::start(&dir, b).await;
+    for (i, session) in sessions.iter().enumerate() {
+        h.post(&stop(session, Some(&format!("turn {i}")))).await;
+    }
+    gate.1.notify_one();
+    h.wait(|| h.sends("turn 16").contains(&Place::topic(Chat::GROUP, 116)))
+        .await;
+    for i in 0..sessions.len() {
+        let topic = Place::topic(Chat::GROUP, 100 + i as i64);
+        let sent = h.sends(&format!("turn {i}"));
+        assert_eq!(sent.iter().filter(|p| **p == topic).count(), 1);
+        assert!(
+            sent.iter()
+                .all(|p| *p == topic || (i == 0 && [private_700(), b_200()].contains(p)))
+        );
+    }
+    h.probe.release.notify_one();
+    h.wait(|| h.pool.usage() == (0, 0)).await;
+    for i in 0..sessions.len() {
+        let sent = h.sends(&format!("turn {i}"));
+        assert_eq!(
+            sent.contains(&Place::topic(private_owner(), 700 + i as i64)),
+            i < 16
+        );
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn stall_large_private_rich_answer_leaves_an_admission_window() {
+    use answers::pool::Lane;
+    let dir = TempDir::new("stall-rich-window");
+    let mut b = Bench::new(&dir, private_owner());
+    let settings = &mut b.slots.registry.person_mut(owner_chat()).settings;
+    settings.rich = true;
+    settings.group.rich = false;
+    struct HoldRich(Arc<DispatchProbe>);
+    impl Transport for HoldRich {
+        async fn execute(&self, op: &Op) -> Delivery {
+            if matches!(op, Op::Send { rich: Some(_), .. }) {
+                self.0.execute(op).await
+            } else {
+                self.0.fake.execute(op).await
+            }
+        }
+    }
+    let outbox = Outbox::per_chat(
+        Arc::new(HoldRich(b.transport.clone())),
+        FAST.into(),
+        FAST.into(),
+    );
+    b.slots.dispatch = delivery::Dispatch::new(outbox, b.slots.done_tx.clone());
+    let h = Running::start(&dir, b).await;
+    let held = h
+        .pool
+        .charge(Lane::Background(private_owner()), 960 << 10)
+        .unwrap();
+    h.post(&stop(A, Some(&"界".repeat(32768)))).await;
+    h.wait(|| h.probe.entered.load(Ordering::SeqCst)).await;
+    h.post(&stop(A, Some("fresh"))).await;
+    h.wait(|| h.sends("fresh").len() == 2).await;
+    // The test transport retains Bytes::from_owner with the journal lease.
+    let ops = std::mem::take(&mut *h.probe.fake.ops.lock().unwrap());
+    for forum in [group_topic(), b_200()] {
+        let posts: Vec<_> = ops.iter().filter(|op| op.posts() == Some(forum)).collect();
+        assert!(
+            matches!(posts.as_slice(), [Op::SendDocument { document, .. }, Op::Send { text, .. }]
+            if document.bytes.len() == 3 * 32768 && text == "fresh")
+        );
+    }
+    drop(ops);
+    drop(held);
+    h.probe.release.notify_one();
+    h.wait(|| h.pool.usage() == (0, 0)).await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn stall_private_delivery_budget_cannot_block_a_forum_tool() {
+    use answers::pool::Lane;
+    let dir = TempDir::new("stall-tool-budget");
+    let mut b = Bench::new(&dir, private_owner());
+    let pool = b
+        .slots
+        .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    let held: Vec<_> = (0..7)
+        .map(|_| {
+            pool.charge(Lane::Delivery(private_owner()), 224 << 10)
+                .unwrap()
+        })
+        .collect();
+    let mut agent = connect_typing(&mut b.slots, 1);
+    b.slots.conns.get_mut(&1).unwrap().reads = true;
+    b.slots.pump_streams();
+    assert!(matches!(
+        agent.try_recv(),
+        Ok(HubMsg::TranscriptRead { .. })
+    ));
+    b.slots.on_agent(stream_chunk(
+        A,
+        0,
+        vec![StreamLine {
+            end: 1,
+            items: finished_call("one", "tool"),
+        }],
+    ));
+    b.settle_for(Duration::from_millis(100)).await;
+    for forum in [group_topic(), b_200()] {
+        assert!(b.calls().iter().any(|op| matches!(op, Op::Stream {text, ..} if op.posts() == Some(forum) && text.contains("tool"))));
+    }
+    drop(held);
+    let worker = b.slots.stops.take().unwrap().worker;
+    worker.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stall_partial_primary_read_retries_only_the_unsent_suffix() {
+    use answers::pool::Lane;
+    use wire::StreamItem;
+    let dir = TempDir::new("stall-primary");
+    let mut slots = asked_slots(&dir);
+    let mut calls = capture_dispatch(&mut slots);
+    let pool = slots.stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    let held = pool
+        .charge(Lane::Background(Chat::GROUP), (1 << 20) - 20000)
+        .unwrap();
+    let lines: Vec<_> = ["first", &"a".repeat(4096), "last"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| StreamLine {
+            end: (i + 1) as u64,
+            items: vec![StreamItem::Note { text: text.into() }],
+        })
+        .collect();
+    slots.on_agent(stream_chunk(A, 0, lines.clone()));
+    let first = accept_streams(&mut slots, &all_work(&mut calls));
+    assert_eq!(first.len(), 1, "no later small job can pass the refusal");
+    assert_eq!(stream_offset(&slots), Some(1));
+    drop(held);
+    tokio::time::advance(slots.options.stream_retry).await;
+    let (tx, mut agent) = mpsc::channel(8);
+    slots.conns.get_mut(&1).unwrap().to_agent = tx;
+    slots.pump_streams();
+    assert!(matches!(
+        agent.try_recv(),
+        Ok(HubMsg::TranscriptRead { from: Some(1), .. })
+    ));
+    slots.on_agent(stream_chunk(A, 1, lines[1..].to_vec()));
+    let retry = accept_streams(&mut slots, &all_work(&mut calls));
+    assert_eq!(retry.len(), 2);
+    assert_eq!(stream_offset(&slots), Some(3));
+    let worker = slots.stops.take().unwrap().worker;
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn stall_primary_refusal_stops_read_ahead_while_an_answer_is_in_flight() {
+    let dir = TempDir::new("stall-primary-marker");
+    let mut slots = asked_slots(&dir);
+    let mut calls = capture_dispatch(&mut slots);
+    slots.on_agent(stream_chunk(A, 0, turn_lines("question", 1, 2)));
+    slots.on_hook(&stop(A, Some("answer")));
+    assert_eq!(all_work(&mut calls).len(), 2);
+    slots.on_stream_done(A, 1, None);
+    let live = slots.streams.get_mut(A).unwrap();
+    assert_eq!(live.unanswered(), 1);
+    live.next_read = None;
+    let (tx, mut agent) = mpsc::channel(8);
+    slots.conns.get_mut(&1).unwrap().to_agent = tx;
+    slots.pump_streams();
+    assert!(
+        agent.try_recv().is_err(),
+        "must not read beyond a failed prefix"
+    );
+    slots.streams.get_mut(A).unwrap().answered(2, true);
+    slots.stream_answered(A);
+    assert!(slots.streams[A].rewind_at.is_some());
+}
+
+#[tokio::test]
+async fn stall_status_backlog_leaves_room_for_a_full_forum_turn() {
+    let dir = TempDir::new("stall-status");
+    let mut b = Bench::new(&dir, private_owner());
+    b.slots
+        .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    let op = message_op(group_topic(), "status".into());
+    let held = (0..17)
+        .filter_map(|_| {
+            b.slots
+                .reserve_dispatch(Some(Chat::GROUP), &op, false, false, true)
+                .ok()
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    assert!(!held.is_empty());
+    let mut text = message_op(group_topic(), "x".repeat(4096));
+    if let Op::Send { html, .. } = &mut text {
+        *html = Some("x".repeat(4096));
+    }
+    assert!(
+        b.slots
+            .reserve_dispatch(Some(Chat::GROUP), &text, false, false, false)
+            .is_ok()
+    );
+    let worker = b.slots.stops.take().unwrap().worker;
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn stall_slow_finish_must_not_park_a_transient_reservation_failure() {
+    use answers::pool::Lane;
+    let dir = TempDir::new("stall-slow-finish");
+    let mut b = Bench::new(&dir, private_owner());
+    b.slots.options.allowlist = [7].into_iter().collect();
+    b.slots.registry.sessions.get_mut(A).unwrap().stream = None;
+    let pool = b
+        .slots
+        .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    let mut done = b.slots.done_rx.take().unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth = EventId::new();
+    let (tx, mut hooks) = mpsc::channel(8);
+    let http = tokio::spawn(ingress::serve_admitted(
+        listener,
+        Secret::parse(auth.as_str()).unwrap(),
+        tx,
+        pool.clone(),
+        None,
+    ));
+    let post = stop(A, Some("admitted"));
+    tokio::join!(
+        async {
+            b.slots.accept_input(hooks.recv().await.unwrap());
+            b.slots.on_done(done.recv().await.unwrap());
+        },
+        Running::request(addr, &auth, &post)
+    );
+    http.abort();
+    b.slots.pump_answers();
+    // The writer started all three attempts. Deny only their render buffers.
+    let mut starts = Vec::new();
+    for _ in 0..3 {
+        starts.push(
+            tokio::time::timeout(WAIT, done.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let full = pool
+        .charge(Lane::Interactive(private_owner()), 4000 << 10)
+        .unwrap();
+    for event in starts {
+        b.slots.on_done(event);
+    }
+    b.slots.pump_answers();
+    let mut results = Vec::new();
+    for _ in 0..3 {
+        let report = tokio::time::timeout(WAIT, done.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(report, Done::StopWritten(_)),
+            "no physical request under pressure"
+        );
+        results.push(report);
+    }
+    drop(full);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    b.slots.pump_answers();
+    for event in results {
+        b.slots.on_done(event);
+    }
+    b.slots.pump_answers();
+    b.transport.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.usage() != (0, 0) {
+            b.slots.on_done(done.recv().await.unwrap());
+            b.slots.pump_answers();
+        }
+    })
+    .await
+    .expect("transient error parked the barrier");
+    assert_eq!(b.sends("admitted").len(), 3);
+    let worker = b.slots.stops.take().unwrap().worker;
+    worker.await.unwrap();
+}
+
 struct Running {
     pool: answers::pool::Pool,
     probe: Arc<DispatchProbe>,
@@ -189,6 +521,137 @@ impl Running {
         self.control.send(Control::Stop).unwrap();
         self.actor.await.unwrap();
         self.http.abort();
+    }
+}
+
+#[tokio::test]
+async fn stall_private_cannot_exhaust_fresh_forum_stops_or_replay_on_restart() {
+    use wire::StreamItem;
+    let dir = TempDir::new("stall-private-admitted");
+    let old = stop(A, Some("old"));
+    let store = RegistryStore::open(dir.path()).unwrap();
+    let turns = MAX_QUEUED_MESSAGES as u64 / 2 + 2;
+    for restart in [false, true] {
+        let mut b = Bench::new(&dir, private_owner());
+        if restart {
+            let registry = store.load(GroupChat::UNIT).unwrap();
+            let stream = registry.sessions[A].stream.clone().unwrap();
+            assert_eq!(stream.offset, Some(0));
+            assert_eq!(stream.mirrors.len(), 2);
+            assert!(stream.mirrors.iter().all(|v| v.offset == Some(3 * turns)));
+            b.slots.registry.sessions.get_mut(A).unwrap().stream = Some(stream);
+        }
+        b.slots.options.hold_answer = Duration::from_secs(30);
+        b.slots.options.stream_every = Duration::from_secs(3600);
+        let mut agent = connect_typing(&mut b.slots, 1);
+        b.slots.conns.get_mut(&1).unwrap().reads = true;
+        let h = Running::start(&dir, b).await;
+        if restart {
+            h.post(&old).await;
+        }
+        // Every Stop traverses loopback HTTP, the writer, dispatch barriers
+        // and both schedulers. The private transport never completes a call.
+        let range = if restart { turns..turns + 1 } else { 0..turns };
+        for i in range {
+            let label = if i == 0 {
+                "old".to_owned()
+            } else {
+                format!("answer {i}")
+            };
+            if i == 0 {
+                h.post(&old).await;
+            } else {
+                h.post(&stop(A, Some(&label))).await;
+            }
+            let tool = format!("tool {i}");
+            loop {
+                let Some(HubMsg::TranscriptRead { from: Some(at), .. }) =
+                    tokio::time::timeout(Duration::from_secs(5), agent.recv())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected a transcript read")
+                };
+                if at < 3 * i {
+                    assert!(restart && at == 0, "unexpected replay at {at}");
+                    h.agents
+                        .send(stream_chunk(A, at, turn_lines("old question", 1, 2)))
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                assert_eq!(at, 3 * i);
+                h.agents
+                    .send(stream_chunk(
+                        A,
+                        at,
+                        vec![
+                            StreamLine {
+                                end: at + 1,
+                                items: vec![StreamItem::Prompt {
+                                    text: format!("question {i}"),
+                                }],
+                            },
+                            StreamLine {
+                                end: at + 2,
+                                items: finished_call(&tool, &tool),
+                            },
+                            StreamLine {
+                                end: at + 3,
+                                items: vec![StreamItem::TurnEnd],
+                            },
+                        ],
+                    ))
+                    .await
+                    .unwrap();
+                break;
+            }
+            for forum in [group_topic(), b_200()] {
+                h.wait(|| h.sends(&label).contains(&forum)).await;
+                let calls = h.probe.fake.ops.lock().unwrap();
+                let recent = calls
+                    .iter()
+                    .filter(|op| op.posts() == Some(forum))
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>();
+                assert!(
+                    matches!(recent.as_slice(), [Op::Send { text: a, .. }, Op::Stream {text: t, ..}, Op::Stream {text: q, ..}] if a == &label && t == &format!("tool {i} ✓") && q == &format!("> question {i}")),
+                    "incorrect order at turn {i}: {recent:?}"
+                );
+            }
+            if !restart {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(60)).await;
+                tokio::time::resume();
+            }
+        }
+        assert!(h.probe.entered.load(Ordering::SeqCst));
+        // The slow cursor doesn't reach the last turn. Its own hold expires
+        // without delaying the forum or needing another inbound message.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        if restart {
+            assert!(h.sends("old").is_empty());
+            h.probe.release.notify_one();
+            h.wait(|| h.pool.usage() == (0, 0)).await;
+        }
+        let (slots, bytes) = h.pool.peak();
+        assert!(slots < MAX_QUEUED_MESSAGES && bytes <= answers::pool::SHARED_BYTES);
+        h.shutdown().await;
+        let journal = Store::open(dir.path(), BotKey(1)).unwrap();
+        let pending = journal.pending().count();
+        assert!((1..MAX_QUEUED_MESSAGES / 2).contains(&pending));
+        assert!(
+            journal
+                .pending()
+                .all(|p| p.copies.iter().all(|c| match c.target.place.chat {
+                    Chat::Private(_) =>
+                        matches!(c.state, answers::State::Missing | answers::State::Unknown),
+                    Chat::Group(_) => c.state == answers::State::Confirmed,
+                }))
+        );
     }
 }
 
@@ -344,7 +807,7 @@ async fn rich_refusal_then_unknown_second_part_preserves_the_confirmed_prefix() 
     h.post(&post).await;
     // The following answer can only pass a durable outcome on each view.
     h.post(&stop(A, Some("following"))).await;
-    h.wait(|| h.sends("following").len() == 3 && h.pool.usage().0 == 1)
+    h.wait(|| h.sends("following").len() == 3 && h.pool.usage() == (0, 0))
         .await;
     let ops = h.probe.fake.ops();
     let sent = |place| {

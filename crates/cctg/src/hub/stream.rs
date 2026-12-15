@@ -1285,6 +1285,27 @@ impl Live {
         self.next
     }
 
+    /// No journal copy was admitted for this view. The observed cursor
+    /// owns the pairing; retaining a marker behind a stalled primary would
+    /// grow the waiting list with every turn completed by another view.
+    pub fn detach_marker(&mut self, number: u64) {
+        if let Some(i) = self.waiting.iter().position(|entry| {
+            matches!(entry,
+                Entry::Message { number: n, answer: Some(held), .. }
+                    if *n == number && held.stop.is_some()
+            )
+        }) {
+            self.waiting.remove(i);
+            // Preserve barrier()'s single snapshot for adjacent idle reads.
+            if i > 0
+                && matches!(self.waiting.get(i), Some(Entry::Barrier { .. }))
+                && matches!(self.waiting[i - 1], Entry::Barrier { .. })
+            {
+                self.waiting.remove(i - 1);
+            }
+        }
+    }
+
     pub fn answer_boundary(&self, number: u64) -> Option<(u64, Instant)> {
         self.waiting.iter().find_map(|entry| match entry {
             Entry::Message {

@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn stall_recovered_volatile_metadata_yields_to_fresh_delivery_without_replay() {
+    let dir = TempDir::new("stall-journal");
+    let mut store = open(&dir);
+    let lost = stop();
+    let unknown = stop();
+    for key in [lost, unknown] {
+        submit(&mut store, key, "token=opaque", &[dm()]).unwrap();
+    }
+    let sent = store.start(unknown, dm()).unwrap();
+    drop((sent, store));
+    let mut store = open(&dir);
+    assert_eq!(store.pending().count(), 2);
+    store.limit = store.used;
+    for _ in 0..2 {
+        let fresh = stop();
+        submit(&mut store, fresh, "current", &[forum()]).unwrap();
+        let send = store.start(fresh, forum()).unwrap();
+        store.finish(send.part, Outcome::Confirmed).unwrap();
+    }
+    drop(store);
+    let mut store = open(&dir);
+    for key in [lost, unknown] {
+        assert_eq!(
+            submit(&mut store, key, "token=opaque", &[dm()]),
+            Ok(Ack::Duplicate)
+        );
+        assert!(store.start(key, dm()).is_err());
+    }
+    assert!(!on_disk(&dir, "token=opaque"));
+}
+
+#[test]
 fn volatile_pressure_leaves_staging_room_and_rejected_id_can_retry() {
     let dir = TempDir::new("answer-staging");
     let mut store = open(&dir);

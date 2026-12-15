@@ -18,6 +18,7 @@ const OVERHEAD: usize = 1024; // lease, admission key, waiter/channel, bookkeepi
 pub enum Lane {
     Background(Chat),
     Feedback(Chat),
+    Status(Chat),
     Admission,
     Delivery(Chat),
     Interactive(Chat),
@@ -30,6 +31,7 @@ struct Usage {
     peak: (usize, usize),
     bytes: usize,
     background: HashMap<Chat, (usize, usize)>,
+    background_bytes: usize,
     joining: HashMap<Key, Joining>,
     volatile: (usize, usize),
 }
@@ -149,10 +151,17 @@ impl Pool {
 impl Usage {
     fn add(&mut self, lane: Lane, slots: usize, bytes: usize) -> Result<(), Error> {
         let (limit, ceiling) = match lane {
-            Lane::Background(_) => (SLOTS - 48, 1536 << 10),
+            // Bound background traffic itself, not unrelated leases. A slow
+            // answer or status must not consume another chat's stream budget.
+            Lane::Background(_) => {
+                if bytes > (1536usize << 10).saturating_sub(self.background_bytes) {
+                    return Err(Error::Full);
+                }
+                (SLOTS - 48, SHARED_BYTES - MAX_HOOK_BODY - (256 << 10))
+            }
             // Delayed answer parts count against total memory, not just background
             // traffic. Let feedback use delivery headroom, never the prompt reserve.
-            Lane::Feedback(_) => (SLOTS - 16, SHARED_BYTES - (256 << 10)),
+            Lane::Feedback(_) | Lane::Status(_) => (SLOTS - 16, SHARED_BYTES - (256 << 10)),
             Lane::Admission => (
                 SLOTS - 16,
                 SHARED_BYTES - (128 << 10) - MAX_HOOK_BODY - 2 * OVERHEAD,
@@ -163,12 +172,22 @@ impl Usage {
         if self.count + slots > limit || bytes > ceiling.saturating_sub(self.bytes) {
             return Err(Error::Full);
         }
-        if let Lane::Background(chat) | Lane::Feedback(chat) = lane {
+        if let Lane::Background(chat) | Lane::Feedback(chat) | Lane::Status(chat) = lane {
             let (n, used) = self.background.get(&chat).copied().unwrap_or_default();
-            if n + slots > MAX_QUEUED_MESSAGES / 2 || used + bytes > BACKGROUND_CHAT_BYTES {
+            // Leave room for turn content in the chat itself. Live status
+            // revisions can be regenerated; streams must retry in order.
+            let chat_bytes = if matches!(lane, Lane::Status(_)) {
+                BACKGROUND_CHAT_BYTES / 2
+            } else {
+                BACKGROUND_CHAT_BYTES
+            };
+            if n + slots > MAX_QUEUED_MESSAGES / 2 || used + bytes > chat_bytes {
                 return Err(Error::Full);
             }
             self.background.insert(chat, (n + slots, used + bytes));
+            if matches!(lane, Lane::Background(_)) {
+                self.background_bytes += bytes;
+            }
         }
         self.count += slots;
         self.bytes += bytes;
@@ -183,7 +202,10 @@ impl Usage {
     fn remove(&mut self, lane: Lane, slots: usize, bytes: usize) {
         self.count -= slots;
         self.bytes -= bytes;
-        if let Lane::Background(chat) | Lane::Feedback(chat) = lane {
+        if let Lane::Background(chat) | Lane::Feedback(chat) | Lane::Status(chat) = lane {
+            if matches!(lane, Lane::Background(_)) {
+                self.background_bytes -= bytes;
+            }
             let item = self.background.get_mut(&chat).expect("leased");
             item.0 -= slots;
             item.1 -= bytes;

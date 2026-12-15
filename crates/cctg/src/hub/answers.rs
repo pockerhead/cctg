@@ -214,6 +214,16 @@ impl Pending {
             })
     }
 
+    /// A volatile copy that can never be attempted again needs its receipt,
+    /// not the body. Never use this for a live attempt or a durable answer.
+    fn fenced(&self) -> bool {
+        !self.durable
+            && self
+                .copies
+                .iter()
+                .all(|c| !matches!(c.state, State::Ready | State::InFlight))
+    }
+
     fn done(&self) -> bool {
         self.copies
             .iter()
@@ -426,8 +436,15 @@ impl Store {
         }
         let body = if pending.durable { text.as_str() } else { "" };
         let bytes = body.len();
-        if !self.fits(targets.len(), bytes) {
-            return Err(Error::Full);
+        // Keep diagnostic detail until the journal needs room. Missing RAM
+        // bodies and ambiguous attempts cannot be replayed after a restart;
+        // collapse only those to ordinary dedup receipts, oldest first.
+        while !self.fits(targets.len(), bytes) {
+            let Some(i) = self.entries.iter().position(|e| e.pending.fenced()) else {
+                return Err(Error::Full);
+            };
+            drop(self.read_body(i)?);
+            self.receipt(i)?;
         }
         let seq = self.next;
         let next = seq.checked_add(1).ok_or(Error::Full)?;
@@ -567,18 +584,26 @@ impl Store {
     }
 
     fn replace(&mut self, i: usize, pending: Pending, text: &str) -> Result<(), Error> {
-        let seq = self.entries[i].seq;
         if pending.done() {
-            self.journal.write(seq, pending.key, None, "")?;
-            self.used -= HEADER + self.entries.remove(i).bytes;
-            self.completed.push_back((seq, pending.key));
-            self.prune()?;
-        } else {
-            let checksum = self.journal.write(seq, pending.key, Some(&pending), text)?;
-            self.entries[i].pending = pending;
-            self.entries[i].checksum = checksum;
+            return self.receipt(i);
         }
+        let entry = &mut self.entries[i];
+        entry.checksum = self
+            .journal
+            .write(entry.seq, pending.key, Some(&pending), text)?;
+        if pending.fenced() {
+            entry.memory = None;
+        }
+        entry.pending = pending;
         Ok(())
+    }
+
+    fn receipt(&mut self, i: usize) -> Result<(), Error> {
+        let entry = &self.entries[i];
+        self.journal.write(entry.seq, entry.pending.key, None, "")?;
+        self.completed.push_back((entry.seq, entry.pending.key));
+        self.used -= HEADER + self.entries.remove(i).bytes;
+        self.prune()
     }
 
     fn prune(&mut self) -> Result<(), Error> {

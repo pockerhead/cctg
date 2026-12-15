@@ -57,6 +57,10 @@ impl Track {
         }
     }
 
+    pub fn retrying(&self) -> bool {
+        self.retry.is_some()
+    }
+
     pub fn ready(&self) -> bool {
         self.former.is_none()
             && self.retry.is_none()

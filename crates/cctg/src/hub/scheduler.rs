@@ -80,7 +80,9 @@
 //! rich from then on.
 //!
 //! A ready ordinary message is served after a bounded run of unmetered jobs,
-//! while a ready permission prompt always remains first.
+//! while a ready permission prompt always remains first. On a shared chat
+//! budget every fifth attempt also checks for a minute-old message head:
+//! direct traffic must not starve tools and the answers behind them forever.
 //!
 //! Metered ops (new messages) take a token from the group message bucket.
 //! Edits, reactions and topic mutations have no published limit, but they
@@ -1731,6 +1733,7 @@ pub struct Scheduler<T> {
     debounce_max: Duration,
     deferred_until: Option<Instant>,
     consecutive_unmetered: usize,
+    since_fifo: usize,
     /// Requests into the group since the last status refresh went.
     since_refresh: usize,
     /// When topic calls and foreground edits both wait, a topic call goes
@@ -1790,6 +1793,7 @@ impl<T: Transport> Scheduler<T> {
             debounce_max: limits.debounce_max,
             deferred_until: None,
             consecutive_unmetered: 0,
+            since_fifo: 0,
             since_refresh: 0,
             topic_turn: true,
             broken: HashSet::new(),
@@ -2106,6 +2110,25 @@ impl<T: Transport> Scheduler<T> {
         {
             return Pick::Now(Lane::Edit(index));
         }
+        if self.since_fifo == MAX_CONSECUTIVE_UNMETERED {
+            let mut queues = HashSet::new();
+            if let Some((index, _)) = self
+                .message
+                .iter()
+                .enumerate()
+                .filter(|(index, job)| {
+                    queues.insert(job.op.queue())
+                        && now.duration_since(job.queued_at) >= Duration::from_secs(60)
+                        && self
+                            .ready_at(*index, message_ready, edit_ready)
+                            .max(self.due(*index))
+                            <= now
+                })
+                .min_by_key(|(_, job)| job.queued_at)
+            {
+                return Pick::Now(Lane::Message(index));
+            }
+        }
         let message = self.next_message(now, message_ready, edit_ready);
         // With one budget for the group (TASK-068) turn content written into
         // a message is no new message here: it waits its turn below.
@@ -2360,6 +2383,7 @@ impl<T: Transport> Scheduler<T> {
 
     fn debit_class(&mut self, op: &Op, lane: Lane, started: Instant) {
         if !matches!(op, Op::AnswerCallback { .. }) && self.group.is_some() {
+            self.since_fifo = (self.since_fifo + 1) % (MAX_CONSECUTIVE_UNMETERED + 1);
             self.since_refresh = if op.background() {
                 0
             } else {
@@ -3406,6 +3430,28 @@ mod tests {
                 assert_eq!(calls[14].at - calls[2].at, Duration::from_secs(60));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stall_direct_traffic_cannot_starve_a_tool_and_the_answer_behind_it() {
+        let fake = Fake::new(&[]);
+        let (scheduler, outbox) = Scheduler::new(fake.clone(), Limits::private());
+        let tool = in_chat(private(), line(1, "tool"));
+        drop(outbox.submit_as(tool, Priority::Background, None).await);
+        drop(outbox.submit(in_chat(private(), send(1, "answer"))).await);
+        for _ in 0..180 {
+            drop(outbox.submit(in_chat(private(), send(2, "traffic"))).await);
+        }
+        drop(outbox);
+        scheduler.run().await;
+        let calls = fake.calls();
+        let times = calls
+            .iter()
+            .filter(|c| c.op.place() == Some(Place::topic(private(), 1)))
+            .map(|c| c.at)
+            .collect::<Vec<_>>();
+        assert_eq!(sent_texts(&fake, 1), ["tool", "answer"]);
+        assert!(times[1] < Duration::from_secs(120), "{times:?}");
     }
 
     #[tokio::test(start_paused = true)]
