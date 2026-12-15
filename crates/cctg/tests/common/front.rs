@@ -91,6 +91,8 @@ pub struct Fake {
     pub created: AtomicUsize,
     /// Every call gets a 600 s `retry_after`: the scheduler's queue waits.
     pub flood: AtomicBool,
+    /// File uploads are refused with a synthetic 400 (TASK-128).
+    pub fail_sends: AtomicBool,
     /// Every executed op with the message id it got.
     pub log: std::sync::Mutex<Vec<(Op, i64)>>,
 }
@@ -129,6 +131,17 @@ impl Transport for Fake {
         self.ops.fetch_add(1, Ordering::SeqCst);
         if self.flood.load(Ordering::SeqCst) {
             return Err(ApiError::RetryAfter(Duration::from_secs(600)));
+        }
+        if self.fail_sends.load(Ordering::SeqCst)
+            && matches!(
+                op,
+                Op::SendDocument { .. } | Op::SendPhoto { .. } | Op::SendAlbum { .. }
+            )
+        {
+            return Err(ApiError::Telegram {
+                code: 400,
+                description: "Bad Request: synthetic refusal".to_owned(),
+            });
         }
         let id = 1000 + self.next_id.fetch_add(1, Ordering::SeqCst);
 
@@ -175,6 +188,7 @@ pub struct Book {
     pub first_id: String,
     pub second: wire::Secret,
     pub agent: wire::Secret,
+    pub agent_id: String,
 }
 
 pub fn book(name: &str) -> Book {
@@ -195,6 +209,7 @@ pub fn book(name: &str) -> Book {
         first_id: first.id,
         second: second.secret,
         agent: agent.secret,
+        agent_id: agent.id,
     }
 }
 

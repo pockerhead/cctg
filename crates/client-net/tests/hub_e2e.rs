@@ -59,9 +59,17 @@ fn tls() -> (Acceptor, CertPin) {
 struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
+        Self::named("")
+    }
+    fn named(tag: &str) -> Self {
+        let suffix = if tag.is_empty() {
+            String::new()
+        } else {
+            format!("-{tag}")
+        };
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
-            .join(format!("client-net-fixture-{}", std::process::id()));
+            .join(format!("client-net-fixture-{}{suffix}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -155,6 +163,7 @@ impl Hub {
             },
         );
         let fleet = slots.fleet_asks();
+        let attachments = slots.attachment_asks(state.clone());
         let front = Front {
             uploads: Default::default(),
             fleet: fleet.clone(),
@@ -170,7 +179,7 @@ impl Hub {
             live: slots.live_pages(),
             counters: slots.item_counters(),
             actions: slots.action_asks(),
-            attachments: None,
+            attachments,
         };
         let (agents, agent_rx) = mpsc::channel(64);
         let (hooks, hook_rx) = mpsc::channel(64);
@@ -357,11 +366,17 @@ struct Desk {
 }
 impl Desk {
     fn new() -> Self {
+        Self::with_store(Memory::default())
+    }
+    fn saved(saved: Saved) -> Self {
+        Self::with_store(Memory(Some(saved)))
+    }
+    fn with_store(store: Memory) -> Self {
         let (net, events) = transport();
         let (watches, received) = mpsc::unbounded_channel();
         let client = Client::new(
             Observed { net, watches },
-            Memory::default(),
+            store,
             ClientConfig {
                 backoff_base_ms: 5,
                 backoff_cap_ms: 30,
@@ -612,4 +627,122 @@ async fn tls_frame_limit_excludes_delimiter() {
         LinkEvent::Down { why: Down::TooLong }
     ));
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn attachment_download_over_real_tcp_reaches_client_core() {
+    use cctg::wire::Role;
+    use cctg_client_core::{AttachmentOutcome, Target, TcpTarget};
+    let root = Dir::named("attachments");
+    let (tls, pin) = tls();
+    let devices = Devices::open(&root.0, None).unwrap();
+    let owner = PrivateChat::of_user(OWNER_FIXTURE);
+    let agent = devices.join(&devices.mint_code().unwrap(), "box").unwrap();
+    devices.set_owner(&agent.id, owner).unwrap();
+    let fcode = devices.mint_frontend_code(owner, "Fixture user").unwrap();
+    let front = devices.join_as(&fcode, "desk", Role::Frontend).unwrap();
+    let hub = Hub::start(&root, "attachments", &devices, &tls, LOCAL).await;
+    hub.hook_start(ID).await;
+    hub.wait_for_slot().await;
+
+    let saved = Saved::from_redeemed(
+        Target::Tcp(TcpTarget {
+            agent: hub.addr.to_string(),
+            hook: hub.hook.to_string(),
+            pin: Some(pin.to_string()),
+        }),
+        front.id.clone(),
+        front.secret.expose().to_owned(),
+        "Fixture user".into(),
+    )
+    .unwrap();
+    let mut desk = Desk::saved(saved);
+    desk.client.command(Command::Reconnect, desk.now(), 3);
+    desk.until(|d| {
+        matches!(d.client.phase(), Phase::Attached { .. })
+            && d.client.fleet().sessions.contains_key(ID)
+    })
+    .await;
+
+    // A raw agent link: registers with its enrolled device secret and then
+    // offers one file over the real wire.
+    let mut stream = BufReader::new(
+        HubAddr::pinned(&hub.addr.to_string(), pin)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    wire::write_msg(
+        stream.get_mut(),
+        &AgentMsg::Hello {
+            secret: agent.secret.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let register = serde_json::from_value(serde_json::json!({
+        "session_id": ID, "host": "box", "cwd": "/fixture/app"
+    }))
+    .unwrap();
+    wire::write_msg(stream.get_mut(), &AgentMsg::Register(register))
+        .await
+        .unwrap();
+    desk.until(|d| d.client.fleet().sessions.get(ID).is_some_and(|s| s.channel))
+        .await;
+    desk.client.command(
+        Command::WatchAttachments { session: ID.into() },
+        desk.now(),
+        3,
+    );
+    desk.until(|d| d.client.selected_attachment_session() == Some(ID))
+        .await;
+    let body = b"# TCP attachment\n\nreal client-core download\n";
+    wire::write_msg(
+        stream.get_mut(),
+        &AgentMsg::FileOffer {
+            transfer_id: 1,
+            name: "tcp.md".into(),
+            size: body.len() as u64,
+            caption: Some("tcp caption".into()),
+            parts: Vec::new(),
+            report: true,
+        },
+    )
+    .await
+    .unwrap();
+    for chunk in cctg::files::chunks(1, body) {
+        wire::write_msg(stream.get_mut(), &AgentMsg::FileChunk(chunk))
+            .await
+            .unwrap();
+    }
+    desk.until(|d| d.client.attachment_views().len() == 1).await;
+    let entry = desk.client.attachment_views()[0].clone();
+    assert_eq!(entry.name, "tcp.md");
+    assert_eq!(entry.caption.as_deref(), Some("tcp caption"));
+    assert_eq!(entry.size, body.len() as u64);
+    desk.client.command(
+        Command::DownloadAttachment {
+            session: ID.into(),
+            id: entry.id.clone(),
+        },
+        desk.now(),
+        3,
+    );
+    desk.until(|d| d.client.attachment_result(&entry.id).is_some())
+        .await;
+    let Some(AttachmentOutcome::Ready { id, name, bytes }) =
+        desk.client.take_attachment_result(&entry.id)
+    else {
+        panic!("ready download expected");
+    };
+    assert_eq!((id.as_str(), name.as_str()), (entry.id.as_str(), "tcp.md"));
+    assert_eq!(bytes, body);
+    assert_eq!(
+        entry.sha256,
+        "fcf23b0959a71a7166205078dc322a1685cc3cf8dfede442286fc9569584228e"
+    );
+    drop(desk);
+    drop(stream);
+    hub.stop().await;
 }
