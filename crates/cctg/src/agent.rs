@@ -2303,8 +2303,10 @@ fn apply_answer(state: &mut TransferState, answer: &Answer, post_chunks: bool) -
             .iter()
             .map(|part| {
                 let mut status = receipt_status(*part);
+                // Only a confirmed refusal is a proven "Telegram did not take
+                // it"; an unknown copy stays unconfirmed even when stored.
                 if receipt.is_final
-                    && status != PartStatus::Confirmed
+                    && status == PartStatus::Rejected
                     && part.stored == Some(FileStorageState::Available)
                 {
                     status = PartStatus::Stored;
@@ -3003,6 +3005,14 @@ async fn upload_several(
             .await;
             one_by_one |= fallback;
             lost |= stopped;
+            if lost {
+                // The link went during the previous group: this file was
+                // never offered and must not look like a waiting transfer.
+                results[index].status = PartStatus::Rejected;
+                results[index].reason =
+                    Some("The cctg hub link is gone; nothing was sent.".to_owned());
+                continue;
+            }
         }
         group_bytes += file.bytes.len() as u64;
         group.push((index, file));
@@ -7482,5 +7492,111 @@ mod tests {
         assert!(text.starts_with("0 of 2 files sent"), "{text}");
         assert!(text.contains("not confirmed"), "{text}");
         assert!(!text.contains("2 of 2"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_group_never_leaves_the_next_file_pending() {
+        let dir = crate::hub::testdir::TempDir::new("agent-lost-flush");
+        let mut paths = Vec::new();
+        for n in 0..wire::MAX_ALBUM + 1 {
+            let path = dir.path().join(format!("f{n}.txt"));
+            std::fs::write(&path, b"x").unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let call = FileCall {
+            id: serde_json::json!(1),
+            paths,
+            caption: None,
+        };
+        let (outbox, mut link) = mpsc::channel(QUEUE);
+        let (events, mut uploads) = mpsc::unbounded_channel();
+        let albums = watch::channel(true).1;
+        let sending =
+            tokio::spawn(
+                async move { upload(&call, &albums, &outbox, &mut uploads, None, None).await },
+            );
+        let Some(AgentMsg::FileOffer { parts, .. }) = link.recv().await else {
+            panic!("an album offer first");
+        };
+        assert_eq!(parts.len(), wire::MAX_ALBUM);
+        events.send(Upload::Lost).unwrap();
+        let (text, is_error) = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.starts_with("0 of 11 files sent"),
+            "no file was sent after the link dropped: {text}"
+        );
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("- ")).count(),
+            11,
+            "{text}"
+        );
+        assert!(
+            !text.contains("with the cctg hub"),
+            "the file after the flushed group was never offered: {text}"
+        );
+        assert!(
+            text.lines().skip(1).all(|line| line.contains("not sent:")),
+            "{text}"
+        );
+        assert!(is_error);
+        assert!(
+            link.try_recv().is_err(),
+            "nothing is offered after the link dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_unknown_file_does_not_claim_telegram_refused_it() {
+        let dir = crate::hub::testdir::TempDir::new("agent-stored-unknown");
+        let file = dir.path().join("report.md");
+        let body = b"# Report\n\nsynthetic only\n";
+        std::fs::write(&file, body).unwrap();
+        let call = FileCall {
+            id: serde_json::json!(1),
+            paths: vec![file.to_string_lossy().into_owned()],
+            caption: None,
+        };
+        let (outbox, mut link) = mpsc::channel(QUEUE);
+        let (events, mut uploads) = mpsc::unbounded_channel();
+        let albums = watch::channel(true).1;
+        let sending =
+            tokio::spawn(
+                async move { upload(&call, &albums, &outbox, &mut uploads, None, None).await },
+            );
+        let (transfer_id, _) = read_offer_chunks(&mut link).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Accepted,
+                parts: Vec::new(),
+                receipt: None,
+            })
+            .unwrap();
+        let _ = drain_chunks(&mut link, body.len() as u64).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Other,
+                parts: Vec::new(),
+                receipt: Some(FileReceipt {
+                    is_final: true,
+                    parts: vec![FilePartReceipt {
+                        unknown: true,
+                        stored: Some(FileStorageState::Available),
+                        ..Default::default()
+                    }],
+                }),
+            })
+            .unwrap();
+        let (text, is_error) = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((text.as_str(), is_error), (UNCONFIRMED, false));
+        assert!(!text.contains("did not take"), "{text}");
+        assert!(link.try_recv().is_err(), "no transfer is sent again");
     }
 }
