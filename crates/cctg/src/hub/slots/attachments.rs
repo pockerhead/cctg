@@ -78,7 +78,9 @@ pub(super) struct Grant {
     pub session: String,
     pub binding: u64,
     pub proof: SourceProof,
-    pub sole_owner: Option<PrivateChat>,
+    /// The allowlist generation at the offer, for proofs that rest on the
+    /// sole-user premise: any change invalidates them for good.
+    pub allowlist_generation: Option<u64>,
     pub transfer_id: u64,
 }
 
@@ -163,12 +165,24 @@ pub(super) struct Attachments {
 }
 
 impl Attachments {
+    /// Records need pruning on a rights change even with no subscriber.
     pub(super) fn active(&self) -> bool {
-        self.store.is_some() && !self.subs.is_empty()
+        self.store.is_some()
+            && (!self.records.is_empty() || !self.writes.is_empty() || !self.reads.is_empty())
     }
 
     pub(super) fn has_service(&self) -> bool {
         self.store.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn first_expiry(&self) -> Option<Instant> {
+        self.records.values().find_map(|record| record.expires_at)
     }
 
     fn token(&mut self) -> u64 {
@@ -285,13 +299,16 @@ impl Slots {
         if !no_conflicting_private_view(slot_entry, proof.owner) {
             return None;
         }
+        let allowlist_generation = proof
+            .sole_premise
+            .then(|| self.options.allowlist.generation());
         Some(Grant {
             conn,
             slot,
             session,
             binding: slot_entry.root_epoch,
             proof,
-            sole_owner,
+            allowlist_generation,
             transfer_id,
         })
     }
@@ -320,7 +337,13 @@ impl Slots {
         let Some(devices) = self.options.devices.as_ref() else {
             return false;
         };
-        devices.source_active(&grant.proof, grant.sole_owner)
+        if grant
+            .allowlist_generation
+            .is_some_and(|generation| generation != self.options.allowlist.generation())
+        {
+            return false;
+        }
+        devices.source_active(&grant.proof, self.sole_owner())
     }
 
     /// Whether an active conn/session still matches the grant before a

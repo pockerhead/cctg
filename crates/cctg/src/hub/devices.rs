@@ -229,6 +229,9 @@ pub struct SourceProof {
     pub owner: PrivateChat,
     /// Nonpersistent generation of the active record; shared is always 0.
     pub generation: u64,
+    /// The owner came from the single-user premise (shared secret or an
+    /// ownerless legacy record), not an explicit device owner (TASK-128).
+    pub sole_premise: bool,
 }
 
 struct Inner {
@@ -642,6 +645,7 @@ impl Devices {
                     enrolled: Some(id.to_owned()),
                     owner,
                     generation,
+                    sole_premise: device.owner.is_none(),
                 })
             }
             None => {
@@ -651,6 +655,7 @@ impl Devices {
                     enrolled: None,
                     owner,
                     generation: 0,
+                    sole_premise: true,
                 })
             }
         }

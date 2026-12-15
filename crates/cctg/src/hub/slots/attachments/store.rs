@@ -227,6 +227,7 @@ struct Meta {
     keys: HashMap<DedupKey, KeyState>,
     seen_order: VecDeque<DedupKey>,
     free_override: Option<u64>,
+    max_bytes: u64,
 }
 
 struct Inner {
@@ -273,6 +274,7 @@ impl AttachmentStore {
                     keys: HashMap::new(),
                     seen_order: VecDeque::new(),
                     free_override: None,
+                    max_bytes: MAX_DISK_BYTES,
                 }),
                 reserved_bytes: AtomicU64::new(0),
                 disk_reserved: AtomicU64::new(0),
@@ -285,6 +287,11 @@ impl AttachmentStore {
     #[cfg(test)]
     pub fn set_free_for_tests(&self, bytes: Option<u64>) {
         self.inner.meta().free_override = bytes;
+    }
+
+    #[cfg(test)]
+    pub fn set_disk_limit_for_tests(&self, bytes: u64) {
+        self.inner.meta().max_bytes = bytes;
     }
 
     /// Reserves a whole batch atomically: limits, per-session parts, dedup
@@ -329,7 +336,7 @@ impl AttachmentStore {
         // Whole batches only: an old group goes completely or stays.
         while meta.committed_parts + meta.pending_parts + count > MAX_QUEUED_MESSAGES
             || meta.session_parts.get(session).copied().unwrap_or(0) + count > MAX_ALBUM
-            || self.inner.reserved_bytes.load(Ordering::Acquire) + total > MAX_DISK_BYTES
+            || self.inner.reserved_bytes.load(Ordering::Acquire) + total > meta.max_bytes
         {
             let Some(group) = evict_oldest(&mut meta, now) else {
                 return Err(Refused::Full);
@@ -715,6 +722,84 @@ mod tests {
         assert!(matches!(again, Err(Refused::Duplicate)));
         let other = store.prepare("d:s", "sess", 1, 100, &specs, Instant::now());
         assert!(other.is_ok());
+    }
+
+    #[test]
+    fn ttl_is_exactly_fifteen_minutes_and_reads_never_extend_it() {
+        let dir = TempDir::new("attach-store-ttl");
+        let store = AttachmentStore::new(dir.path()).unwrap();
+        store.set_free_for_tests(Some(STATE_RESERVE + (16 << 20)));
+        let before = Instant::now();
+        let group = write_one(&store, "sess", 1, 0, b"body").unwrap();
+        let after = Instant::now();
+        let expires = group.expires_at();
+        assert!(
+            expires >= before + TTL && expires <= after + TTL,
+            "the ttl starts at Ready and is exactly 15 minutes"
+        );
+        let opened = store.open(group.group(), expires - Duration::from_millis(1));
+        assert!(opened.is_some());
+        assert_eq!(group.expires_at(), expires, "reads never extend the ttl");
+        assert_eq!(
+            opened.unwrap().read_at(0, 0, 10).unwrap(),
+            Some(b"body".to_vec())
+        );
+        assert!(store.open(group.group(), expires).is_none());
+        let expired = store.tick(expires);
+        assert_eq!(expired, vec![group.group()]);
+        assert!(!store.contains(group.group(), expires));
+        // The open handle still pins the reservation until it is dropped.
+        assert_eq!(store.reserved_bytes().0, 4);
+        drop(group);
+        assert_eq!(store.reserved_bytes().0, 0);
+    }
+
+    #[test]
+    fn a_bytes_quota_evicts_whole_transfers_not_parts() {
+        let dir = TempDir::new("attach-store-quota-bytes");
+        let store = AttachmentStore::new(dir.path()).unwrap();
+        store.set_free_for_tests(Some(STATE_RESERVE + (16 << 20)));
+        store.set_disk_limit_for_tests(100);
+        let album = [spec(0, 30), spec(1, 30)];
+        let (prepared, evicted) = store
+            .prepare("d:a", "s1", 1, 1, &album, Instant::now())
+            .unwrap();
+        assert!(evicted.is_empty());
+        let first = AttachmentStore::write_blocking(
+            prepared,
+            Bytes::from(vec![1u8; 60]),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        let first_id = first.group();
+        drop(first);
+        assert_eq!(store.reserved_bytes(), (60, 60));
+        let (prepared, evicted) = store
+            .prepare("d:a", "s2", 1, 2, &album, Instant::now())
+            .unwrap();
+        assert_eq!(
+            evicted,
+            vec![first_id],
+            "the oldest whole transfer is evicted"
+        );
+        assert!(!store.contains(first_id, Instant::now()));
+        let second = AttachmentStore::write_blocking(
+            prepared,
+            Bytes::from(vec![2u8; 60]),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(store.reserved_bytes(), (60, 60));
+        assert_eq!(
+            second.read_at(0, 0, 10).unwrap(),
+            Some(vec![2u8; 10]),
+            "both parts of the new transfer stay"
+        );
+        assert_eq!(second.read_at(1, 0, 10).unwrap(), Some(vec![2u8; 10]));
+        assert!(store.discard(second.group(), Instant::now()));
+        assert_eq!(store.reserved_bytes(), (60, 60));
+        drop(second);
+        assert_eq!(store.reserved_bytes(), (0, 0));
     }
 
     #[test]

@@ -187,6 +187,9 @@ pub struct Allowlist(Arc<RwLock<Lists>>);
 struct Lists {
     owners: Vec<i64>,
     members: Vec<i64>,
+    /// Changes whenever the member list changes: a legacy/shared source
+    /// proof tied to the sole-user premise never becomes valid again.
+    generation: u64,
 }
 
 impl Allowlist {
@@ -232,9 +235,14 @@ impl Allowlist {
         self.lists().members.len()
     }
 
+    /// A nonpersistent counter of member-list changes (TASK-128).
+    pub fn generation(&self) -> u64 {
+        self.lists().generation
+    }
+
     /// The members are `members` now; owners and repeats among them are
     /// dropped.
-    pub(crate) fn set_members(&self, members: impl IntoIterator<Item = PrivateChat>) {
+    pub fn set_members(&self, members: impl IntoIterator<Item = PrivateChat>) {
         let mut lists = self.0.write().unwrap_or_else(PoisonError::into_inner);
         let mut kept: Vec<i64> = Vec::new();
         for id in members.into_iter().map(PrivateChat::expose) {
@@ -242,7 +250,10 @@ impl Allowlist {
                 kept.push(id);
             }
         }
-        lists.members = kept;
+        if lists.members != kept {
+            lists.members = kept;
+            lists.generation = lists.generation.wrapping_add(1);
+        }
     }
 }
 
@@ -258,6 +269,7 @@ impl FromIterator<i64> for Allowlist {
         Self(Arc::new(RwLock::new(Lists {
             owners: ids,
             members: Vec::new(),
+            generation: 0,
         })))
     }
 }

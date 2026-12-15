@@ -16924,6 +16924,8 @@ impl Slots {
             .add_member(user, pending.name, pending.username);
         self.removed.remove(&user);
         self.publish_members();
+        self.prune_attachments(Instant::now());
+        self.publish_attachments();
         self.drop_proposals(user, people::ALREADY);
         info!(
             members = self.registry.members.len(),
@@ -16952,6 +16954,8 @@ impl Slots {
         self.forget_displays(Chat::Private(gone), None);
         self.dispatch.pause_answers(Chat::Private(gone));
         self.publish_members();
+        self.prune_attachments(Instant::now());
+        self.publish_attachments();
         self.remove_confirm.remove(&owner);
         self.remove_confirm.retain(|_, (armed, _)| *armed != key);
         self.drop_proposals(gone, people::STALE);
@@ -19894,6 +19898,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 
 #[cfg(test)]
 mod tests {
+    mod attachments;
     mod delivery_isolation;
     mod health;
     mod reply_admission;
