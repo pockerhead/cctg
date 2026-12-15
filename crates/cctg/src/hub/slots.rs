@@ -22028,13 +22028,21 @@ again"
                     }
                 )
             }) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                // live_slots has no actor loop. Deliver the separator acknowledgement
+                // before expecting the new session's prompt.
+                let done = slots.done_rx.as_mut().unwrap().recv().await.unwrap();
+                slots.on_done(done);
+                slots.pump();
             }
         };
         tokio::time::timeout(WAIT, wait)
             .await
             .expect("prompt in time");
         let ops = fake.ops();
+        let texts = topic_texts(&ops, 100);
+        let separator = texts.iter().position(|text| text.starts_with("── session"));
+        let prompt = texts.iter().position(|text| text.contains("after clear"));
+        assert!(separator.is_some() && separator < prompt, "{texts:?}");
         assert_eq!(
             ops.iter()
                 .filter(|op| matches!(
