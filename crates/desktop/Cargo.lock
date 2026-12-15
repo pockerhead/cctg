@@ -624,6 +624,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "serde_json",
+ "sha2",
  "time",
  "transcript",
  "wasm-bindgen",

@@ -1,6 +1,6 @@
 // Run on CI with headless Chromium. HTTP is loopback-only; Playwright mocks the WS peer.
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -24,6 +24,10 @@ const longItem = ({ start, end, answer }) => agentText(longOffset, [start, ...pa
 const attachedFrames = ['1:redeem', '2:hello', '2:attach_frontend'];
 const sessionFrames = [...attachedFrames, '2:read_items', '2:watch'];
 const reattachFrames = ['3:hello', '3:attach_frontend'];
+// TASK-128: a synthetic attachment for the browser download scene.
+const ATTACHMENT_BODY = Buffer.from('# Browser report\n\nsynthetic attachment bytes\n', 'utf8');
+const ATTACHMENT_SHA = createHash('sha256').update(ATTACHMENT_BODY).digest('hex');
+const ATTACHMENT_ID = '0123456789abcdef0123456789abcdef';
 const scenes = [
     { name: 'desk-fleet', width: 1440, height: 900 },
     { name: 'desk-session', width: 1440, height: 900, slot: 2, title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок' },
@@ -43,6 +47,11 @@ scenes.push(
     // caps, so the composer mounts; the mock peer paces one upload.
     { name: 'desk-paste', width: 1440, height: 900, slot: 2, title: '[atlas] indexer · Обновление индекса',
         request: 'Обновить индекс заметок', paste: true, caps: ['fleet', 'items', 'actions', 'files'] },
+    // TASK-128: one downloadable attachment; the mock peer answers the watch
+    // and the read, and Playwright captures the real browser download.
+    { name: 'desk-attachments', width: 1440, height: 900, slot: 2,
+        title: '[atlas] indexer · Обновление индекса', request: 'Обновить индекс заметок',
+        attachment: true, caps: ['fleet', 'items', 'attachments'] },
 );
 // Preserve the original wire cursor verbatim. Never round-trip a Rust u64
 // through Number, even though today's synthetic cursor is small.
@@ -65,6 +74,16 @@ function unreadFrame(read) {
         return `{"slot":${slot},"session":"${current_session}","generation":${generation},"state":"fresh","count":${count}${bounds}}`;
     });
     return `{"v":1,"type":"unread","cursor":${cursor},"revision":${read ? 2 : 1},"topics":[${topics}]}`;
+}
+function attachmentFrame(req, session) {
+    const cursor = /"cursor":\s*(\{[^}]+\})/.exec(snapshot)[1];
+    const entry = {
+        id: ATTACHMENT_ID, index: 0, name: 'report.md', size: ATTACHMENT_BODY.length,
+        caption: 'synthetic <img src=x onerror="window.__xss=true"> caption',
+        kind: 'document', sha256: ATTACHMENT_SHA, available: true, remaining_ms: 600000,
+        telegram: 'confirmed',
+    };
+    return `{"v":1,"type":"attachments","req":${req},"cursor":${cursor},"revision":1,"session":${JSON.stringify(session)},"entries":[${JSON.stringify(entry)}]}`;
 }
 const rejected = '/sample\nвторая строка';
 const TYPES = {
@@ -235,6 +254,7 @@ try {
             // read_items + watch pair and the switch back is silent.
             ...(scene.unread ? ['2:viewed', '2:submit', '2:submit'] : []),
             ...(scene.paste ? ['2:read_items', '2:watch', '2:file_start', '2:file_chunk'] : []),
+            ...(scene.attachment ? ['2:watch_attachments', '2:read_attachment', '2:unwatch_attachments'] : []),
         ];
         const session = scene.slot ? slots[scene.slot - 1].current_session : null;
         // The sessions the scene's read_items/watch pairs belong to, in
@@ -255,6 +275,8 @@ try {
         let gpu = false;
         // The paste scene's one upload, captured by the mock peer.
         let upload = null;
+        let attachmentWatchReq = null;
+        let mainNavigations = 0;
         try {
             const page = await browser.newPage({
                 viewport: { width: scene.width, height: scene.height }, deviceScaleFactor: 1,
@@ -279,6 +301,33 @@ try {
                 }, uiPrefs);
             }
             page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
+            page.on('framenavigated', frame => {
+                if (frame === page.mainFrame()) mainNavigations += 1;
+            });
+            page.on('request', request => {
+                const url = request.url();
+                if (url.startsWith('data:') ||
+                    (url.includes('://') && !url.startsWith(base) && !url.startsWith('blob:'))) {
+                    errors.push(`unexpected request: ${url}`);
+                }
+            });
+            if (scene.attachment) {
+                await page.addInitScript(() => {
+                    window.__objectUrls = { created: [], revoked: [] };
+                    window.__xss = false;
+                    const create = URL.createObjectURL.bind(URL);
+                    const revoke = URL.revokeObjectURL.bind(URL);
+                    URL.createObjectURL = blob => {
+                        const url = create(blob);
+                        window.__objectUrls.created.push({ url, size: blob.size, type: blob.type });
+                        return url;
+                    };
+                    URL.revokeObjectURL = url => {
+                        window.__objectUrls.revoked.push(url);
+                        revoke(url);
+                    };
+                });
+            }
             page.on('console', message => {
                 if (message.type() === 'error') errors.push(`console: ${message.text()}`);
                 if (message.text() === 'rune-client backend=BrowserWebGpu') gpu = true;
@@ -354,6 +403,23 @@ try {
                             assert.equal(msg.from, 20);
                             socket.send(JSON.stringify({ v: 1, type: 'live', session: msg.session,
                                 page: { from: 20, to: 40, items: [agentText(20, liveText, true)] } }));
+                        } else if (msg.type === 'watch_attachments') {
+                            assert.ok(scene.attachment, 'an unexpected attachment watch');
+                            assert.equal(msg.session, session);
+                            attachmentWatchReq = msg.req;
+                            socket.send(attachmentFrame(msg.req, session));
+                        } else if (msg.type === 'read_attachment') {
+                            assert.ok(scene.attachment, 'an unexpected attachment read');
+                            assert.equal(msg.session, session);
+                            assert.equal(msg.id, ATTACHMENT_ID);
+                            assert.equal(msg.offset, 0);
+                            assert.equal(msg.watch_req, attachmentWatchReq);
+                            socket.send(JSON.stringify({ v: 1, type: 'attachment_chunk', req: msg.req,
+                                session, id: ATTACHMENT_ID, offset: 0,
+                                data: ATTACHMENT_BODY.toString('base64') }));
+                        } else if (msg.type === 'unwatch_attachments') {
+                            assert.ok(scene.attachment, 'an unexpected attachment unwatch');
+                            assert.equal(msg.req, attachmentWatchReq);
                         } else if (msg.type === 'file_start') {
                             assert.ok(scene.paste, 'an unexpected upload');
                             assert.equal(msg.session, session);
@@ -495,6 +561,36 @@ try {
             } else if (scene.slot) {
                 await selectSession();
                 await waitSession();
+                if (scene.attachment) {
+                    await mirror.getByText('report.md', { exact: true }).waitFor();
+                    await mirror.getByText(/Telegram: подтверждено/).waitFor();
+                    await mirror.getByText(/synthetic <img src=x/).waitFor();
+                    await click(mirror.getByRole('button', { name: 'Скачать', exact: true }));
+                    await mirror.getByRole('button', { name: 'Сохранить', exact: true }).waitFor();
+                    assert.equal(await page.locator('img[src="x"]').count(), 0);
+                    assert.equal(await page.evaluate(() => window.__xss), false);
+                    const downloadPromise = page.waitForEvent('download');
+                    await click(mirror.getByRole('button', { name: 'Сохранить', exact: true }));
+                    const download = await downloadPromise;
+                    assert.equal(download.suggestedFilename(), 'report.md');
+                    const saved = await readFile(await download.path());
+                    assert.deepEqual(saved, ATTACHMENT_BODY);
+                    assert.equal(createHash('sha256').update(saved).digest('hex'), ATTACHMENT_SHA);
+                    assert.equal(mainNavigations, 1, 'no navigation on save');
+                    assert.equal(page.url(), `${base}/?cpu=${run.cpu}`);
+                    await mirror.getByText('Передано браузеру.', { exact: true }).waitFor();
+                    const urls = await page.evaluate(() => window.__objectUrls);
+                    assert.equal(urls.created.length, 1, 'one temporary Blob URL');
+                    assert.equal(urls.created[0].size, ATTACHMENT_BODY.length);
+                    assert.equal(urls.created[0].type, 'application/octet-stream');
+                    await page.waitForFunction(() => window.__objectUrls.revoked.length >= 1,
+                        null, { timeout: 10000 });
+                    const revoked = await page.evaluate(() => window.__objectUrls);
+                    assert.ok(revoked.revoked.includes(revoked.created[0].url),
+                        'the object URL is revoked after the browser took the Blob');
+                    assert.equal(await page.locator('a[download]').count(), 0);
+                    await shot();
+                }
                 const start = scene.long && mirror.getByText(scene.long.start, { exact: true });
                 const end = scene.long && mirror.getByText(scene.long.end, { exact: true });
                 if (scene.long?.answer === false) {

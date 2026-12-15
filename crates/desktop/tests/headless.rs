@@ -2,8 +2,9 @@ use cctg_client_core::{
     Detail, Down, LinkEvent, Phase,
     item::{Diff, Item, ItemBody, ItemPage, Origin, ToolKind},
     proto::{
-        ActionOutcome, CAP_ACTIONS, CAP_FILES, CAP_FLEET, CAP_INTERRUPT, CAP_ITEMS, FrontMsg,
-        HubFrontMsg, RefusalKind, decode_up, encode, file_chunk_frame,
+        ActionOutcome, AttachmentEntry, AttachmentKind, CAP_ACTIONS, CAP_ATTACHMENTS, CAP_FILES,
+        CAP_FLEET, CAP_INTERRUPT, CAP_ITEMS, FrontMsg, HubFrontMsg, ReadError, RefusalKind,
+        TelegramFileState, attachment_chunk_frame, decode_up, encode, file_chunk_frame,
     },
     protocol_fleet::{
         Behavior, Body, Child, ChildKind, Cursor, Event, InteractionKey, InteractionState,
@@ -4167,4 +4168,575 @@ fn the_composer_block_is_keyed_by_the_root() {
         find(&rt, &format!("composer-block-{PARENT}")).is_none(),
         "the previous root's block is gone"
     );
+}
+
+// ------------------------------------------------- TASK-128: attachments in the conversation
+
+const ATTACH_ID: &str = "att1";
+const ATTACH_BODY: &[u8] = b"hello";
+const ATTACH_CAPS: &[&str] = &[CAP_FLEET, CAP_ITEMS, CAP_ACTIONS, CAP_ATTACHMENTS];
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn attachment_entry(
+    id: &str,
+    name: &str,
+    body: &[u8],
+    caption: Option<&str>,
+    telegram: TelegramFileState,
+) -> AttachmentEntry {
+    AttachmentEntry {
+        id: id.into(),
+        index: 0,
+        group: None,
+        name: name.into(),
+        size: body.len() as u64,
+        caption: caption.map(str::to_owned),
+        kind: AttachmentKind::Document,
+        sha256: sha256_hex(body),
+        available: true,
+        remaining_ms: 600_000,
+        telegram,
+    }
+}
+
+fn drained_up(wire: &FakeTransport) -> Vec<FrontMsg> {
+    wire.drain()
+        .into_iter()
+        .filter_map(|sent| match sent {
+            Sent::Frame(bytes) => decode_up(&bytes).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+fn open_with_requests(rt: &mut Ui, wire: &FakeTransport, slot: u32) -> (u64, Option<u64>) {
+    open(rt, slot);
+    let frames = drained_up(wire);
+    let watch = frames
+        .iter()
+        .find_map(|msg| match msg {
+            FrontMsg::WatchAttachments { req, session } if session == PARENT => Some(*req),
+            _ => None,
+        })
+        .expect("watch request");
+    let read = frames.iter().find_map(|msg| match msg {
+        FrontMsg::ReadItems { req, session, .. } if session == PARENT => Some(*req),
+        _ => None,
+    });
+    (watch, read)
+}
+
+fn attachment_runtime(size: (f32, f32)) -> (Ui, FakeTransport, u64) {
+    let (mut rt, wire) = runtime(size);
+    join_with(&mut rt, &wire, ATTACH_CAPS);
+    hub_fleet(&mut rt);
+    let (req, _) = open_with_requests(&mut rt, &wire, 1);
+    (rt, wire, req)
+}
+
+fn push_attachments(
+    rt: &mut Ui,
+    req: u64,
+    revision: u64,
+    session: &str,
+    entries: Vec<AttachmentEntry>,
+) {
+    let cursor = rt.state.client.fleet().cursor().expect("fleet cursor");
+    frame(
+        rt,
+        HubFrontMsg::Attachments {
+            req,
+            cursor,
+            revision,
+            session: session.into(),
+            entries,
+        },
+    );
+}
+
+fn attachment_read_request(wire: &FakeTransport) -> u64 {
+    let frames = drained_up(wire);
+    frames
+        .iter()
+        .find_map(|msg| match msg {
+            FrontMsg::ReadAttachment { req, .. } => Some(*req),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("attachment read request; got {frames:?}"))
+}
+
+fn send_attachment_block(rt: &mut Ui, req: u64, id: &str, offset: u64, data: &[u8]) {
+    frame(rt, attachment_chunk_frame(req, PARENT, id, offset, data));
+}
+
+fn download_ready(rt: &mut Ui, wire: &FakeTransport, id: &str, body: &[u8]) {
+    click(rt, &format!("attachment-download-{id}"));
+    let req = attachment_read_request(wire);
+    send_attachment_block(rt, req, id, 0, body);
+    assert!(
+        find(rt, &format!("attachment-save-{id}")).is_some(),
+        "the save button after a ready download"
+    );
+}
+
+fn resolve_save_dialog(rt: &mut Ui, path: Option<std::path::PathBuf>) {
+    {
+        let (kind, options) = rt.file_dialog().expect("a save dialog");
+        assert!(matches!(kind, rune::FileDialogKind::Save));
+        assert_eq!(options.file_name.as_deref(), Some("report.md"));
+    }
+    rt.resolve_file_dialog(path).expect("resolve the dialog");
+    settle(rt);
+}
+
+fn temp_path(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "cctg-desktop-attachment-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir.join("report.md")
+}
+
+#[test]
+fn attachments_show_for_the_selected_root_in_both_details_and_narrow_layouts() {
+    for size in [(1440.0, 900.0), (390.0, 844.0)] {
+        let (mut rt, wire, req) = attachment_runtime(size);
+        let entry = attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            Some("synthetic caption"),
+            TelegramFileState::Confirmed,
+        );
+        push_attachments(&mut rt, req, 1, PARENT, vec![entry]);
+        assert_eq!(rt.state.detail, Detail::Brief);
+        assert!(find(&rt, "attachment-att1").is_some(), "Brief: {size:?}");
+        assert!(has(&rt, "report.md"));
+        assert!(has(&rt, "документ · 5 Б"));
+        assert!(has(&rt, "synthetic caption"));
+        assert!(has(&rt, "Telegram: подтверждено"));
+        assert!(find(&rt, "attachment-download-att1").is_some());
+        let card = find(&rt, "attachment-att1").expect("card");
+        let [x, _, width, height] = card.rect;
+        assert!(
+            x >= -0.5 && x + width <= size.0 + 0.5 && width > 50.0 && height > 20.0,
+            "{size:?}: rect={:?}",
+            card.rect
+        );
+        // Empty transcript: the card stays outside the virtual rows.
+        command(&mut rt, "brief");
+        assert_eq!(rt.state.detail, Detail::Full);
+        assert!(find(&rt, "attachment-att1").is_some(), "Full: {size:?}");
+        assert!(has(&rt, "report.md"));
+        let _ = wire;
+    }
+}
+
+#[test]
+fn an_unavailable_transcript_still_shows_the_selected_roots_attachments() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ATTACH_CAPS);
+    hub_fleet(&mut rt);
+    let (req, read) = open_with_requests(&mut rt, &wire, 1);
+    frame(
+        &mut rt,
+        HubFrontMsg::ItemsFailed {
+            req: read.expect("read request"),
+            why: ReadError::Unavailable,
+        },
+    );
+    push_attachments(
+        &mut rt,
+        req,
+        1,
+        PARENT,
+        vec![attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            None,
+            TelegramFileState::Pending,
+        )],
+    );
+    assert!(has(&rt, "Нет живой сессии в этой папке"));
+    assert!(find(&rt, "attachment-att1").is_some());
+    assert!(has(&rt, "Telegram: ожидает"));
+}
+
+#[test]
+fn attachments_are_hidden_on_fleet_and_for_a_child_feed() {
+    let (mut rt, wire, req) = attachment_runtime((1440.0, 900.0));
+    push_attachments(
+        &mut rt,
+        req,
+        1,
+        PARENT,
+        vec![attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            None,
+            TelegramFileState::Confirmed,
+        )],
+    );
+    assert!(find(&rt, "attachment-att1").is_some());
+    click(&mut rt, "back-fleet");
+    assert!(find(&rt, "attachment-att1").is_none());
+    assert!(rt.state.client.attachment_views().is_empty());
+    // Open the root again, then its finished subagent child.
+    let (req2, _) = open_with_requests(&mut rt, &wire, 1);
+    push_attachments(
+        &mut rt,
+        req2,
+        1,
+        PARENT,
+        vec![attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            None,
+            TelegramFileState::Confirmed,
+        )],
+    );
+    assert!(find(&rt, "attachment-att1").is_some());
+    const CHILD: &str = "sidebar-child-1-Subagent-a0000000000000002";
+    const NESTED: &str = "sidebar-child-1-Nested-nested-fixture";
+    rt.update(|_, tx| tx.focus("sidebar-slot-1", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Right);
+    rt.update(|s, _| {
+        s.children_open.insert(PARENT.into());
+    });
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus(CHILD, true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.open.as_ref().and_then(|key| key.agent.clone()),
+        Some(AGENT.to_owned()),
+        "child feed opened"
+    );
+    assert!(find(&rt, "attachment-att1").is_none());
+    assert!(rt.state.client.attachment_views().is_empty());
+    // A nested run opens its own session feed, never the root's files.
+    rt.update(|_, tx| tx.focus(NESTED, true));
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.open.as_ref().map(|key| key.session.as_str()),
+        Some("nested-fixture"),
+        "nested feed opened"
+    );
+    assert!(find(&rt, "attachment-att1").is_none());
+    assert!(rt.state.client.attachment_views().is_empty());
+}
+
+#[test]
+fn attachments_are_hidden_in_a_historical_preview() {
+    use cctg_client_core::proto::{AnswerId, CAP_UNREAD, UnreadState, UnreadTopic};
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(
+        &mut rt,
+        &wire,
+        &[
+            CAP_FLEET,
+            CAP_ITEMS,
+            CAP_ACTIONS,
+            CAP_ATTACHMENTS,
+            CAP_UNREAD,
+        ],
+    );
+    hub_fleet(&mut rt);
+    let topics = [1u32, 4, 5, 3, 2]
+        .into_iter()
+        .map(|slot| {
+            let count = u64::from(slot == 1);
+            let first = (count > 0).then_some(AnswerId {
+                offset: 0,
+                index: 0,
+            });
+            UnreadTopic {
+                slot,
+                session: rt.state.client.fleet().slots[&slot]
+                    .current_session
+                    .clone()
+                    .unwrap(),
+                generation: 7,
+                count,
+                first,
+                last: first,
+                state: UnreadState::Fresh,
+            }
+        })
+        .collect();
+    frame(
+        &mut rt,
+        HubFrontMsg::Unread {
+            cursor: Cursor { epoch: 1, seq: 11 },
+            revision: 1,
+            topics,
+        },
+    );
+    let (req, read) = open_with_requests(&mut rt, &wire, 1);
+    if let Some(read) = read {
+        items(&mut rt, read, vec![answer(10, "Main answer".into())], 20);
+    }
+    push_attachments(
+        &mut rt,
+        req,
+        1,
+        PARENT,
+        vec![attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            None,
+            TelegramFileState::Confirmed,
+        )],
+    );
+    assert!(find(&rt, "attachment-att1").is_some());
+    assert!(find(&rt, "jump-unread").is_some());
+    click(&mut rt, "jump-unread");
+    assert!(find(&rt, "return-feed").is_some(), "preview active");
+    assert!(find(&rt, "attachment-att1").is_none());
+    assert!(rt.state.client.attachment_views().is_empty());
+}
+
+#[test]
+fn downloading_progress_cancel_failure_and_missing_states_are_visible() {
+    let (mut rt, wire, req) = attachment_runtime((1440.0, 900.0));
+    push_attachments(
+        &mut rt,
+        req,
+        1,
+        PARENT,
+        vec![attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            Some("synthetic caption"),
+            TelegramFileState::Confirmed,
+        )],
+    );
+    click(&mut rt, "attachment-download-att1");
+    let first = attachment_read_request(&wire);
+    assert!(has(&rt, "Скачивание: 0 Б из 5 Б"));
+    assert!(find(&rt, "attachment-cancel-att1").is_some());
+    click(&mut rt, "attachment-cancel-att1");
+    assert!(has(&rt, "Скачать не удалось: отменено"));
+    assert!(find(&rt, "attachment-download-att1").is_some());
+    // A failed block reports the failure without old metadata.
+    click(&mut rt, "attachment-download-att1");
+    let second = attachment_read_request(&wire);
+    assert_ne!(second, first);
+    frame(
+        &mut rt,
+        HubFrontMsg::AttachmentFailed {
+            req: second,
+            why: cctg_client_core::proto::AttachmentFailure::Unavailable,
+        },
+    );
+    assert!(has(&rt, "Скачать не удалось: файл недоступен"));
+    // A replacement without the id leaves the fixed unavailable marker.
+    push_attachments(&mut rt, req, 2, PARENT, vec![]);
+    assert!(has(&rt, "Файл недоступен"));
+    assert!(find(&rt, "attachment-missing-att1").is_some());
+    assert!(find(&rt, "attachment-att1").is_none());
+}
+
+#[test]
+fn saving_an_attachment_writes_the_exact_bytes_and_clears_the_notice_on_a_root_change() {
+    let path = temp_path("save");
+    let (mut rt, wire, req) = attachment_runtime((1440.0, 900.0));
+    let entry = attachment_entry(
+        ATTACH_ID,
+        "report.md",
+        ATTACH_BODY,
+        None,
+        TelegramFileState::Confirmed,
+    );
+    let expected_sha = entry.sha256.clone();
+    push_attachments(&mut rt, req, 1, PARENT, vec![entry]);
+    download_ready(&mut rt, &wire, ATTACH_ID, ATTACH_BODY);
+    click(&mut rt, "attachment-save-att1");
+    resolve_save_dialog(&mut rt, Some(path.clone()));
+    let saved = std::fs::read(&path).expect("saved file");
+    assert_eq!(saved, ATTACH_BODY);
+    assert_eq!(sha256_hex(&saved), expected_sha);
+    assert!(has(&rt, "Файл сохранён."));
+    // Switching the selected root drops the previous root's save notice.
+    open(&mut rt, 4);
+    assert_eq!(
+        rt.state.client.selected_attachment_session(),
+        Some("worker")
+    );
+    assert!(!has(&rt, "Файл сохранён."));
+    assert!(find(&rt, "attachment-notice").is_none());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn saving_cancelled_and_existing_targets_are_honest() {
+    let (mut rt, wire, req) = attachment_runtime((1440.0, 900.0));
+    push_attachments(
+        &mut rt,
+        req,
+        1,
+        PARENT,
+        vec![attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            None,
+            TelegramFileState::Confirmed,
+        )],
+    );
+    download_ready(&mut rt, &wire, ATTACH_ID, ATTACH_BODY);
+    // Cancel: no file, no false "saved".
+    click(&mut rt, "attachment-save-att1");
+    resolve_save_dialog(&mut rt, None);
+    assert!(!has(&rt, "Файл сохранён."));
+    assert!(rt.file_dialog().is_none());
+    // Existing target: never overwritten, notice says so.
+    let path = temp_path("clobber");
+    std::fs::write(&path, b"keep").expect("existing file");
+    download_ready(&mut rt, &wire, ATTACH_ID, ATTACH_BODY);
+    click(&mut rt, "attachment-save-att1");
+    resolve_save_dialog(&mut rt, Some(path.clone()));
+    assert_eq!(std::fs::read(&path).expect("kept"), b"keep");
+    assert!(has(&rt, "место уже занято"));
+    assert!(!has(&rt, "Файл сохранён."));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn a_session_change_while_the_save_dialog_is_open_refuses_the_save() {
+    let path = temp_path("stale");
+    let (mut rt, wire, req) = attachment_runtime((1440.0, 900.0));
+    push_attachments(
+        &mut rt,
+        req,
+        1,
+        PARENT,
+        vec![attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            None,
+            TelegramFileState::Confirmed,
+        )],
+    );
+    download_ready(&mut rt, &wire, ATTACH_ID, ATTACH_BODY);
+    click(&mut rt, "attachment-save-att1");
+    assert!(rt.file_dialog().is_some());
+    open(&mut rt, 4);
+    resolve_save_dialog(&mut rt, Some(path.clone()));
+    assert!(!path.exists(), "no bytes written after the root changed");
+    assert!(has(&rt, "Сессия сменилась, файл не сохранён."));
+    assert!(!has(&rt, "Файл сохранён."));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn attachment_status_updates_do_not_touch_rows_focus_cursor_or_the_draft() {
+    let (mut rt, wire) = runtime((1440.0, 900.0));
+    join_with(&mut rt, &wire, ATTACH_CAPS);
+    hub_fleet(&mut rt);
+    let (req, read) = open_with_requests(&mut rt, &wire, 1);
+    items(
+        &mut rt,
+        read.expect("read request"),
+        vec![
+            answer(0, "First row".into()),
+            answer(10, "Second row".into()),
+        ],
+        20,
+    );
+    let row_keys = |rt: &Ui| -> Vec<String> {
+        elements(rt)
+            .into_iter()
+            .filter_map(|e| e.key)
+            .filter(|key| key.starts_with("msg-"))
+            .collect()
+    };
+    let focused_key = |rt: &Ui| -> Option<String> {
+        elements(rt)
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+    };
+    let anchor = find(&rt, "conversation").expect("conversation").rect;
+    click(&mut rt, "composer");
+    assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+    typed(&mut rt, "черновик");
+    let before_rows = row_keys(&rt);
+    assert_eq!(before_rows.len(), 2);
+    assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+    wire.drain();
+
+    push_attachments(
+        &mut rt,
+        req,
+        1,
+        PARENT,
+        vec![attachment_entry(
+            ATTACH_ID,
+            "report.md",
+            ATTACH_BODY,
+            None,
+            TelegramFileState::Confirmed,
+        )],
+    );
+    assert_eq!(row_keys(&rt), before_rows);
+    assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+    assert_eq!(
+        find(&rt, "conversation").expect("conversation").rect,
+        anchor
+    );
+    assert!(wire.drain().iter().all(|sent| match sent {
+        Sent::Frame(bytes) => !matches!(
+            decode_up(bytes),
+            Ok(FrontMsg::Viewed { .. } | FrontMsg::Submit { .. })
+        ),
+        _ => true,
+    }));
+    rt.update(|_, tx| tx.focus("attachment-download-att1", true));
+    settle(&mut rt);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("attachment-download-att1"),
+        "download focus"
+    );
+    typed(&mut rt, " ");
+    let read_req = attachment_read_request(&wire);
+    let after_click = focused_key(&rt);
+    assert_eq!(row_keys(&rt), before_rows);
+    assert_eq!(
+        find(&rt, "conversation").expect("conversation").rect,
+        anchor
+    );
+    send_attachment_block(&mut rt, read_req, ATTACH_ID, 0, b"he");
+    assert_eq!(row_keys(&rt), before_rows);
+    assert_eq!(focused_key(&rt), after_click);
+    let next = attachment_read_request(&wire);
+    send_attachment_block(&mut rt, next, ATTACH_ID, 2, b"llo");
+    assert_eq!(row_keys(&rt), before_rows);
+    assert_eq!(focused_key(&rt), after_click);
+    // The draft still submits as typed.
+    click(&mut rt, "composer");
+    key(&mut rt, Key::Enter);
+    let frames = sent_frames(&wire);
+    let [FrontMsg::Submit { text, session, .. }] = frames.as_slice() else {
+        panic!("expected a submit, got {frames:?}");
+    };
+    assert_eq!((session.as_str(), text.as_str()), (PARENT, "черновик"));
 }

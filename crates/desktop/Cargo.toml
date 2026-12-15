@@ -56,6 +56,7 @@ web-sys = { version = "=0.3.106", features = ["Window", "Document", "Location", 
 
 [dev-dependencies]
 cctg-client-core = { path = "../client-core", features = ["test-support"] }
+sha2 = "0.10"
 
 [features]
 hot = ["rune/hot"]
