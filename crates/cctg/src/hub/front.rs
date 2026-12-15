@@ -1292,6 +1292,11 @@ async fn relay(
                     && pending_read.as_ref().is_some_and(|pending| pending.req == req)
                 {
                     let pending = pending_read.take().expect("checked");
+                    // Re-check the device and owner right before the bytes
+                    // leave the link, as for every private frame.
+                    if let Some(reason) = access_denied(front, who) {
+                        return link.bye(reason).await;
+                    }
                     if link.attachments.as_ref().is_some_and(|a| {
                         a.req == pending.watch_req && a.session == pending.session
                     }) {

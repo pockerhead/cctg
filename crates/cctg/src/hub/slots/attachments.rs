@@ -282,6 +282,9 @@ impl Slots {
         let devices = self.options.devices.as_ref()?;
         let sole_owner = self.sole_owner();
         let proof = devices.source_proof(bound.enrolled.as_deref(), sole_owner)?;
+        if !no_conflicting_private_view(slot_entry, proof.owner) {
+            return None;
+        }
         Some(Grant {
             conn,
             slot,
@@ -304,6 +307,7 @@ impl Slots {
         if slot.archived
             || slot.current_session.as_deref() != Some(&grant.session)
             || slot.root_epoch != grant.binding
+            || !no_conflicting_private_view(slot, grant.proof.owner)
         {
             return false;
         }
@@ -911,40 +915,22 @@ impl Slots {
         self.attachments.dirty = false;
     }
 
-    /// Updates the Telegram aggregate of an attachment record from a file
-    /// answer (TASK-128).
+    /// Updates the Telegram aggregate of an attachment record from the
+    /// per-part state of a transfer (TASK-128), including a silent state
+    /// update that sends no answer to a legacy agent.
     pub(super) fn observe_file_reply(
         &mut self,
         conn: u64,
         transfer_id: u64,
-        outcome: FileOutcome,
-        parts: &[FileOutcome],
-        receipt: Option<&FileReceipt>,
+        state: &[FilePartReceipt],
     ) {
         let mut changed = false;
         for record in self.attachments.records.values_mut() {
             if record.grant.conn != conn || record.grant.transfer_id != transfer_id {
                 continue;
             }
-            if let Some(receipt) = receipt {
-                if receipt.parts.len() == record.telegram.len() {
-                    record.telegram = receipt.parts.clone();
-                    changed = true;
-                }
-            } else if matches!(outcome, FileOutcome::Sent | FileOutcome::Failed) {
-                let states = record.telegram.len();
-                let single = parts.is_empty();
-                for index in 0..states {
-                    let sent = if single && states == 1 {
-                        outcome == FileOutcome::Sent
-                    } else {
-                        parts
-                            .get(index)
-                            .is_some_and(|part| *part == FileOutcome::Sent)
-                    };
-                    record.telegram[index].confirmed = sent;
-                    record.telegram[index].rejected = !sent;
-                }
+            if state.len() == record.telegram.len() && record.telegram != state {
+                record.telegram = state.to_vec();
                 changed = true;
             }
         }
@@ -1083,6 +1069,18 @@ pub(super) fn source_key(proof: &SourceProof) -> String {
     }
 }
 
+/// A slot with a private view of another owner is ambiguous for private
+/// files: no attachment of it is stored or served (TASK-128).
+pub(super) fn no_conflicting_private_view(
+    slot: &crate::hub::registry::Slot,
+    owner: PrivateChat,
+) -> bool {
+    let own = Chat::Private(owner);
+    slot.views
+        .iter()
+        .all(|view| !view.chat.is_private() || view.chat == own)
+}
+
 /// Sanitized part plans for an offer (no photo detection yet).
 pub(super) fn offer_plans(name: &str, caption: Option<&str>, parts: &[FilePart]) -> Vec<PartPlan> {
     if parts.is_empty() {
@@ -1111,4 +1109,47 @@ pub(super) fn offer_plans(name: &str, caption: Option<&str>, parts: &[FilePart])
             kind: "document".to_owned(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::registry::{Slot, View};
+
+    fn slot_with(views: Vec<Chat>) -> Slot {
+        Slot {
+            host: "box".into(),
+            folder_key: "w".into(),
+            folder_name: "w".into(),
+            ordinal: 1,
+            current_session: None,
+            root_epoch: 0,
+            buffer: Default::default(),
+            views: views.into_iter().map(View::new).collect(),
+            dead_since: None,
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn a_private_view_of_another_owner_is_a_conflict() {
+        let anna = PrivateChat::of_user(1);
+        let boris = PrivateChat::of_user(2);
+        assert!(no_conflicting_private_view(
+            &slot_with(vec![Chat::GROUP]),
+            anna
+        ));
+        assert!(no_conflicting_private_view(
+            &slot_with(vec![Chat::GROUP, Chat::Private(anna)]),
+            anna
+        ));
+        assert!(!no_conflicting_private_view(
+            &slot_with(vec![Chat::GROUP, Chat::Private(boris)]),
+            anna
+        ));
+        assert!(!no_conflicting_private_view(
+            &slot_with(vec![Chat::Private(anna), Chat::Private(boris)]),
+            anna
+        ));
+    }
 }

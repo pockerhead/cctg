@@ -8109,20 +8109,16 @@ impl Slots {
 
     fn send_file_replies(&mut self, reply: Option<file_receipts::Reply>) {
         if let Some(reply) = reply {
-            self.observe_file_reply(
-                reply.conn,
-                reply.transfer_id,
-                reply.outcome,
-                &reply.parts,
-                reply.receipt.as_ref(),
-            );
-            self.answer(
-                reply.conn,
-                reply.transfer_id,
-                reply.outcome,
-                reply.parts,
-                reply.receipt,
-            );
+            self.observe_file_reply(reply.conn, reply.transfer_id, &reply.state);
+            if reply.deliver {
+                self.answer(
+                    reply.conn,
+                    reply.transfer_id,
+                    reply.outcome,
+                    reply.parts,
+                    reply.receipt,
+                );
+            }
         }
     }
 

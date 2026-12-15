@@ -213,7 +213,38 @@ async fn a_sent_document_is_downloadable_with_its_exact_hash_and_metadata() {
         entries: entries.clone(),
     })
     .unwrap();
-    assert!(!wire.contains("report.md") || !wire.contains("\\\\w\\\\"));
+    // The frame carries only the public entry fields: no source path, owner,
+    // transfer id, chat or Bot API id.
+    let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    let wire_entry = &value["entries"][0];
+    let keys: Vec<&str> = wire_entry
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(
+        keys.contains(&"name") && keys.contains(&"sha256"),
+        "{keys:?}"
+    );
+    for leaked in [
+        "path",
+        "owner",
+        "transfer_id",
+        "chat",
+        "message_id",
+        "file_id",
+        "token",
+    ] {
+        assert!(
+            !value.to_string().contains(leaked),
+            "leaked {leaked}: {wire}"
+        );
+    }
+    assert!(
+        !wire.contains("\\\\\\\\"),
+        "no local path separates in {wire}"
+    );
     let bytes = download(&mut front, watch_req, &entry.id, body.len()).await;
     assert_eq!(bytes, body);
     assert_eq!(sha_hex(&bytes), entry.sha256);

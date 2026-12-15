@@ -69,13 +69,18 @@ struct Closed {
     until: Instant,
 }
 
-/// One answer to send to an agent.
+/// One answer to send to an agent, or a silent state update for the
+/// attachment metadata when a legacy agent must not hear a false verdict.
 pub(super) struct Reply {
     pub conn: u64,
     pub transfer_id: u64,
     pub outcome: FileOutcome,
     pub parts: Vec<FileOutcome>,
     pub receipt: Option<FileReceipt>,
+    /// Per-part state for the attachment list, independent of the wire text.
+    pub state: Vec<FilePartReceipt>,
+    /// `false`: observe the state only, send no `file_answer` to the agent.
+    pub deliver: bool,
 }
 
 #[derive(Default)]
@@ -205,8 +210,10 @@ impl FileReceipts {
             parts: Vec::new(),
             receipt: Some(FileReceipt {
                 is_final: false,
-                parts: snapshot,
+                parts: snapshot.clone(),
             }),
+            state: snapshot,
+            deliver: true,
         })
     }
 
@@ -259,8 +266,10 @@ impl FileReceipts {
             parts: Vec::new(),
             receipt: Some(FileReceipt {
                 is_final: false,
-                parts: snapshot,
+                parts: snapshot.clone(),
             }),
+            state: snapshot,
+            deliver: true,
         })
     }
 
@@ -300,8 +309,10 @@ impl FileReceipts {
             parts: Vec::new(),
             receipt: Some(FileReceipt {
                 is_final: false,
-                parts: snapshot,
+                parts: snapshot.clone(),
             }),
+            state: snapshot,
+            deliver: true,
         })
     }
 
@@ -310,23 +321,29 @@ impl FileReceipts {
         let record = self.records.remove(&id)?;
         self.open.remove(&(record.conn, record.transfer_id));
         self.remember(record.conn, record.transfer_id, now);
-        let receipt = snapshot(&record);
-        let determined = receipt.iter().all(|part| !part.pending && !part.unknown);
+        let state = snapshot(&record);
+        let determined = state.iter().all(|part| !part.pending && !part.unknown);
         if !determined {
             // A legacy agent hears nothing and waits out SENT_WAIT; an agent
-            // that asked for receipts gets the honest final state.
-            return record.report.then_some(Reply {
+            // that asked for receipts gets the honest final state. With a
+            // stored copy the silent state still updates its Telegram mark.
+            if !record.report && record.stored.is_none() {
+                return None;
+            }
+            return Some(Reply {
                 conn: record.conn,
                 transfer_id: record.transfer_id,
                 outcome: FileOutcome::Other,
                 parts: Vec::new(),
-                receipt: Some(FileReceipt {
+                receipt: record.report.then(|| FileReceipt {
                     is_final: true,
-                    parts: receipt,
+                    parts: state.clone(),
                 }),
+                state,
+                deliver: record.report,
             });
         }
-        let sent: Vec<bool> = receipt.iter().map(|part| part.confirmed).collect();
+        let sent: Vec<bool> = state.iter().map(|part| part.confirmed).collect();
         let any = sent.iter().any(|&sent| sent);
         let stored_maybe = record.stored.as_ref().is_some_and(|states| {
             states.iter().any(|state| {
@@ -342,11 +359,9 @@ impl FileReceipts {
             .stored
             .as_ref()
             .is_some_and(|states| states.contains(&FileStorageState::Available));
-        if !any && !record.report && stored_maybe {
-            // Bytes already reached the hub's temporary store: a legacy
-            // agent must not hear a false "nothing was sent" and retry.
-            return None;
-        }
+        // Bytes already reached the hub's temporary store: a legacy agent
+        // must not hear a false "nothing was sent" and retry.
+        let silent = !any && !record.report && stored_maybe;
         let outcome = if any {
             FileOutcome::Sent
         } else if record.report && stored_available {
@@ -372,10 +387,12 @@ impl FileReceipts {
             transfer_id: record.transfer_id,
             outcome,
             parts,
-            receipt: record.report.then_some(FileReceipt {
+            receipt: record.report.then(|| FileReceipt {
                 is_final: true,
-                parts: receipt,
+                parts: state.clone(),
             }),
+            state,
+            deliver: !silent,
         })
     }
 
@@ -718,5 +735,29 @@ mod tests {
         assert!(receipts.start(1, 50, false, 1, None, now).is_none());
         receipts.prune(now + CLOSED_FOR + Duration::from_secs(1));
         assert!(!receipts.known(1, 50, now + CLOSED_FOR + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_legacy_stored_rejection_stays_silent_but_observes_its_state() {
+        let now = Instant::now();
+        let mut receipts = FileReceipts::default();
+        let record = receipts
+            .start(
+                1,
+                60,
+                false,
+                1,
+                Some(vec![FileStorageState::Available]),
+                now,
+            )
+            .unwrap();
+        receipts.plan(Some(record), 13, &[0], false);
+        assert!(receipts.close(Some(record), now).is_none());
+        let done = receipts
+            .complete(13, Some(&refused(400)), now)
+            .expect("silent observation for the attachment metadata");
+        assert!(!done.deliver, "a legacy agent gets no file_answer here");
+        assert!(done.receipt.is_none());
+        assert!(done.state[0].rejected && !done.state[0].confirmed);
     }
 }
