@@ -473,7 +473,11 @@ fn names_and_captions_are_sanitized_again_and_bad_entries_dropped() {
         size: MAX_FRONT_FILE + 1,
         ..entry("big", "big.md", 5, b"hello")
     };
-    push_entries(&mut core, req, 1, 7, vec![good, bad_sha, too_big]);
+    let gone = AttachmentEntry {
+        available: false,
+        ..entry("gone", "gone.md", 5, b"hello")
+    };
+    push_entries(&mut core, req, 1, 7, vec![good, bad_sha, too_big, gone]);
     assert_eq!(core.attachment_views().len(), 1);
     assert_eq!(core.attachment_views()[0].name, "evil_svg_.bin");
     let (mut core, wire) = online_attachments();
@@ -486,4 +490,64 @@ fn names_and_captions_are_sanitized_again_and_bad_entries_dropped() {
         vec![entry("md", "notes.md", 5, b"hello")],
     );
     assert_eq!(core.attachment_views()[0].name, "notes.md");
+    assert_eq!(crate::attachments::safe_name("COM¹.txt"), "_COM¹.txt");
+    assert_eq!(crate::attachments::safe_name("lpt0.md"), "_lpt0.md");
+}
+
+#[test]
+fn unwatch_uses_the_active_watch_id_and_clears_the_selection_while_down() {
+    let (mut core, wire) = online_attachments();
+    let req = watch(&mut core, &wire, ID);
+    let _ = frames(&wire);
+    core.command(Command::UnwatchAttachments, 0, 1);
+    assert_eq!(core.selected_attachment_session(), None);
+    assert!(
+        matches!(
+            frames(&wire).as_slice(),
+            [FrontMsg::UnwatchAttachments { req: got }] if *got == req
+        ),
+        "the hub only drops the subscription of the watch it got"
+    );
+    // A root change unwatch uses the active watch id too.
+    let req = watch(&mut core, &wire, ID);
+    let _ = frames(&wire);
+    frame(
+        &mut core,
+        HubFrontMsg::Event {
+            seq: 8,
+            event: Event::SlotUpsert(slot_view(None)),
+        },
+    );
+    assert!(
+        matches!(
+            frames(&wire).as_slice(),
+            [FrontMsg::UnwatchAttachments { req: got }] if *got == req
+        ),
+        "a departed root cancels its own watch"
+    );
+    // While the link is down, an explicit unwatch still forgets the
+    // selection so a later attach does not resume the old watch.
+    root_snapshot(&mut core, ID, 3, 9);
+    let _ = frames(&wire);
+    let _ = watch(&mut core, &wire, ID);
+    let _ = frames(&wire);
+    core.on_link(LinkEvent::Down { why: Down::Closed }, 1);
+    assert_eq!(core.selected_attachment_session(), Some(ID));
+    core.command(Command::UnwatchAttachments, 2, 0);
+    assert_eq!(core.selected_attachment_session(), None);
+    assert!(frames(&wire).is_empty());
+    core.command(Command::Reconnect, 3, 0);
+    core.on_link(LinkEvent::Up, 3);
+    frame(
+        &mut core,
+        HubFrontMsg::Attached {
+            caps: vec!["attachments".into()],
+            frontend_id: "0123abcd".into(),
+            display_name: "Tester".into(),
+        },
+    );
+    assert!(!frames(&wire).iter().any(|frame| matches!(
+        frame,
+        FrontMsg::WatchAttachments { .. } | FrontMsg::UnwatchAttachments { .. }
+    )));
 }

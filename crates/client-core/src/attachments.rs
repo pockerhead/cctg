@@ -278,16 +278,20 @@ impl Attachments {
 
     pub(crate) fn unwatch(&mut self, req: u64, fleet: &crate::Fleet, now: u64) -> Option<FrontMsg> {
         self.tick(now);
-        if !self.capable {
-            return None;
-        }
+        let watch = self.sent_watch.take();
         self.clear_private();
         self.selected = None;
-        self.sent_watch = None;
         self.epoch = None;
         self.revision = 0;
         let _ = fleet;
-        Some(FrontMsg::UnwatchAttachments { req })
+        if !self.capable {
+            return None;
+        }
+        // The hub drops the subscription of the watch it was sent, not of
+        // the fresh request id of this command.
+        Some(FrontMsg::UnwatchAttachments {
+            req: watch.unwrap_or(req),
+        })
     }
 
     /// After an attached, snapshot or replay: watch the selected root once
@@ -685,7 +689,7 @@ fn is_root_current(fleet: &crate::Fleet, session: &str) -> bool {
 }
 
 fn sanitize_entry(raw: &AttachmentEntry) -> Option<AttachmentView> {
-    if raw.id.is_empty() || raw.id.len() > 64 {
+    if !raw.available || raw.id.is_empty() || raw.id.len() > 64 {
         return None;
     }
     if raw.size == 0 || raw.size > proto::MAX_FRONT_FILE {
@@ -788,10 +792,12 @@ pub fn safe_name(raw: &str) -> String {
         .unwrap_or_default()
         .trim_end()
         .to_ascii_uppercase();
+    let mut chars = stem.chars();
+    let head: String = chars.by_ref().take(3).collect();
+    let tail: Vec<char> = chars.collect();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
+        || ((head == "COM" || head == "LPT")
+            && matches!(tail.as_slice(), [digit] if digit.is_ascii_digit() || matches!(digit, '¹' | '²' | '³')));
     if reserved {
         name.insert(0, '_');
     }
