@@ -18,6 +18,11 @@ pub fn download_attachment(name: &str, bytes: &[u8]) -> Result<(), ()> {
     web::download_attachment(name, bytes)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn clear_downloads() {
+    web::clear_downloads();
+}
+
 pub fn deliver(handle: &AppHandle<State>, event: LinkEvent) {
     handle.update(move |s, tx| s.on_link(event, tx));
 }

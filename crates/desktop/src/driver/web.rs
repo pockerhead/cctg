@@ -184,11 +184,56 @@ pub fn page_ws() -> Option<String> {
         .then(|| format!("wss://{}/v1/front", location.host().unwrap_or_default()))
 }
 
+thread_local! {
+    /// Temporary object URLs whose Blob data is still held: one at a time,
+    /// revoked on a timer and cleared on a root change or page hide.
+    static PENDING_URLS: std::cell::RefCell<Vec<(i32, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PAGEHIDE: std::cell::RefCell<Option<Closure<dyn FnMut(Event)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Revokes every pending download URL and cancels its timer.
+pub(super) fn clear_downloads() {
+    let pending = PENDING_URLS.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+    if let Some(window) = web_sys::window() {
+        for (id, url) in pending {
+            let _ = window.clear_timeout_with_handle(id);
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    } else {
+        for (_, url) in pending {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    }
+}
+
+fn ensure_pagehide() {
+    PAGEHIDE.with(|guard| {
+        if guard.borrow().is_some() {
+            return;
+        }
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let handler = Closure::<dyn FnMut(Event)>::new(|_| clear_downloads());
+        if window
+            .add_event_listener_with_callback("pagehide", handler.as_ref().unchecked_ref())
+            .is_ok()
+        {
+            *guard.borrow_mut() = Some(handler);
+        }
+    });
+}
+
 /// Hands bytes to the browser as a temporary Blob download (TASK-128):
 /// no navigation, no markup execution, node removed at once and the URL
-/// revoked later; the download count is local and never claims "saved".
+/// revoked after a short delay, on a root change or page hide; the
+/// download count is local and never claims "saved".
 pub(super) fn download_attachment(name: &str, bytes: &[u8]) -> Result<(), ()> {
     use wasm_bindgen::closure::Closure;
+    ensure_pagehide();
+    clear_downloads();
     let window = web_sys::window().ok_or(())?;
     let document = window.document().ok_or(())?;
     let array = js_sys::Uint8Array::from(bytes);
@@ -206,12 +251,6 @@ pub(super) fn download_attachment(name: &str, bytes: &[u8]) -> Result<(), ()> {
         .map_err(|_| ())?;
     anchor.set_href(&url);
     anchor.set_download(name);
-    let cleanup = {
-        let url = url.clone();
-        Closure::<dyn FnMut()>::new(move || {
-            let _ = web_sys::Url::revoke_object_url(&url);
-        })
-    };
     if let Some(body) = document.body() {
         let _ = body.append_child(&anchor);
     }
@@ -219,8 +258,22 @@ pub(super) fn download_attachment(name: &str, bytes: &[u8]) -> Result<(), ()> {
     if let Some(parent) = anchor.parent_node() {
         let _ = parent.remove_child(&anchor);
     }
-    let callback: js_sys::Function = cleanup.as_ref().unchecked_ref::<js_sys::Function>().clone();
-    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&callback, 60_000);
-    cleanup.forget();
+    let pending_url = url.clone();
+    let callback: js_sys::Function = Closure::once_into_js(move || {
+        PENDING_URLS.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if let Some(at) = pending.iter().position(|(_, old)| old == &pending_url) {
+                pending.remove(at);
+            }
+        });
+        let _ = web_sys::Url::revoke_object_url(&pending_url);
+    })
+    .unchecked_into();
+    match window.set_timeout_with_callback_and_timeout_and_arguments_0(&callback, 2_000) {
+        Ok(timeout) => PENDING_URLS.with(|pending| pending.borrow_mut().push((timeout, url))),
+        Err(_) => {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    }
     Ok(())
 }

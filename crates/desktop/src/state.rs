@@ -685,6 +685,10 @@ impl State {
         if desired == current {
             return;
         }
+        // A save notice belongs to the root that produced it (TASK-128).
+        self.attachment_notice = None;
+        #[cfg(target_arch = "wasm32")]
+        driver::clear_downloads();
         match desired {
             Some(session) if self.client.attachments_capable() => {
                 self.command(Command::WatchAttachments { session }, tx);
@@ -1447,13 +1451,22 @@ impl State {
 /// The picked file, at most one byte over the wire's limit (TASK-112): the
 /// caller tells "too big" from the rest; runs on the attach worker.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(not(target_arch = "wasm32"))]
 fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    write_new_file_with(path, |file| {
+        file.write_all(bytes).and_then(|()| file.flush())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_new_file_with(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     let mut file = options.open(path)?;
-    let written = file.write_all(bytes).and_then(|()| file.flush());
+    let written = write(&mut file);
     drop(file);
     if written.is_err() {
         let _ = std::fs::remove_file(path);
@@ -1568,7 +1581,7 @@ fn echo_token() -> String {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod attachment_save_tests {
-    use super::write_new_file;
+    use super::{write_new_file, write_new_file_with};
 
     #[test]
     fn saving_never_overwrites_and_cleans_a_partial_file() {
@@ -1588,6 +1601,15 @@ mod attachment_save_tests {
         let missing = dir.join("no").join("x");
         assert!(write_new_file(&missing, b"x").is_err());
         assert!(!missing.exists());
+        // A write that fails after creating the file removes its own file.
+        let partial = dir.join("partial.md");
+        let failed = write_new_file_with(&partial, |file| {
+            use std::io::Write;
+            file.write_all(b"half")?;
+            Err(std::io::Error::other("simulated"))
+        });
+        assert!(failed.is_err());
+        assert!(!partial.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
