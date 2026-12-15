@@ -324,9 +324,11 @@ async fn turn_events_are_kept_and_the_spool_is_bounded() {
             .keys()
             .map(String::as_str)
             .collect();
+        assert!(value["at_ms"].as_u64().is_some_and(|at| at > 0));
         assert_eq!(
             keys,
             [
+                "at_ms",
                 "client_version",
                 "cwd",
                 "event",
