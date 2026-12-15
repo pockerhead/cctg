@@ -2028,19 +2028,19 @@ async fn long_background_labels_are_cut_and_overflow_fits_the_message() {
         .await;
     }
     let ops = hub
-        .until("overflow shown", |ops| {
-            current_status(ops, 100).is_some_and(|(_, (text, _))| text.contains("… ещё"))
+        .until("all 60 tasks reflected in the status", |ops| {
+            current_status(ops, 100).is_some_and(|(_, (text, _))| text.contains("🖥 Shell · 60"))
         })
         .await;
     let (text, _) = current_status(&ops, 100).unwrap().1;
-    assert!(text.contains("🖥 Shell · 60"), "{text}");
+    assert!(text.contains("└ … ещё "), "{text}");
     assert!(
         text.chars().count() <= 4096,
         "{} chars",
         text.chars().count()
     );
     assert!(text.encode_utf16().count() <= 4096);
-    assert!(text.lines().any(|line| line.contains('…')), "{text}");
+    assert!(text.lines().any(|line| line.contains("… · ")), "{text}");
     assert_eq!(status_sends(&ops).len(), 1);
 }
 
