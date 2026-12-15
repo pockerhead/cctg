@@ -2,6 +2,7 @@
 fn core_is_sans_io() {
     let sources = [
         include_str!("../src/lib.rs"),
+        include_str!("../src/attachments.rs"),
         include_str!("../src/client.rs"),
         include_str!("../src/feeds.rs"),
         include_str!("../src/fleet.rs"),
@@ -51,7 +52,7 @@ fn core_is_sans_io() {
             .collect();
         assert_eq!(
             dependencies,
-            ["cctg-front", "serde", "serde_json", "transcript"]
+            ["cctg-front", "serde", "serde_json", "sha2", "transcript"]
         );
     }
 }

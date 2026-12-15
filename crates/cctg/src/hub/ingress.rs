@@ -3764,6 +3764,7 @@ mod tests {
             unread: None,
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,
+            attachments: None,
             watches: Default::default(),
             live: tokio::sync::broadcast::channel(1).0,
             counters: Default::default(),

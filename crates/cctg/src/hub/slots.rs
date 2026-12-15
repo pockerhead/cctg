@@ -391,8 +391,11 @@
 //! text; never a path, a folder, a title, a chat id, message text, a file
 //! name or a caption.
 
+mod attachments;
 mod delivery;
 mod delivery_health;
+mod file_receipts;
+pub use attachments::{AttachmentAsk, AttachmentChunk, AttachmentsFeed};
 pub use delivery_health::DeliveryFeed;
 mod interactions;
 mod stops;
@@ -468,9 +471,9 @@ use crate::files;
 use crate::fleet::{InteractionKey, Via};
 use crate::wire::{
     AgentMsg, Answered, Behavior, Client, CommandOutcome, ConsoleKey, FileChunk, FileKind,
-    FileOutcome, FilePart, HookEvent, HookPost, HubMsg, MAX_ALBUM, PermissionPost,
-    PermissionRequest, QUESTION_TOOL, Role, SandboxOutcome, SandboxState, SessionAnswer,
-    SessionAsk, StreamItem, StreamLine, UpdateOutcome,
+    FileOutcome, FilePart, FilePartReceipt, FileReceipt, FileStorageState, HookEvent, HookPost,
+    HubMsg, MAX_ALBUM, PermissionPost, PermissionRequest, QUESTION_TOOL, Role, SandboxOutcome,
+    SandboxState, SessionAnswer, SessionAsk, StreamItem, StreamLine, UpdateOutcome,
 };
 
 /// The longest text one session read may bring, as the agent sends at most
@@ -540,6 +543,8 @@ pub const MAX_FILE_BYTES: u64 = files::MAX_UPLOAD;
 /// dropped at the next offer: the agent gave up waiting for `accepted`, or
 /// the offer came late over a new link.
 pub const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+/// Absolute life of one agent upload assembly (TASK-128).
+const UPLOAD_FOR: Duration = Duration::from_secs(15 * 60);
 /// Files of kept messages waiting for the download task.
 const FETCH_QUEUE: usize = 64;
 /// Hand-overs of one kept file cut by a closing agent link before it is
@@ -973,7 +978,7 @@ enum FileStep {
 /// One allocation per accepted offer. All album ranges, mirror jobs and
 /// in-flight HTTP frames keep this same reservation until the last drop.
 struct FileBacking {
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -991,9 +996,17 @@ struct Upload {
     /// The files of an album offer, in order (TASK-059); empty for one file.
     parts: Vec<FilePart>,
     assembly: files::Assembly,
-    permit: OwnedSemaphorePermit,
+    /// Telegram's byte budget, when the primary can take it.
+    permit: Option<OwnedSemaphorePermit>,
+    /// Temporary attachment storage reservation (TASK-128), when a
+    /// proven owner exists and limits allowed it.
+    attachment: Option<attachments::AttachmentUpload>,
+    /// The agent asked for structured receipts (TASK-128).
+    report: bool,
     /// When it was accepted or its last chunk came.
     touched: Instant,
+    /// When it was accepted (absolute cap, TASK-128).
+    started: Instant,
 }
 
 /// A `file_offer` as it came.
@@ -1003,6 +1016,8 @@ struct Offer {
     size: u64,
     caption: Option<String>,
     parts: Vec<FilePart>,
+    /// The agent reads structured receipts (TASK-128).
+    report: bool,
 }
 
 /// The most messages an offer can take in the topic: an album can be a
@@ -1134,6 +1149,16 @@ enum Done {
         landed: Landed,
         gone: bool,
         closed: bool,
+    },
+    /// A blocking attachment write ended (TASK-128).
+    AttachmentWritten {
+        token: u64,
+        result: Option<Arc<attachments::store::StoredGroup>>,
+    },
+    /// A blocking attachment read ended (TASK-128).
+    AttachmentRead {
+        token: u64,
+        result: attachments::ReadDone,
     },
     /// A call in a mirror topic was answered (TASK-063): `id` its twin send
     /// in the [`Mirror`], `place` the topic of a new message, `turn` a call
@@ -1870,14 +1895,6 @@ enum Purpose {
         key: ReadKey,
         waiters: Vec<oneshot::Sender<ItemsReply>>,
     },
-}
-
-/// The messages of an album offer on their way to Telegram (TASK-059).
-struct Album {
-    /// Per file of the offer: whether Telegram took it.
-    sent: Vec<bool>,
-    /// Messages not answered yet.
-    left: usize,
 }
 
 /// A job for the dispatch task.
@@ -2691,8 +2708,13 @@ pub struct Slots {
     uploads: HashMap<u64, Upload>,
     /// Source bytes available to all links and destinations together.
     file_budget: Arc<Semaphore>,
-    /// Album offers waiting for Telegram, by `(conn, transfer_id)`.
-    albums: HashMap<(u64, u64), Album>,
+    /// Per-part receipts of accepted file sends (TASK-128).
+    file_receipts: file_receipts::FileReceipts,
+    /// Temporary attachment storage and private feeds (TASK-128).
+    attachments: attachments::Attachments,
+    attachment_asks: Option<mpsc::Receiver<AttachmentAsk>>,
+    /// Bytes held for attachment ingress/writes across the hub (TASK-128).
+    attachment_budget: Arc<Semaphore>,
     /// A status message could not be cleared away; later failures are
     /// logged at debug level only.
     retire_warned: bool,
@@ -2969,7 +2991,10 @@ impl Slots {
             transfers: 0,
             uploads: HashMap::new(),
             file_budget: Arc::new(Semaphore::new(MAX_FILE_BYTES as usize)),
-            albums: HashMap::new(),
+            file_receipts: file_receipts::FileReceipts::default(),
+            attachments: attachments::Attachments::default(),
+            attachment_asks: None,
+            attachment_budget: Arc::new(Semaphore::new(files::MAX_UPLOAD as usize)),
             retire_warned: false,
             mirror,
             handed: 0,
@@ -3280,6 +3305,7 @@ impl Slots {
         }
         self.publish_unread();
         self.publish_delivery();
+        self.publish_attachments();
     }
 
     fn on_fleet_ask(&mut self, ask: fleet::FleetAsk) {
@@ -3319,6 +3345,7 @@ impl Slots {
         let mut backlog = self.dispatch.outbox.backlog_changes();
         let mut rights = self.options.devices.as_ref().map(Devices::subscribe);
         let mut action_asks = self.action_asks.take();
+        let mut attachment_asks = self.attachment_asks.take();
         self.pump();
         self.publish_fleet();
         loop {
@@ -3365,6 +3392,12 @@ impl Slots {
                     None => std::future::pending().await,
                 }
             };
+            let attachment_ask = async {
+                match attachment_asks.as_mut() {
+                    Some(asks) => asks.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 Some(event) = agents.recv() => self.on_agent(event),
                 Some(post) = hooks.recv() => self.accept_input(post.into()),
@@ -3389,11 +3422,18 @@ impl Slots {
                         Some(rx) => rx.changed().await,
                         None => std::future::pending().await,
                     }
-                }, if self.delivery_health.active() => {
-                    self.publish_delivery();
+                }, if self.delivery_health.active() || self.attachments.active() => {
+                    if self.delivery_health.active() {
+                        self.publish_delivery();
+                    }
+                    if self.attachments.active() {
+                        self.prune_attachments(Instant::now());
+                        self.publish_attachments();
+                    }
                     continue;
                 },
                 Some(ask) = action_ask => self.on_action_ask(ask),
+                Some(ask) = attachment_ask => self.on_attachment_ask(ask),
                 Some(control) = control.recv() => {
                     if control == Control::Stop {
                         break;
@@ -3423,6 +3463,7 @@ impl Slots {
         drop(question_asks);
         // Waiting actions get `Unknown` from their dropped replies.
         drop(action_asks);
+        drop(attachment_asks);
         self.actions.clear();
         self.hook_asks.clear();
         for key in self.hook_waiters.keys().copied().collect::<Vec<_>>() {
@@ -3500,6 +3541,18 @@ impl Slots {
             .flatten()
             .filter(|at| *at > now);
         let deadline = status.chain(self.move_wake).fold(deadline, Instant::min);
+        let deadline = self
+            .file_receipts
+            .next_deadline()
+            .filter(|at| *at > now)
+            .map_or(deadline, |at| deadline.min(at));
+        let deadline = self.attachments_deadline(deadline);
+        let deadline = self
+            .uploads
+            .values()
+            .map(|upload| (upload.touched + UPLOAD_IDLE).min(upload.started + UPLOAD_FOR))
+            .filter(|at| *at > now)
+            .fold(deadline, Instant::min);
         let deadline = self
             .compaction_deadlines(now)
             .into_iter()
@@ -3803,6 +3856,7 @@ impl Slots {
                         size,
                         caption,
                         parts,
+                        report,
                     } => {
                         let offer = Offer {
                             transfer_id,
@@ -3810,6 +3864,7 @@ impl Slots {
                             size,
                             caption,
                             parts,
+                            report,
                         };
                         self.on_file_offer(conn, &session, offer);
                     }
@@ -4203,6 +4258,29 @@ impl Slots {
         self.end_blocks(&followup.ended_sessions);
         if let Some((session, path)) = followup.read_title {
             self.read_title(session, path);
+        }
+        self.cancel_invalid_uploads();
+    }
+
+    /// Drops unfinished attachment uploads whose session/root/source grant
+    /// no longer holds (TASK-128).
+    fn cancel_invalid_uploads(&mut self) {
+        let invalid: Vec<u64> = self
+            .uploads
+            .iter()
+            .filter(|(_, upload)| {
+                upload.attachment.as_ref().is_some_and(|attachment| {
+                    let grant = &attachment.grant;
+                    !self.attachment_grant_valid(grant, grant.conn, &grant.session)
+                })
+            })
+            .map(|(&conn, _)| conn)
+            .collect();
+        for conn in invalid {
+            if let Some(upload) = self.uploads.remove(&conn) {
+                info!(conn, "file from an agent lost its grant; dropped");
+                self.answer_file(conn, upload.transfer_id, FileOutcome::NoTopic);
+            }
         }
     }
 
@@ -7400,9 +7478,10 @@ impl Slots {
     }
 
     /// A `file_offer` from `conn`: accepted when its session is the live
-    /// one of a slot with a topic, the size is one Telegram takes and less
-    /// than [`MAX_FILE_BYTES`] would wait. A new offer drops an unfinished
-    /// file of the same link and any file idle for [`UPLOAD_IDLE`].
+    /// one of a slot and either Telegram can take it (size, place, queue,
+    /// byte budget) or its proven owner may keep it as a temporary
+    /// attachment (TASK-128). A new offer drops an unfinished file of the
+    /// same link and any file idle for [`UPLOAD_IDLE`].
     fn on_file_offer(&mut self, conn: u64, frame_session: &str, offer: Offer) {
         let Offer {
             transfer_id,
@@ -7410,14 +7489,24 @@ impl Slots {
             size,
             caption,
             parts,
+            report,
         } = offer;
+        let now = Instant::now();
+        if self.file_receipts.known(conn, transfer_id, now)
+            || self
+                .uploads
+                .get(&conn)
+                .is_some_and(|upload| upload.transfer_id == transfer_id)
+        {
+            debug!(conn, "a repeated offer of the same transfer is ignored");
+            return;
+        }
         if self.uploads.remove(&conn).is_some() {
             debug!(
                 conn,
                 "an unfinished file of the agent is dropped for its next offer"
             );
         }
-        let now = Instant::now();
         let idle: Vec<u64> = self
             .uploads
             .iter()
@@ -7430,40 +7519,114 @@ impl Slots {
                 self.answer_file(idle, upload.transfer_id, FileOutcome::Failed);
             }
         }
-        let target = self
-            .live_reply_slot(conn, frame_session)
-            .filter(|(_, slot)| self.registry.place(*slot).is_some());
         let count = parts.len().max(1);
-        let outcome = if target.is_none() {
-            FileOutcome::NoTopic
-        } else if size == 0 || size > files::MAX_UPLOAD || !album_fits(&parts, size) {
-            FileOutcome::Failed
-        } else if self.queued_for(
-            target
-                .as_ref()
-                .and_then(|(_, slot)| self.registry.place(*slot))
-                .map(|place| place.chat),
-        ) + offer_messages(&parts)
-            > MAX_QUEUED_MESSAGES
-        {
-            FileOutcome::Busy
-        } else if let Ok(permit) = self.file_budget.clone().try_acquire_many_owned(size as u32) {
-            // Validated above against MAX_UPLOAD (50 MiB), before Accepted.
-            self.uploads.insert(
-                conn,
-                Upload {
-                    transfer_id,
-                    name,
-                    caption,
-                    parts,
-                    assembly: files::Assembly::reserved(size as usize),
-                    permit,
-                    touched: Instant::now(),
-                },
-            );
-            FileOutcome::Accepted
+        let target_slot = self.live_reply_slot(conn, frame_session);
+        let valid_size = size != 0 && size <= files::MAX_UPLOAD && album_fits(&parts, size);
+        let outcome = if let Some((_, slot)) = target_slot {
+            if !valid_size {
+                FileOutcome::Failed
+            } else {
+                let place = self.registry.place(slot);
+                let queue_ok = place.is_some_and(|place| {
+                    self.queued_for(Some(place.chat)) + offer_messages(&parts)
+                        <= MAX_QUEUED_MESSAGES
+                });
+                let tg_permit = if queue_ok {
+                    self.file_budget
+                        .clone()
+                        .try_acquire_many_owned(size as u32)
+                        .ok()
+                } else {
+                    None
+                };
+                // Independent attachment reservation (TASK-128): proven owner,
+                // ingress/write budgets and whole-batch store limits.
+                let mut attachment = None;
+                if let Some(grant) = self.attachment_grant(conn, frame_session, transfer_id) {
+                    let budget = self
+                        .attachment_budget
+                        .clone()
+                        .try_acquire_many_owned(size as u32)
+                        .ok();
+                    let write = self
+                        .attachments
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.writes.clone().try_acquire_owned().ok());
+                    if let (Some(budget), Some(write)) = (budget, write) {
+                        let mut plans = attachments::offer_plans(&name, caption.as_deref(), &parts);
+                        if parts.is_empty() {
+                            plans[0].size = size;
+                        }
+                        let specs: Vec<attachments::store::PartSpec> = plans
+                            .iter()
+                            .map(|plan| attachments::store::PartSpec {
+                                index: plan.index,
+                                name: plan.name.clone(),
+                                size: plan.size,
+                                kind: plan.kind.clone(),
+                            })
+                            .collect();
+                        let source = attachments::source_key(&grant.proof);
+                        let store = self.attachments.store.clone().expect("checked");
+                        match store.prepare(
+                            &source,
+                            &grant.session,
+                            grant.binding,
+                            transfer_id,
+                            &specs,
+                            now,
+                        ) {
+                            Ok((prepared, evicted)) => {
+                                for (receipt, count) in self.attachments.forget_groups(&evicted) {
+                                    let states = vec![FileStorageState::Unavailable; count];
+                                    let reply =
+                                        self.file_receipts.set_storage(receipt, states, now);
+                                    self.send_file_replies(reply);
+                                }
+                                attachment = Some(attachments::AttachmentUpload {
+                                    grant,
+                                    prepared,
+                                    write_permit: Some(write),
+                                    budget_permit: Some(budget),
+                                    parts: plans,
+                                });
+                            }
+                            Err(_) => {
+                                drop(budget);
+                                drop(write);
+                            }
+                        }
+                    }
+                }
+                let tg_ok = place.is_some() && queue_ok && tg_permit.is_some();
+                if tg_ok || attachment.is_some() {
+                    self.uploads.insert(
+                        conn,
+                        Upload {
+                            transfer_id,
+                            name,
+                            caption,
+                            parts,
+                            assembly: files::Assembly::reserved(size as usize),
+                            permit: if tg_ok { tg_permit } else { None },
+                            attachment,
+                            report,
+                            touched: now,
+                            started: now,
+                        },
+                    );
+                    FileOutcome::Accepted
+                } else if place.is_none() {
+                    FileOutcome::NoTopic
+                } else if !queue_ok || tg_permit.is_none() {
+                    FileOutcome::Busy
+                } else {
+                    FileOutcome::Failed
+                }
+            }
         } else {
-            FileOutcome::Busy
+            FileOutcome::NoTopic
         };
         info!(
             conn,
@@ -7477,14 +7640,30 @@ impl Slots {
 
     /// A chunk of the file `conn` is sending; the complete file goes to the
     /// topic of its session, checked again (the session may have ended or
-    /// left its slot meanwhile).
+    /// left its slot meanwhile), and to temporary attachment storage when
+    /// its grant still holds (TASK-128).
     fn on_file_chunk(&mut self, conn: u64, frame_session: &str, chunk: &FileChunk) {
-        let Some(upload) = self
+        let valid = match self
             .uploads
-            .get_mut(&conn)
+            .get(&conn)
             .filter(|upload| upload.transfer_id == chunk.transfer_id)
-        else {
-            debug!(conn, "chunk of a file not being received; dropped");
+        {
+            Some(upload) => upload.attachment.as_ref().is_none_or(|attachment| {
+                self.attachment_grant_valid(&attachment.grant, conn, frame_session)
+            }),
+            None => {
+                debug!(conn, "chunk of a file not being received; dropped");
+                return;
+            }
+        };
+        if !valid {
+            if let Some(upload) = self.uploads.remove(&conn) {
+                info!(conn, "file from an agent lost its session grant; dropped");
+                self.answer_file(conn, upload.transfer_id, FileOutcome::NoTopic);
+            }
+            return;
+        }
+        let Some(upload) = self.uploads.get_mut(&conn) else {
             return;
         };
         upload.touched = Instant::now();
@@ -7502,65 +7681,141 @@ impl Slots {
             self.answer_file(conn, upload.transfer_id, FileOutcome::Failed);
             return;
         }
+        if !upload.parts.is_empty() {
+            self.send_album(conn, frame_session, upload);
+            return;
+        }
+        let transfer_id = upload.transfer_id;
+        let report = upload.report;
+        let Upload {
+            name,
+            caption,
+            assembly,
+            permit,
+            mut attachment,
+            ..
+        } = upload;
+        // Re-check the continuous root and source after the full assembly,
+        // without requiring the connection (a session may have ended).
+        if attachment
+            .as_ref()
+            .is_some_and(|attachment| !self.attachment_owned(&attachment.grant))
+        {
+            attachment = None;
+        }
         let target = self
             .live_reply_slot(conn, frame_session)
             .and_then(|(_, slot)| Some((slot, self.registry.place(slot)?)));
-        let refused = match target {
+        let refused = match &target {
             None => Some(FileOutcome::NoTopic),
             Some((_, place)) if self.queued_for(Some(place.chat)) >= MAX_QUEUED_MESSAGES => {
                 Some(FileOutcome::Busy)
             }
+            Some(_) if permit.is_none() => Some(FileOutcome::Busy),
             Some(_) => None,
         };
-        let (Some((slot, place)), None) = (target, refused) else {
+        let tg_ok = target.is_some() && refused.is_none() && permit.is_some();
+        if !tg_ok && attachment.is_none() {
             let outcome = refused.unwrap_or(FileOutcome::NoTopic);
             info!(conn, size, ?outcome, "file from an agent not sent");
-            self.answer_file(conn, upload.transfer_id, outcome);
-            return;
-        };
-        if !upload.parts.is_empty() {
-            self.send_album(conn, slot, place, upload);
+            self.answer_file(conn, transfer_id, outcome);
             return;
         }
-        let bytes = bytes::Bytes::from_owner(FileBacking {
-            bytes: upload.assembly.into_bytes(),
-            _permit: upload.permit,
-        });
-        let photo = size <= files::MAX_PHOTO && files::is_photo(&bytes);
-        let document = Document {
-            file_name: files::clean_name(&upload.name, "file"),
-            bytes,
-            caption: upload.caption.map(|caption| cut(&caption, CAPTION_LIMIT)),
-        };
-        let op = if photo {
-            Op::SendPhoto {
-                chat: place.chat,
-                thread_id: place.thread,
-                document,
-                notify: false,
-            }
+        let inner = bytes::Bytes::from(assembly.into_bytes());
+        let photo = size <= files::MAX_PHOTO && files::is_photo(&inner);
+        let storage_pending = attachment.is_some();
+        let stored_initial = Some(vec![if storage_pending {
+            FileStorageState::Pending
         } else {
-            Op::SendDocument {
-                origin: None,
-                chat: place.chat,
-                thread_id: place.thread,
-                document,
-                notify: false,
-            }
+            FileStorageState::Unavailable
+        }]);
+        let now = Instant::now();
+        let Some(record) =
+            self.file_receipts
+                .start(conn, transfer_id, report, 1, stored_initial, now)
+        else {
+            debug!(conn, "a repeated completed transfer is not sent again");
+            return;
         };
-        self.count_queued(Some(place.chat), 1);
-        info!(
-            ordinal = self.ordinal(slot),
-            size, photo, "file from the session queued for its topic"
-        );
-        self.hand_off(
-            Work::File {
-                conn,
-                transfer_id: upload.transfer_id,
-                size,
-            },
-            op,
-        );
+        if let Some(attachment) = attachment.take() {
+            let mut plans = attachment.parts.clone();
+            if let Some(plan) = plans.first_mut() {
+                plan.kind = if photo { "photo" } else { "document" }.to_owned();
+                plan.size = size;
+            }
+            let telegram = if tg_ok {
+                vec![FilePartReceipt {
+                    pending: true,
+                    ..Default::default()
+                }]
+            } else {
+                vec![FilePartReceipt {
+                    rejected: true,
+                    ..Default::default()
+                }]
+            };
+            let started_write = self.start_attachment_write(
+                attachment,
+                plans,
+                inner.clone(),
+                Some(record),
+                telegram,
+                now,
+            );
+            if started_write.is_none() {
+                let reply = self.file_receipts.set_storage(
+                    record,
+                    vec![FileStorageState::Unavailable],
+                    now,
+                );
+                self.send_file_replies(reply);
+            }
+        }
+        if tg_ok {
+            let (slot, place) = target.expect("checked");
+            let tg_permit = permit.expect("checked");
+            let document = Document {
+                file_name: files::clean_name(&name, "file"),
+                bytes: bytes::Bytes::from_owner(FileBacking {
+                    bytes: inner,
+                    _permit: tg_permit,
+                }),
+                caption: caption.map(|caption| cut(&caption, CAPTION_LIMIT)),
+            };
+            let op = if photo {
+                Op::SendPhoto {
+                    chat: place.chat,
+                    thread_id: place.thread,
+                    document,
+                    notify: false,
+                }
+            } else {
+                Op::SendDocument {
+                    origin: None,
+                    chat: place.chat,
+                    thread_id: place.thread,
+                    document,
+                    notify: false,
+                }
+            };
+            self.count_queued(Some(place.chat), 1);
+            info!(
+                ordinal = self.ordinal(slot),
+                size, photo, "file from the session queued for its topic"
+            );
+            self.hand_off(
+                Work::File {
+                    conn,
+                    transfer_id,
+                    size,
+                },
+                op,
+            );
+        } else {
+            self.file_receipts.reject(Some(record), &[0]);
+        }
+        let reply = self.file_receipts.close(Some(record), Instant::now());
+        self.send_file_replies(reply);
     }
 
     /// Telegram answered a file of `conn`: the agent hears whether it went.
@@ -7572,22 +7827,13 @@ impl Slots {
         chat: Option<Chat>,
         delivery: Option<Delivery>,
     ) {
+        let _ = (conn, transfer_id);
         self.uncount_queued(chat, 1);
-        let outcome = match delivery {
-            Some(Ok(_)) => {
-                info!(conn, size, "file from the session sent to its topic");
-                FileOutcome::Sent
-            }
-            Some(Err(error)) => {
-                warn!(%error, size, "file from the session not delivered");
-                FileOutcome::Failed
-            }
-            None => {
-                warn!(size, "file from the session got no answer");
-                FileOutcome::Failed
-            }
-        };
-        self.answer_file(conn, transfer_id, outcome);
+        match delivery {
+            Some(Ok(_)) => info!(size, "file from the session sent to its topic"),
+            Some(Err(error)) => warn!(%error, size, "file from the session not delivered"),
+            None => warn!(size, "file from the session got no answer"),
+        }
     }
 
     /// The files of a complete album offer (TASK-059) go to the topic:
@@ -7595,118 +7841,247 @@ impl Slots {
     /// (Telegram never mixes the two); a kind with one file goes alone, as
     /// with `path`. The caption goes on the first file; without one each
     /// photo shows its file name (TASK-051). One message token per message.
-    fn send_album(&mut self, conn: u64, slot: SlotId, place: Place, upload: Upload) {
+    /// With a proven attachment grant the same backing is also saved
+    /// (TASK-128), independently of Telegram's place, queue and budget.
+    fn send_album(&mut self, conn: u64, frame_session: &str, upload: Upload) {
+        let live_slot = self
+            .live_reply_slot(conn, frame_session)
+            .map(|(_, slot)| slot);
         let size = upload.assembly.size();
-        let bytes = bytes::Bytes::from_owner(FileBacking {
-            bytes: upload.assembly.into_bytes(),
-            _permit: upload.permit,
-        });
-        let mut photos = Vec::new();
-        let mut others = Vec::new();
+        let transfer_id = upload.transfer_id;
+        let report = upload.report;
+        let Upload {
+            name: _,
+            caption: offer_caption,
+            parts,
+            assembly,
+            permit,
+            mut attachment,
+            ..
+        } = upload;
+        let target = self
+            .live_reply_slot(conn, frame_session)
+            .and_then(|(_, slot)| Some((slot, self.registry.place(slot)?)));
+        let inner = bytes::Bytes::from(assembly.into_bytes());
+        if attachment
+            .as_ref()
+            .is_some_and(|attachment| !self.attachment_owned(&attachment.grant))
+        {
+            attachment = None;
+        }
+        // Classify parts by their bytes (photo or document) and note the
+        // Telegram message groups for the attachment list.
+        struct PartView {
+            index: usize,
+            photo: bool,
+            name: String,
+            caption: Option<String>,
+            size: u64,
+        }
         let mut offset = 0usize;
-        for (index, part) in upload.parts.iter().enumerate() {
+        let mut views = Vec::with_capacity(parts.len());
+        for (index, part) in parts.iter().enumerate() {
             let end = offset + part.size as usize;
-            let bytes = bytes.slice(offset..end);
+            let slice = inner.slice(offset..end);
             offset = end;
-            let photo = part.size <= files::MAX_PHOTO && files::is_photo(&bytes);
+            let photo = part.size <= files::MAX_PHOTO && files::is_photo(&slice);
             let file_name = files::clean_name(&part.name, "file");
-            let caption = match &upload.caption {
+            let caption = match &offer_caption {
                 Some(_) => None,
                 None if photo => Some(cut(&file_name, CAPTION_LIMIT)),
                 None => None,
             };
-            let document = Document {
-                file_name,
-                bytes,
+            views.push(PartView {
+                index,
+                photo,
+                name: file_name,
                 caption,
-            };
-            if photo {
-                photos.push((index, document));
-            } else {
-                others.push((index, document));
-            }
+                size: part.size,
+            });
         }
-        let mut ops: Vec<(Vec<usize>, u64, Op)> = Vec::new();
-        for (group, photo) in [(photos, true), (others, false)] {
-            if group.is_empty() {
-                continue;
-            }
-            let bytes = group.iter().map(|(_, doc)| doc.bytes.len() as u64).sum();
-            let (parts, mut items): (Vec<usize>, Vec<Document>) = group.into_iter().unzip();
-            if ops.is_empty()
-                && let (Some(caption), Some(first)) = (&upload.caption, items.first_mut())
-            {
-                first.caption = Some(cut(caption, CAPTION_LIMIT));
-            }
-            let thread_id = place.thread;
-            let op = match items.len() {
-                1 => {
-                    let document = items.remove(0);
-                    if photo {
-                        Op::SendPhoto {
-                            chat: place.chat,
-                            thread_id,
-                            document,
-                            notify: false,
-                        }
-                    } else {
-                        Op::SendDocument {
-                            origin: None,
-                            chat: place.chat,
-                            thread_id,
-                            document,
-                            notify: false,
-                        }
-                    }
-                }
-                _ => Op::SendAlbum {
-                    chat: place.chat,
-                    thread_id,
-                    items,
-                    photos: photo,
-                    notify: false,
-                },
-            };
-            ops.push((parts, bytes, op));
-        }
-        // `album_fits` checked that the sizes add up to the bytes.
         debug_assert_eq!(offset as u64, size);
-        if self.queued_for(Some(place.chat)) + ops.len() > MAX_QUEUED_MESSAGES {
+        let photo_group = views.iter().any(|view| view.photo).then_some(0u32);
+        let doc_group = views
+            .iter()
+            .any(|view| !view.photo)
+            .then_some(if photo_group.is_some() { 1 } else { 0 });
+        if let Some(attachment) = attachment.as_mut() {
+            for plan in &mut attachment.parts {
+                if let Some(view) = views.get(plan.index) {
+                    plan.kind = if view.photo { "photo" } else { "document" }.to_owned();
+                    plan.group = if view.photo { photo_group } else { doc_group };
+                }
+            }
+        }
+        let has_photo = photo_group.is_some();
+        let has_other = doc_group.is_some();
+        let ops_len = usize::from(has_photo) + usize::from(has_other);
+        let queue_ok = target.as_ref().is_some_and(|(_, place)| {
+            self.queued_for(Some(place.chat)) + ops_len <= MAX_QUEUED_MESSAGES
+        });
+        let tg_ok = target.is_some() && queue_ok && permit.is_some();
+        if !tg_ok && attachment.is_none() {
+            let outcome = match target {
+                None => FileOutcome::NoTopic,
+                Some(_) if !queue_ok || permit.is_none() => {
+                    if let Some((_, place)) = target {
+                        let _ = place;
+                    }
+                    FileOutcome::Busy
+                }
+                _ => FileOutcome::NoTopic,
+            };
             info!(
                 conn,
                 size,
-                messages = ops.len(),
-                "album from an agent not sent: the message queue is full"
+                messages = ops_len,
+                ?outcome,
+                "album from an agent not sent"
             );
-            self.answer_file(conn, upload.transfer_id, FileOutcome::Busy);
+            self.answer_file(conn, transfer_id, outcome);
             return;
         }
-        self.count_queued(Some(place.chat), ops.len());
-        info!(
-            ordinal = self.ordinal(slot),
-            size,
-            files = upload.parts.len(),
-            messages = ops.len(),
-            "album from the session queued for its topic"
-        );
-        self.albums.insert(
-            (conn, upload.transfer_id),
-            Album {
-                sent: vec![false; upload.parts.len()],
-                left: ops.len(),
-            },
-        );
-        for (parts, bytes, op) in ops {
-            self.hand_off(
-                Work::Album {
-                    conn,
-                    transfer_id: upload.transfer_id,
-                    size: bytes,
-                    parts,
-                },
-                op,
+        let storage_pending = attachment.is_some();
+        let stored_initial = Some(vec![
+            if storage_pending {
+                FileStorageState::Pending
+            } else {
+                FileStorageState::Unavailable
+            };
+            parts.len()
+        ]);
+        let now = Instant::now();
+        let Some(record) =
+            self.file_receipts
+                .start(conn, transfer_id, report, parts.len(), stored_initial, now)
+        else {
+            debug!(conn, "a repeated completed album is not sent again");
+            return;
+        };
+        if let Some(attachment) = attachment.take() {
+            let plans = attachment.parts.clone();
+            let telegram = vec![
+                if tg_ok {
+                    FilePartReceipt {
+                        pending: true,
+                        ..Default::default()
+                    }
+                } else {
+                    FilePartReceipt {
+                        rejected: true,
+                        ..Default::default()
+                    }
+                };
+                parts.len()
+            ];
+            let started_write = self.start_attachment_write(
+                attachment,
+                plans,
+                inner.clone(),
+                Some(record),
+                telegram,
+                now,
             );
+            if started_write.is_none() {
+                let reply = self.file_receipts.set_storage(
+                    record,
+                    vec![FileStorageState::Unavailable; parts.len()],
+                    now,
+                );
+                self.send_file_replies(reply);
+            }
         }
+        if tg_ok {
+            let (_slot, place) = target.expect("checked");
+            let tg_backing = bytes::Bytes::from_owner(FileBacking {
+                bytes: inner,
+                _permit: permit.expect("checked"),
+            });
+            let mut photo_docs = Vec::new();
+            let mut other_docs = Vec::new();
+            let mut part_offset = 0usize;
+            for view in &views {
+                let end = part_offset + view.size as usize;
+                let document = Document {
+                    file_name: view.name.clone(),
+                    bytes: tg_backing.slice(part_offset..end),
+                    caption: view.caption.clone(),
+                };
+                part_offset = end;
+                if view.photo {
+                    photo_docs.push((view.index, document));
+                } else {
+                    other_docs.push((view.index, document));
+                }
+            }
+            let mut ops: Vec<(Vec<usize>, u64, Op)> = Vec::new();
+            for (group, photo) in [(photo_docs, true), (other_docs, false)] {
+                if group.is_empty() {
+                    continue;
+                }
+                let bytes = group.iter().map(|(_, doc)| doc.bytes.len() as u64).sum();
+                let (parts, mut items): (Vec<usize>, Vec<Document>) = group.into_iter().unzip();
+                if ops.is_empty()
+                    && let (Some(caption), Some(first)) = (&offer_caption, items.first_mut())
+                {
+                    first.caption = Some(cut(caption, CAPTION_LIMIT));
+                }
+                let thread_id = place.thread;
+                let op = match items.len() {
+                    1 => {
+                        let document = items.remove(0);
+                        if photo {
+                            Op::SendPhoto {
+                                chat: place.chat,
+                                thread_id,
+                                document,
+                                notify: false,
+                            }
+                        } else {
+                            Op::SendDocument {
+                                origin: None,
+                                chat: place.chat,
+                                thread_id,
+                                document,
+                                notify: false,
+                            }
+                        }
+                    }
+                    _ => Op::SendAlbum {
+                        chat: place.chat,
+                        thread_id,
+                        items,
+                        photos: photo,
+                        notify: false,
+                    },
+                };
+                ops.push((parts, bytes, op));
+            }
+            self.count_queued(Some(place.chat), ops.len());
+            info!(
+                ordinal = live_slot.map_or(0, |slot| self.ordinal(slot)),
+                size,
+                files = parts.len(),
+                messages = ops.len(),
+                "album from the session queued for its topic"
+            );
+            for (op_parts, bytes, op) in ops {
+                self.hand_off(
+                    Work::Album {
+                        conn,
+                        transfer_id,
+                        size: bytes,
+                        parts: op_parts,
+                    },
+                    op,
+                );
+            }
+        } else {
+            self.file_receipts
+                .reject(Some(record), &(0..parts.len()).collect::<Vec<_>>());
+        }
+        let reply = self.file_receipts.close(Some(record), Instant::now());
+        self.send_file_replies(reply);
     }
 
     /// Telegram answered one message of an album offer; after the last one
@@ -7720,8 +8095,8 @@ impl Slots {
         chat: Option<Chat>,
         delivery: Option<Delivery>,
     ) {
+        let _ = (conn, transfer_id, parts);
         self.uncount_queued(chat, 1);
-        let went = matches!(delivery, Some(Ok(_)));
         match delivery {
             Some(Ok(_)) => info!(
                 conn,
@@ -7730,49 +8105,44 @@ impl Slots {
             Some(Err(error)) => warn!(%error, size, "album message from the session not delivered"),
             None => warn!(size, "album message from the session got no answer"),
         }
-        let Some(album) = self.albums.get_mut(&(conn, transfer_id)) else {
-            return;
-        };
-        for &part in parts {
-            if let Some(sent) = album.sent.get_mut(part) {
-                *sent = went;
-            }
+    }
+
+    fn send_file_replies(&mut self, reply: Option<file_receipts::Reply>) {
+        if let Some(reply) = reply {
+            self.observe_file_reply(
+                reply.conn,
+                reply.transfer_id,
+                reply.outcome,
+                &reply.parts,
+                reply.receipt.as_ref(),
+            );
+            self.answer(
+                reply.conn,
+                reply.transfer_id,
+                reply.outcome,
+                reply.parts,
+                reply.receipt,
+            );
         }
-        album.left = album.left.saturating_sub(1);
-        if album.left > 0 {
-            return;
-        }
-        let Some(album) = self.albums.remove(&(conn, transfer_id)) else {
-            return;
-        };
-        let parts: Vec<FileOutcome> = album
-            .sent
-            .iter()
-            .map(|&sent| {
-                if sent {
-                    FileOutcome::Sent
-                } else {
-                    FileOutcome::Failed
-                }
-            })
-            .collect();
-        let outcome = if album.sent.contains(&true) {
-            FileOutcome::Sent
-        } else {
-            FileOutcome::Failed
-        };
-        self.answer(conn, transfer_id, outcome, parts);
     }
 
     fn answer_file(&self, conn: u64, transfer_id: u64, outcome: FileOutcome) {
-        self.answer(conn, transfer_id, outcome, Vec::new());
+        self.answer(conn, transfer_id, outcome, Vec::new(), None);
     }
 
-    fn answer(&self, conn: u64, transfer_id: u64, outcome: FileOutcome, parts: Vec<FileOutcome>) {
+    fn answer(
+        &self,
+        conn: u64,
+        transfer_id: u64,
+        outcome: FileOutcome,
+        parts: Vec<FileOutcome>,
+        receipt: Option<FileReceipt>,
+    ) {
         let answer = HubMsg::FileAnswer {
             transfer_id,
             outcome,
             parts,
+            receipt,
         };
         if self
             .conns
@@ -14168,6 +14538,26 @@ impl Slots {
             }
         }
         let twins = self.twin_calls(&work, &op);
+        let (file_record, file_parts, album_op) = match &work {
+            Work::File {
+                conn, transfer_id, ..
+            } => (
+                self.file_receipts.record_of(*conn, *transfer_id),
+                vec![0usize],
+                false,
+            ),
+            Work::Album {
+                conn,
+                transfer_id,
+                parts,
+                ..
+            } => (
+                self.file_receipts.record_of(*conn, *transfer_id),
+                parts.clone(),
+                matches!(op, Op::SendAlbum { .. }),
+            ),
+            _ => (None, Vec::new(), false),
+        };
         self.handed += 1;
         let seq = self.handed;
         let priority = work.priority(&op);
@@ -14210,6 +14600,7 @@ impl Slots {
                 if let TwinTarget::New(to, _) = target {
                     self.gaps.insert(to);
                 }
+                self.file_receipts.reject(file_record, &file_parts);
                 continue;
             };
             let (op, link) = match target {
@@ -14227,6 +14618,8 @@ impl Slots {
                     },
                     credit,
                 ));
+            } else {
+                self.file_receipts.reject(file_record, &file_parts);
             }
         }
         let Ok(ticket) = ticket else {
@@ -14237,8 +14630,17 @@ impl Slots {
                     "too many messages wait for Telegram; new replies, turn answers and notices are dropped"
                 );
             }
+            // The primary copy never left the hub: record it as rejected
+            // before the same accounting path, distinct from a lost answer.
+            self.file_receipts.reject(file_record, &file_parts);
             for (call, credit) in admitted {
-                self.dispatch_twin(seq, call, credit);
+                let album = matches!(call.op, Op::SendAlbum { .. });
+                match self.dispatch_twin(seq, call, credit) {
+                    Some(twin) => self
+                        .file_receipts
+                        .plan(file_record, twin, &file_parts, album),
+                    None => self.file_receipts.reject(file_record, &file_parts),
+                }
             }
             // Refuse locally through the same accounting path, without
             // creating a waiter or inventing a Telegram error.
@@ -14258,9 +14660,17 @@ impl Slots {
                 .place(),
             _ => None,
         });
+        self.file_receipts
+            .plan(file_record, seq, &file_parts, album_op);
         self.dispatch.push(seq, work, op, place, ticket);
         for (call, credit) in admitted {
-            self.dispatch_twin(seq, call, credit);
+            let album = matches!(call.op, Op::SendAlbum { .. });
+            match self.dispatch_twin(seq, call, credit) {
+                Some(twin) => self
+                    .file_receipts
+                    .plan(file_record, twin, &file_parts, album),
+                None => self.file_receipts.reject(file_record, &file_parts),
+            }
         }
         Some(seq)
     }
@@ -14563,21 +14973,22 @@ impl Slots {
             }
             return false;
         };
-        self.dispatch_twin(seq, call, ticket)
+        self.dispatch_twin(seq, call, ticket).is_some()
     }
 
+    /// Hands a twin call out; the dispatch number of the call when it went.
     fn dispatch_twin(
         &mut self,
         seq: u64,
         call: TwinCall,
         ticket: Option<super::answers::pool::Ticket>,
-    ) -> bool {
+    ) -> Option<u64> {
         // Nothing goes to a group the bot left (TASK-069), not even an edit
         // or a delete of a twin there.
         if let Some(chat @ Chat::Group(_)) = call.op.chat()
             && !self.registry.usable(chat)
         {
-            return false;
+            return None;
         }
         let posts = call.op.posts();
         let lossy = posts.filter(|_| call.turn.is_none() && call.status.is_none());
@@ -14597,7 +15008,7 @@ impl Slots {
             if let Some(place) = lossy {
                 self.gaps.insert(place);
             }
-            return false;
+            return None;
         }
         if let Some(place) = posts
             && self.twin_posts_in(place.chat) >= MAX_TWIN_POSTS
@@ -14606,7 +15017,7 @@ impl Slots {
             if lossy.is_some() && self.gaps.insert(place) {
                 warn!("a mirror topic falls behind; its twins are dropped until it caught up");
             }
-            return false;
+            return None;
         }
         let to = posts.unwrap_or_else(|| {
             Place::new(call.op.chat().unwrap_or(self.registry.default_chat()), None)
@@ -14620,7 +15031,7 @@ impl Slots {
             if let Some(place) = lossy {
                 self.gaps.insert(place);
             }
-            return false;
+            return None;
         }
         // The pump keeps its text the slot's status until it goes.
         let status = call.status.and_then(|slot| {
@@ -14667,8 +15078,9 @@ impl Slots {
                 }
                 op => op.message().and_then(|key| self.mirror.place_of(key)),
             });
+        let dispatch_seq = self.handed;
         self.dispatch
-            .push(self.handed, work, call.op, place, ticket);
+            .push(dispatch_seq, work, call.op, place, ticket);
         if let Some(place) = posts {
             *self.twin_posts.entry(place.chat).or_default() += 1;
             self.bottoms.entry(place).or_default().posting += 1;
@@ -14676,7 +15088,7 @@ impl Slots {
                 self.close_turn_message(place);
             }
         }
-        true
+        Some(dispatch_seq)
     }
 
     /// Hands call `op` of mirror topic `place`'s own turn stream out
@@ -14902,7 +15314,9 @@ impl Slots {
                     ticket,
                 } => {
                     if let Some(op) = self.as_twin(op, twin) {
-                        self.dispatch_twin(
+                        // A follow-up write is no file copy: its key stays
+                        // unrecorded.
+                        let _ = self.dispatch_twin(
                             0,
                             TwinCall {
                                 priority,
@@ -18075,8 +18489,30 @@ impl Slots {
         }
     }
 
+    fn expire_uploads(&mut self, now: Instant) {
+        self.cancel_invalid_uploads();
+        let expired: Vec<u64> = self
+            .uploads
+            .iter()
+            .filter(|(_, upload)| {
+                now.duration_since(upload.touched) >= UPLOAD_IDLE
+                    || now.duration_since(upload.started) >= UPLOAD_FOR
+            })
+            .map(|(&conn, _)| conn)
+            .collect();
+        for conn in expired {
+            if let Some(upload) = self.uploads.remove(&conn) {
+                info!(conn, "file from an agent expired while being received");
+                self.answer_file(conn, upload.transfer_id, FileOutcome::Failed);
+            }
+        }
+    }
+
     fn on_tick(&mut self) {
         let now = Instant::now();
+        self.expire_uploads(now);
+        self.file_receipts.prune(now);
+        self.prune_attachments(now);
         self.expire_presses(now);
         self.prune_key_asks(now);
         self.prune_front_fetches(now);
@@ -18162,6 +18598,14 @@ impl Slots {
                 self.moved.retain(|(_, _, _, _, job)| *job != seq);
                 let stale = self.dispatch.stale(seq);
                 if self.dispatch.finish(seq) {
+                    let delivery = match event.as_ref() {
+                        Done::File { delivery, .. }
+                        | Done::Album { delivery, .. }
+                        | Done::Twin { delivery, .. } => delivery.as_ref(),
+                        _ => None,
+                    };
+                    let reply = self.file_receipts.complete(seq, delivery, Instant::now());
+                    self.send_file_replies(reply);
                     if stale {
                         match event.as_ref() {
                             Done::Topic { .. } => return,
@@ -18211,6 +18655,10 @@ impl Slots {
                     self.on_done(*event);
                 }
             }
+            Done::AttachmentWritten { token, result } => {
+                self.on_attachment_written(token, result);
+            }
+            Done::AttachmentRead { token, result } => self.on_attachment_read_done(token, result),
             Done::StopWritten(result) => self.stop_written(result),
             Done::Posted {
                 seq,
@@ -19468,7 +19916,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::hub::api::{ForumTopic, Message};
+    use crate::hub::api::{AlbumReceipt, ForumTopic, Message};
     use crate::hub::registry::{ICON_ALIVE, ICON_DEAD, ICON_NO_CHANNEL, RELEASED_NOTE};
     use crate::hub::scheduler::{BucketConfig, GROUP_BUCKET, Limits, Scheduler, Transport};
     use crate::hub::testdir::TempDir;
@@ -33973,6 +34421,7 @@ again"
             size,
             caption: Some("see".into()),
             parts: Vec::new(),
+            report: false,
         };
         from_agent(slots, conn, msg);
     }
@@ -33983,6 +34432,22 @@ again"
         }
     }
 
+    /// Completes one captured file copy by its real dispatch number: the
+    /// test dispatch capture never registers an active dispatch, so the
+    /// ordinary `on_done(Dispatched)` would skip it, but the receipt key is
+    /// the same dispatch number the actor handed out.
+    fn finish_copy(slots: &mut Slots, seq: u64, event: Done) {
+        let delivery = match &event {
+            Done::File { delivery, .. }
+            | Done::Album { delivery, .. }
+            | Done::Twin { delivery, .. } => delivery.as_ref(),
+            _ => None,
+        };
+        let reply = slots.file_receipts.complete(seq, delivery, Instant::now());
+        slots.send_file_replies(reply);
+        slots.on_done(event);
+    }
+
     #[tokio::test]
     async fn multipart_mirror_keeps_the_source_reserved_after_primary_done() {
         let dir = TempDir::new("slots-file-lease");
@@ -33990,6 +34455,7 @@ again"
         let mut agent = connect_files(&mut slots, 1, A, Some(10), true);
         offer(&mut slots, 1, 1, "doc.bin", 3);
         assert_eq!(file_answers(&mut agent), [(1, FileOutcome::Accepted)]);
+        let base = slots.handed;
         send_bytes(&mut slots, 1, 1, b"one");
         let mut copies: Vec<_> = all_work(&mut work)
             .into_iter()
@@ -34007,19 +34473,41 @@ again"
         assert_eq!((local, other), (private_owner(), Chat::GROUP));
         assert_eq!(primary.bytes.as_ptr(), mirror.bytes.as_ptr());
         drop(primary);
-        slots.on_done(Done::File {
-            conn: 1,
-            transfer_id: 1,
-            size: 3,
-            chat: Some(local),
-            delivery: Some(Ok(Outcome::Sent(Message::default()))),
-        });
-        offer(&mut slots, 1, 2, "full.bin", MAX_FILE_BYTES);
-        assert_eq!(
-            file_answers(&mut agent),
-            [(1, FileOutcome::Sent), (2, FileOutcome::Busy)]
+        finish_copy(
+            &mut slots,
+            base + 1,
+            Done::File {
+                conn: 1,
+                transfer_id: 1,
+                size: 3,
+                chat: Some(local),
+                delivery: Some(Ok(Outcome::Sent(Message {
+                    message_id: 10,
+                    ..Message::default()
+                }))),
+            },
         );
+        assert!(
+            file_answers(&mut agent).is_empty(),
+            "the mirror copy is still pending; no final answer yet"
+        );
+        offer(&mut slots, 1, 2, "full.bin", MAX_FILE_BYTES);
+        assert_eq!(file_answers(&mut agent), [(2, FileOutcome::Busy)]);
         drop(mirror);
+        finish_copy(
+            &mut slots,
+            base + 2,
+            Done::Twin {
+                id: None,
+                place: None,
+                turn: None,
+                delivery: Some(Ok(Outcome::Sent(Message {
+                    message_id: 11,
+                    ..Message::default()
+                }))),
+            },
+        );
+        assert_eq!(file_answers(&mut agent), [(1, FileOutcome::Sent)]);
         offer(&mut slots, 1, 3, "full.bin", MAX_FILE_BYTES);
         assert_eq!(file_answers(&mut agent), [(3, FileOutcome::Accepted)]);
     }
@@ -34075,6 +34563,7 @@ again"
         let png = [b"\x89PNG\r\n\x1a\n".to_vec(), vec![0; files::CHUNK]].concat();
         offer(&mut slots, 1, 1, "../shot.png", png.len() as u64);
         assert_eq!(file_answers(&mut agent), [(1, FileOutcome::Accepted)]);
+        let first = slots.handed;
         send_bytes(&mut slots, 1, 1, &png);
         let (job, op) = work.try_recv().expect("the photo is handed out");
         let size = png.len() as u64;
@@ -34101,33 +34590,45 @@ again"
         }
         assert_eq!((reserved_bytes(&slots), slots.queued_messages), (size, 1));
         drop(op);
-        slots.on_done(Done::File {
-            conn: 1,
-            transfer_id: 1,
-            size,
-            chat: None,
-            delivery: Some(Ok(Outcome::Sent(Message::default()))),
-        });
+        finish_copy(
+            &mut slots,
+            first + 1,
+            Done::File {
+                conn: 1,
+                transfer_id: 1,
+                size,
+                chat: None,
+                delivery: Some(Ok(Outcome::Sent(Message {
+                    message_id: 12,
+                    ..Message::default()
+                }))),
+            },
+        );
         assert_eq!(file_answers(&mut agent), [(1, FileOutcome::Sent)]);
         assert_eq!((reserved_bytes(&slots), slots.queued_messages), (0, 0));
         // Not a picture: a document; Telegram refuses it: failed.
         offer(&mut slots, 1, 2, "notes.txt", 5);
+        let second = slots.handed;
         send_bytes(&mut slots, 1, 2, b"hello");
         let (_, op) = work.try_recv().unwrap();
         assert!(
             matches!(op, Op::SendDocument { ref document, .. } if document.file_name == "notes.txt")
         );
         drop(op);
-        slots.on_done(Done::File {
-            conn: 1,
-            transfer_id: 2,
-            size: 5,
-            chat: None,
-            delivery: Some(Err(ApiError::Telegram {
-                code: 400,
-                description: "Bad Request: file is empty".into(),
-            })),
-        });
+        finish_copy(
+            &mut slots,
+            second + 1,
+            Done::File {
+                conn: 1,
+                transfer_id: 2,
+                size: 5,
+                chat: None,
+                delivery: Some(Err(ApiError::Telegram {
+                    code: 400,
+                    description: "Bad Request: file is empty".into(),
+                })),
+            },
+        );
         assert_eq!(
             file_answers(&mut agent),
             [(2, FileOutcome::Accepted), (2, FileOutcome::Failed)]
@@ -34198,6 +34699,7 @@ again"
                 transfer_id,
                 outcome,
                 parts,
+                ..
             } = msg
             {
                 answers.push((transfer_id, outcome, parts));
@@ -34225,6 +34727,7 @@ again"
             size: parts.iter().map(|part| part.size).sum(),
             caption: caption.map(str::to_owned),
             parts,
+            report: false,
         };
         from_agent(slots, 1, msg);
     }
@@ -34248,6 +34751,7 @@ again"
             [(1, FileOutcome::Accepted, Vec::new())]
         );
         let bytes: Vec<u8> = files.iter().flat_map(|(_, bytes)| bytes.to_vec()).collect();
+        let base = slots.handed;
         send_bytes(&mut slots, 1, 1, &bytes);
         // Pictures first, as one photo album with the caption on its first.
         let (job, photos) = work.try_recv().expect("the photo album");
@@ -34298,41 +34802,60 @@ again"
             (bytes.len() as u64, 2)
         );
         drop(photos);
-        slots.on_done(Done::Album {
-            conn: 1,
-            transfer_id: 1,
-            size: (png.len() + jpeg.len()) as u64,
-            parts: vec![0, 2],
-            chat: None,
-            delivery: Some(Ok(Outcome::Sent(Message::default()))),
-        });
+        finish_copy(
+            &mut slots,
+            base + 1,
+            Done::Album {
+                conn: 1,
+                transfer_id: 1,
+                size: (png.len() + jpeg.len()) as u64,
+                parts: vec![0, 2],
+                chat: None,
+                delivery: Some(Ok(Outcome::Sent(Message {
+                    message_id: 20,
+                    media: Box::new(crate::hub::api::MessageMedia {
+                        album: Some(AlbumReceipt {
+                            expected: 2,
+                            ids: vec![20, 21],
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Message::default()
+                }))),
+            },
+        );
         assert!(
             album_answers(&mut agent).is_empty(),
             "one message still waits"
         );
         assert_eq!(reserved_bytes(&slots), bytes.len() as u64);
         drop(op);
-        slots.on_done(Done::Album {
-            conn: 1,
-            transfer_id: 1,
-            size: 8,
-            parts: vec![1, 3],
-            chat: None,
-            delivery: Some(Err(ApiError::Telegram {
-                code: 400,
-                description: "Bad Request: file is empty".into(),
-            })),
-        });
+        finish_copy(
+            &mut slots,
+            base + 2,
+            Done::Album {
+                conn: 1,
+                transfer_id: 1,
+                size: 8,
+                parts: vec![1, 3],
+                chat: None,
+                delivery: Some(Err(ApiError::Telegram {
+                    code: 400,
+                    description: "Bad Request: file is empty".into(),
+                })),
+            },
+        );
         use FileOutcome::{Accepted, Failed, Sent};
         assert_eq!(
             album_answers(&mut agent),
             [(1, Sent, vec![Sent, Failed, Sent, Failed])]
         );
         assert_eq!((reserved_bytes(&slots), slots.queued_messages), (0, 0));
-        assert!(slots.albums.is_empty());
+        assert!(slots.file_receipts.is_empty());
 
         // One of each kind and no caption: each goes alone, the photo named.
         album_offer(&mut slots, 2, &[("c.txt", b"c"), ("d.png", png)], None);
+        let second = slots.handed;
         send_bytes(&mut slots, 1, 2, &[b"c".as_slice(), png].concat());
         let (_, op) = work.try_recv().unwrap();
         assert!(
@@ -34348,15 +34871,25 @@ again"
             "{op:?}"
         );
         drop(op);
-        for (parts, size) in [(vec![1], png.len() as u64), (vec![0], 1)] {
-            slots.on_done(Done::Album {
-                conn: 1,
-                transfer_id: 2,
-                size,
-                parts,
-                chat: None,
-                delivery: None,
-            });
+        for (offset, (parts, size)) in [(vec![1], png.len() as u64), (vec![0], 1)]
+            .into_iter()
+            .enumerate()
+        {
+            finish_copy(
+                &mut slots,
+                second + 1 + offset as u64,
+                Done::Album {
+                    conn: 1,
+                    transfer_id: 2,
+                    size,
+                    parts,
+                    chat: None,
+                    delivery: Some(Err(ApiError::Telegram {
+                        code: 400,
+                        description: "Bad Request: file is empty".into(),
+                    })),
+                },
+            );
         }
         assert_eq!(
             album_answers(&mut agent),
@@ -34383,6 +34916,7 @@ again"
                     size: 1,
                 },
             ],
+            report: false,
         };
         from_agent(&mut slots, 1, wrong.clone());
         if let AgentMsg::FileOffer {
@@ -34437,7 +34971,7 @@ again"
             (reserved_bytes(&slots), slots.queued_messages),
             (0, MAX_QUEUED_MESSAGES - 1)
         );
-        assert!(slots.albums.is_empty());
+        assert!(slots.file_receipts.is_empty());
         // A one-kind album is one message and fits the last free one.
         slots.queued_messages = MAX_QUEUED_MESSAGES - 2;
         let pictures: [(&str, &[u8]); 2] = [("a.png", png), ("b.png", png)];

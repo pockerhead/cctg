@@ -1,9 +1,10 @@
 use super::{Layout, Tokens, button, tokens};
 use crate::{keys, state::State};
 use cctg_client_core::{
-    ChildBody, FeedKey, Phase, Preview, Row, child_body,
+    AttachmentFailureKind, AttachmentOutcome, AttachmentView, ChildBody, FeedKey, Phase, Preview,
+    Row, child_body,
     item::{ItemBody, ToolKind},
-    proto::{CAP_ITEMS, ReadError},
+    proto::{AttachmentKind, CAP_ITEMS, ReadError, TelegramFileState},
 };
 use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text, tok::type_};
 use rune_kit::{Markdown, ScrollBar, diff::DiffView};
@@ -450,6 +451,197 @@ fn echo_row(t: &Tokens, echo: &cctg_client_core::Echo) -> El {
     )
 }
 
+fn size_label(size: u64) -> String {
+    if size < 1024 {
+        format!("{size} Б")
+    } else if size < 1024 * 1024 {
+        format!("{:.1} КБ", size as f64 / 1024.0)
+    } else {
+        format!("{:.1} МиБ", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn telegram_label(state: TelegramFileState) -> &'static str {
+    match state {
+        TelegramFileState::Confirmed => "подтверждено",
+        TelegramFileState::Partial => "частично",
+        TelegramFileState::Pending => "ожидает",
+        TelegramFileState::Unknown | TelegramFileState::Other => "неизвестно",
+        TelegramFileState::Rejected => "отклонено",
+    }
+}
+
+fn failure_label(why: AttachmentFailureKind) -> &'static str {
+    match why {
+        AttachmentFailureKind::Unavailable => "файл недоступен",
+        AttachmentFailureKind::Busy => "сервер занят",
+        AttachmentFailureKind::Invalid => "неверный ответ",
+        AttachmentFailureKind::HashMismatch => "контрольная сумма не совпала",
+        AttachmentFailureKind::Timeout => "истекло время",
+        AttachmentFailureKind::Cancelled => "отменено",
+        AttachmentFailureKind::CapabilityLost => "нет поддержки",
+    }
+}
+
+fn attachment_card(s: &State, session: &str, entry: &AttachmentView, t: &Tokens) -> El {
+    let mut card = col()
+        .key(format!("attachment-{}", entry.id))
+        .w_full()
+        .padding(10.0)
+        .gap(4.0)
+        .radius(10.0)
+        .fill(t.raised)
+        .border(1.0, t.line);
+    card = card.child(
+        text(entry.name.clone())
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap_anywhere()
+            .w_full(),
+    );
+    let kind = match entry.kind {
+        AttachmentKind::Photo => "фото",
+        AttachmentKind::Document => "документ",
+        AttachmentKind::Other => "файл",
+    };
+    card = card.child(
+        text(format!("{} · {}", kind, size_label(entry.size)))
+            .font(type_::LABEL)
+            .color(t.muted),
+    );
+    if let Some(caption) = &entry.caption {
+        card = card.child(
+            text(caption.clone())
+                .font(type_::LABEL)
+                .color(t.text)
+                .wrap_anywhere()
+                .w_full()
+                .max_lines(4),
+        );
+    }
+    card = card.child(
+        text(format!("Telegram: {}", telegram_label(entry.telegram)))
+            .font(type_::LABEL)
+            .color(t.muted),
+    );
+    let progress = s
+        .client
+        .attachment_progress()
+        .filter(|progress| progress.id == entry.id);
+    if let Some(progress) = progress {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!(
+                        "Скачивание: {} из {}",
+                        size_label(progress.received),
+                        size_label(progress.size)
+                    ))
+                    .font(type_::LABEL)
+                    .color(t.muted)
+                    .grow(1.0),
+                )
+                .child(super::dock::press(
+                    &format!("attachment-cancel-{}", entry.id),
+                    "Отменить",
+                    t,
+                    true,
+                    State::cancel_download,
+                )),
+        );
+    } else {
+        match s.client.attachment_result(&entry.id) {
+            Some(AttachmentOutcome::Ready { .. }) => {
+                let id = entry.id.clone();
+                let session = session.to_owned();
+                card = card.child(super::dock::press(
+                    &format!("attachment-save-{}", entry.id),
+                    "Сохранить",
+                    t,
+                    true,
+                    move |s: &mut State, tx| s.save_attachment(session.clone(), id.clone(), tx),
+                ));
+            }
+            Some(AttachmentOutcome::Failed { why, .. }) => {
+                let id = entry.id.clone();
+                let session = session.to_owned();
+                card = card.child(
+                    text(format!("Скачать не удалось: {}", failure_label(*why)))
+                        .font(type_::LABEL)
+                        .color(t.warning),
+                );
+                card = card.child(super::dock::press(
+                    &format!("attachment-download-{}", entry.id),
+                    "Скачать ещё раз",
+                    t,
+                    true,
+                    move |s: &mut State, tx| s.download_attachment(session.clone(), id.clone(), tx),
+                ));
+            }
+            _ => {
+                let id = entry.id.clone();
+                let session = session.to_owned();
+                card = card.child(super::dock::press(
+                    &format!("attachment-download-{}", entry.id),
+                    "Скачать",
+                    t,
+                    true,
+                    move |s: &mut State, tx| s.download_attachment(session.clone(), id.clone(), tx),
+                ));
+            }
+        }
+    }
+    card
+}
+
+fn attachments_tail(s: &State, session: &str, t: &Tokens) -> Option<El> {
+    let entries = s.client.attachment_views();
+    let missing = s.client.missing_attachments();
+    if entries.is_empty() && missing.is_empty() && s.attachment_notice.is_none() {
+        return None;
+    }
+    let mut column = col()
+        .key("attachments")
+        .w_full()
+        .max_w(850.0)
+        .pl(if s.layout == Layout::Narrow {
+            10.0
+        } else {
+            20.0
+        })
+        .pr(if s.layout == Layout::Narrow {
+            10.0_f32.max(super::scroll_inset(s))
+        } else {
+            20.0_f32.max(super::scroll_inset(s))
+        })
+        .gap(6.0);
+    if let Some(notice) = &s.attachment_notice {
+        column = column.child(
+            text(notice.clone())
+                .key("attachment-notice")
+                .font(type_::LABEL)
+                .color(t.muted)
+                .wrap_anywhere(),
+        );
+    }
+    for entry in entries {
+        column = column.child(attachment_card(s, session, entry, t));
+    }
+    for id in missing {
+        column = column.child(
+            text("Файл недоступен")
+                .key(format!("attachment-missing-{id}"))
+                .font(type_::LABEL)
+                .color(t.muted)
+                .wrap_anywhere(),
+        );
+    }
+    Some(column)
+}
+
 pub(super) fn conversation(s: &State, t: &Tokens) -> El {
     let mount = s.scroll.mount;
     let scroll = s.scroll.pos.clone();
@@ -605,6 +797,14 @@ pub(super) fn conversation(s: &State, t: &Tokens) -> El {
             }
             viewport = viewport.child(centre(column).key("echo-centre"));
         }
+    }
+    // TASK-128: downloadable agent files of the selected root, outside the
+    // virtual rows so they stay visible even when the transcript is empty
+    // or unavailable.
+    if let Some(session) = s.attachment_root()
+        && let Some(block) = attachments_tail(s, &session, t)
+    {
+        viewport = viewport.child(centre(block).key("attachment-centre"));
     }
     let viewport = viewport.scroll_bar(&s.kit);
     let mut feed_panel = col()

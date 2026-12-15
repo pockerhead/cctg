@@ -52,7 +52,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_Time"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", features = ["webgl"] }
 wasm-bindgen = "=0.2.129"
 js-sys = "=0.3.106"
-web-sys = { version = "=0.3.106", features = ["Window", "Document", "Location", "Storage", "WebSocket", "MessageEvent", "CloseEvent", "Event", "BinaryType", "console"] }
+web-sys = { version = "=0.3.106", features = ["Window", "Document", "Location", "Storage", "WebSocket", "MessageEvent", "CloseEvent", "Event", "BinaryType", "Blob", "BlobPropertyBag", "Url", "HtmlAnchorElement", "Node", "Element", "HtmlElement", "EventTarget", "console"] }
 
 [dev-dependencies]
 cctg-client-core = { path = "../client-core", features = ["test-support"] }

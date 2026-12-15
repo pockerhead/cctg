@@ -359,7 +359,7 @@ fn unsent(pending: &str, sent: &str) -> Option<String> {
 #[serde(transparent)]
 pub struct SlotId(pub usize);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Slot {
     pub host: String,
     /// [`folder_key`] of the folder: the identity.
@@ -369,6 +369,11 @@ pub struct Slot {
     pub ordinal: u32,
     #[serde(default)]
     pub current_session: Option<String>,
+    /// Monotonic in-memory generation of the slot's root (TASK-128): every
+    /// change of `current_session` or archive bumps it, so an A -> B -> A
+    /// return cannot revive an old attachment binding.
+    #[serde(skip)]
+    pub root_epoch: u64,
     /// Topic messages no session of the slot could take yet (TASK-017).
     #[serde(default, skip_serializing_if = "Buffer::is_idle")]
     pub buffer: Buffer,
@@ -385,6 +390,20 @@ pub struct Slot {
     /// takes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+}
+
+impl PartialEq for Slot {
+    fn eq(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.folder_key == other.folder_key
+            && self.folder_name == other.folder_name
+            && self.ordinal == other.ordinal
+            && self.current_session == other.current_session
+            && self.buffer == other.buffer
+            && self.views == other.views
+            && self.dead_since == other.dead_since
+            && self.archived == other.archived
+    }
 }
 
 impl Slot {
@@ -1482,6 +1501,7 @@ impl Registry {
             folder_name: name,
             ordinal,
             current_session: None,
+            root_epoch: 0,
             buffer: Buffer::default(),
             views: vec![View::new(self.default_chat())],
             dead_since: None,
@@ -1510,8 +1530,12 @@ impl Registry {
                     });
                 }
                 slot.current_session = Some(session.to_owned());
+                slot.root_epoch = slot.root_epoch.wrapping_add(1);
             }
-            None => slot.current_session = Some(session.to_owned()),
+            None => {
+                slot.current_session = Some(session.to_owned());
+                slot.root_epoch = slot.root_epoch.wrapping_add(1);
+            }
         }
     }
 
@@ -1522,6 +1546,7 @@ impl Registry {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if index != keep.0 && slot.current_session.as_deref() == Some(session) {
                 slot.current_session = None;
+                slot.root_epoch = slot.root_epoch.wrapping_add(1);
             }
         }
     }
@@ -1640,6 +1665,7 @@ impl Registry {
     fn release_split(&mut self, index: usize) {
         let slot = &mut self.slots[index];
         slot.current_session = None;
+        slot.root_epoch = slot.root_epoch.wrapping_add(1);
         if slot.archived {
             return;
         }
@@ -2579,6 +2605,7 @@ impl Registry {
         let places: Vec<Place> = old.iter().filter_map(View::place).collect();
         slot.buffer = Buffer::default();
         slot.archived = true;
+        slot.root_epoch = slot.root_epoch.wrapping_add(1);
         // Its blocks show in topics that go: nothing is sent or edited there.
         for block in self.blocks_mut() {
             if block.place.is_some_and(|place| places.contains(&place)) {

@@ -69,7 +69,7 @@
 //! when the process tree hides its parent.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,8 +102,9 @@ use crate::tls::{HubAddr, ReadTask, Stream};
 use crate::update::{self, Plan, Worker};
 use crate::wire::{
     self, AgentMsg, Beat, Client, CommandOutcome, ConsoleKey, FileChunk, FileKind, FileOutcome,
-    FilePart, Heartbeat, HookEvent, HubMsg, Liveness, Register, Rejection, SandboxOutcome,
-    SandboxState, Secret, SessionAnswer, SessionAsk, UpdateOutcome, WireError,
+    FilePart, FilePartReceipt, FileReceipt, FileStorageState, Heartbeat, HookEvent, HubMsg,
+    Liveness, Register, Rejection, SandboxOutcome, SandboxState, Secret, SessionAnswer, SessionAsk,
+    UpdateOutcome, WireError,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1666,9 +1667,19 @@ async fn serve_loop<W: AsyncWrite + Unpin>(
                     }
                     Vec::new()
                 }
-                Some(LinkEvent::Message(HubMsg::FileAnswer { transfer_id, outcome, parts })) => {
+                Some(LinkEvent::Message(HubMsg::FileAnswer {
+                    transfer_id,
+                    outcome,
+                    parts,
+                    receipt,
+                })) => {
                     if let Some(sender) = &sender {
-                        let _ = sender.events.send(Upload::Answer { transfer_id, outcome, parts });
+                        let _ = sender.events.send(Upload::Answer {
+                            transfer_id,
+                            outcome,
+                            parts,
+                            receipt,
+                        });
                     }
                     Vec::new()
                 }
@@ -2134,6 +2145,7 @@ enum Upload {
         transfer_id: u64,
         outcome: FileOutcome,
         parts: Vec<FileOutcome>,
+        receipt: Option<FileReceipt>,
     },
     Lost,
 }
@@ -2204,61 +2216,288 @@ async fn recv_answer(sender: &mut Option<Sender>) -> Option<Vec<u8>> {
     }
 }
 
-/// What came of waiting for the hub.
-enum Heard {
-    /// An answer, with the per-file outcomes of an album's last one.
-    Outcome(FileOutcome, Vec<FileOutcome>),
-    Lost,
-    Silence,
+/// One structured or legacy answer about a transfer.
+#[derive(Debug, Clone)]
+struct Answer {
+    outcome: FileOutcome,
+    parts: Vec<FileOutcome>,
+    receipt: Option<FileReceipt>,
 }
 
-/// Waits up to `limit` for the hub's answer to `transfer_id`; answers of
-/// other transfers are skipped.
-async fn hear(
-    uploads: &mut mpsc::UnboundedReceiver<Upload>,
-    transfer_id: u64,
-    limit: Duration,
-) -> Heard {
-    let deadline = tokio::time::Instant::now() + limit;
-    loop {
-        match tokio::time::timeout_at(deadline, uploads.recv()).await {
-            Ok(Some(Upload::Answer {
-                transfer_id: id,
-                outcome,
-                parts,
-            })) if id == transfer_id => return Heard::Outcome(outcome, parts),
-            Ok(Some(Upload::Answer { .. })) => continue,
-            Ok(Some(Upload::Lost)) | Ok(None) => return Heard::Lost,
-            Err(_) => return Heard::Silence,
+/// What is known about one offered file at the agent (TASK-128).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartStatus {
+    Confirmed,
+    Rejected,
+    Pending,
+    Unknown,
+    /// Telegram did not confirm it, but the hub kept it downloadably.
+    Stored,
+}
+
+/// What the hub has told us about one transfer so far.
+#[derive(Debug, Clone)]
+struct TransferState {
+    expected: usize,
+    parts: Vec<PartStatus>,
+    final_: bool,
+    heard: bool,
+    progress: bool,
+    corrupt: bool,
+    lost: bool,
+}
+
+impl TransferState {
+    fn new(expected: usize) -> Self {
+        Self {
+            expected,
+            parts: vec![PartStatus::Pending; expected],
+            final_: false,
+            heard: false,
+            progress: false,
+            corrupt: false,
+            lost: false,
         }
     }
 }
 
-/// Waits for room in the link queue for the next chunk ([`files::room`]);
-/// an answer to `transfer_id` or a lost link ends the wait: while the link
-/// reconnects nothing drains the queue.
-async fn room_or_heard(
+enum Apply {
+    Accepted,
+    Progress,
+    Final,
+    Corrupt,
+    Refused(FileOutcome),
+    Ignored,
+}
+
+fn receipt_status(part: FilePartReceipt) -> PartStatus {
+    if part.confirmed {
+        PartStatus::Confirmed
+    } else if part.pending && !part.unknown {
+        PartStatus::Pending
+    } else if part.unknown {
+        PartStatus::Unknown
+    } else if part.rejected {
+        PartStatus::Rejected
+    } else {
+        PartStatus::Unknown
+    }
+}
+
+/// Applies one answer to a transfer. A receipt is read before the legacy
+/// outcome; a malformed one makes the transfer unknown without a retry.
+fn apply_answer(state: &mut TransferState, answer: &Answer, post_chunks: bool) -> Apply {
+    if state.final_ {
+        return Apply::Ignored;
+    }
+    if let Some(receipt) = &answer.receipt {
+        state.heard = true;
+        if receipt.parts.len() != state.expected {
+            state.parts = vec![PartStatus::Unknown; state.expected];
+            state.final_ = true;
+            state.corrupt = true;
+            return Apply::Corrupt;
+        }
+        state.parts = receipt
+            .parts
+            .iter()
+            .map(|part| {
+                let mut status = receipt_status(*part);
+                if receipt.is_final
+                    && status != PartStatus::Confirmed
+                    && part.stored == Some(FileStorageState::Available)
+                {
+                    status = PartStatus::Stored;
+                }
+                status
+            })
+            .collect();
+        if receipt.is_final {
+            state.final_ = true;
+            return Apply::Final;
+        }
+        state.progress = true;
+        return Apply::Progress;
+    }
+    match answer.outcome {
+        FileOutcome::Accepted => Apply::Accepted,
+        FileOutcome::Sent => {
+            state.heard = true;
+            state.parts = if state.expected == 1 && answer.parts.is_empty() {
+                vec![PartStatus::Confirmed]
+            } else if answer.parts.len() == state.expected {
+                answer
+                    .parts
+                    .iter()
+                    .map(|outcome| match outcome {
+                        FileOutcome::Sent => PartStatus::Confirmed,
+                        FileOutcome::Failed => PartStatus::Rejected,
+                        _ => PartStatus::Unknown,
+                    })
+                    .collect()
+            } else {
+                // The top outcome does not prove every file went.
+                state.corrupt = true;
+                vec![PartStatus::Unknown; state.expected]
+            };
+            state.final_ = true;
+            Apply::Final
+        }
+        FileOutcome::Failed | FileOutcome::Other if post_chunks => {
+            // An old hub says `failed` of the primary alone: a mirror may
+            // have taken the bytes, and `other` is no final verdict either.
+            // No confirmation and no retry claim.
+            state.heard = true;
+            state.parts = vec![PartStatus::Unknown; state.expected];
+            state.final_ = true;
+            Apply::Final
+        }
+        other => Apply::Refused(other),
+    }
+}
+
+fn mark_lost(states: &mut HashMap<u64, TransferState>) {
+    for state in states.values_mut() {
+        if !state.final_ {
+            for part in &mut state.parts {
+                if *part == PartStatus::Pending {
+                    *part = PartStatus::Unknown;
+                }
+            }
+            state.final_ = true;
+            state.lost = true;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Wait {
+    Accepted,
+    Progress,
+    Final,
+    Corrupt,
+    Refused(FileOutcome),
+    Lost,
+    Timeout,
+    Ready,
+}
+
+async fn next_for(
+    uploads: &mut mpsc::UnboundedReceiver<Upload>,
+    states: &mut HashMap<u64, TransferState>,
+    target: u64,
+    deadline: tokio::time::Instant,
+    post_chunks: bool,
+) -> Wait {
+    loop {
+        let event = match tokio::time::timeout_at(deadline, uploads.recv()).await {
+            Err(_) => return Wait::Timeout,
+            Ok(None) => {
+                mark_lost(states);
+                return Wait::Lost;
+            }
+            Ok(Some(event)) => event,
+        };
+        match event {
+            Upload::Lost => {
+                mark_lost(states);
+                return Wait::Lost;
+            }
+            Upload::Answer {
+                transfer_id,
+                outcome,
+                parts,
+                receipt,
+            } => {
+                let answer = Answer {
+                    outcome,
+                    parts,
+                    receipt,
+                };
+                if transfer_id == target {
+                    let effect = match states.get_mut(&target) {
+                        Some(state) => apply_answer(state, &answer, post_chunks),
+                        None => Apply::Ignored,
+                    };
+                    match effect {
+                        Apply::Accepted => {
+                            if post_chunks {
+                                continue;
+                            }
+                            return Wait::Accepted;
+                        }
+                        Apply::Progress => {
+                            if post_chunks {
+                                return Wait::Progress;
+                            }
+                        }
+                        Apply::Final => return Wait::Final,
+                        Apply::Corrupt => return Wait::Corrupt,
+                        Apply::Refused(outcome) => return Wait::Refused(outcome),
+                        Apply::Ignored => {}
+                    }
+                } else if let Some(state) = states.get_mut(&transfer_id) {
+                    let _ = apply_answer(state, &answer, true);
+                }
+            }
+        }
+    }
+}
+
+async fn wait_room(
     outbox: &mpsc::Sender<AgentMsg>,
     uploads: &mut mpsc::UnboundedReceiver<Upload>,
-    transfer_id: u64,
-) -> Option<Heard> {
+    states: &mut HashMap<u64, TransferState>,
+    target: u64,
+) -> Wait {
     loop {
         tokio::select! {
             biased;
             event = uploads.recv() => match event {
-                Some(Upload::Answer { transfer_id: id, outcome, parts }) if id == transfer_id => {
-                    return Some(Heard::Outcome(outcome, parts));
+                None => {
+                    mark_lost(states);
+                    return Wait::Lost;
                 }
-                Some(Upload::Answer { .. }) => {}
-                Some(Upload::Lost) | None => return Some(Heard::Lost),
+                Some(Upload::Lost) => {
+                    mark_lost(states);
+                    return Wait::Lost;
+                }
+                Some(Upload::Answer { transfer_id, outcome, parts, receipt }) => {
+                    let answer = Answer { outcome, parts, receipt };
+                    if transfer_id == target {
+                        let effect = match states.get_mut(&target) {
+                            Some(state) => apply_answer(state, &answer, false),
+                            None => Apply::Ignored,
+                        };
+                        match effect {
+                            Apply::Accepted | Apply::Ignored | Apply::Progress => {}
+                            Apply::Final => return Wait::Final,
+                            Apply::Corrupt => return Wait::Corrupt,
+                            Apply::Refused(outcome) => return Wait::Refused(outcome),
+                        }
+                    } else if let Some(state) = states.get_mut(&transfer_id) {
+                        let _ = apply_answer(state, &answer, true);
+                    }
+                }
             },
-            ready = files::room(outbox) => return (!ready).then_some(Heard::Lost),
+            ready = files::room(outbox) => {
+                if ready {
+                    return Wait::Ready;
+                }
+                mark_lost(states);
+                return Wait::Lost;
+            }
         }
     }
 }
 
-const LOST: &str = "The link to the cctg hub dropped during the transfer; the file may not have reached Telegram. Try again.";
+const LOST: &str =
+    "The link to the cctg hub dropped during the transfer; Telegram did not take the file.";
 const PENDING: &str = "The file is with the cctg hub; Telegram has not confirmed it yet.";
+const UNCONFIRMED: &str = "The cctg hub did not confirm whether Telegram took the file.";
+const UNCONFIRMED_LOST: &str = "The link to the cctg hub dropped during the transfer; it is not known whether Telegram took the file.";
+const STORED: &str =
+    "Telegram did not take the file, but it is available to download in the cctg client.";
 
 /// A file read for `send_file`: its name for Telegram and its bytes.
 struct Readable {
@@ -2321,33 +2560,36 @@ fn read_confined(root: &Path, path: &Path) -> Result<Vec<u8>, String> {
     files::read_upload_from(file).map_err(|error| error.to_string())
 }
 
-/// What came of one transfer.
+// A new hub confirms a complete receive with a progress receipt soon after
+// the last chunk; an older one only sends the final answer.
+const RECEIPT_WAIT: Duration = Duration::from_secs(10);
+
+/// What came of one transfer at the agent.
 enum Transfer {
-    /// Telegram answered: per file of the transfer whether it went.
-    Done(Vec<bool>),
-    /// Everything is with the hub; Telegram has not confirmed it yet.
-    Pending,
-    /// It ended before that; the text says why.
-    Failed(String),
-    /// Several files, but the hub on line takes no album; nothing was sent.
+    /// Every file answer follows; confirmed states survive a lost link.
+    Done { parts: Vec<PartStatus>, lost: bool },
+    /// The hub takes no album offers at all.
     NoAlbum,
+    /// Nothing reached Telegram; the text says why.
+    Failed(String),
+    /// A structured progress receipt came: the next transfer may go while
+    /// Telegram still answers this one.
+    Waiting(Vec<PartStatus>),
 }
 
 /// Offers `files` as one transfer, one file or an album (TASK-059), and
-/// sends their bytes. An album goes only while the hub on line takes albums
-/// (`albums`), read after the losses of earlier links are dropped: a link
-/// lost after that ends this transfer before a byte goes to the next hub.
+/// sends their bytes with a structured-receipt request (TASK-128). Returns
+/// the transfer id and what the first answer after the last chunk said.
 async fn transfer(
     outbox: &mpsc::Sender<AgentMsg>,
     uploads: &mut mpsc::UnboundedReceiver<Upload>,
+    states: &mut HashMap<u64, TransferState>,
     files: &[Readable],
     caption: Option<String>,
     albums: &watch::Receiver<bool>,
-) -> Transfer {
-    // Answers and losses of earlier transfers mean nothing now.
-    while uploads.try_recv().is_ok() {}
+) -> (u64, Transfer) {
     if files.len() > 1 && !*albums.borrow() {
-        return Transfer::NoAlbum;
+        return (0, Transfer::NoAlbum);
     }
     let transfer_id = wire::random_u64();
     let (bytes, parts) = match files {
@@ -2380,46 +2622,244 @@ async fn transfer(
         size,
         caption,
         parts,
+        report: true,
     };
+    states.insert(transfer_id, TransferState::new(files.len()));
     if outbox.send(offer).await.is_err() {
-        return Transfer::Failed("The cctg hub link is gone; nothing was sent.".to_owned());
+        states.remove(&transfer_id);
+        return (
+            transfer_id,
+            Transfer::Failed("The cctg hub link is gone; nothing was sent.".to_owned()),
+        );
     }
-    match hear(uploads, transfer_id, OFFER_WAIT).await {
-        Heard::Outcome(FileOutcome::Accepted, _) => {}
-        Heard::Outcome(outcome, _) => return Transfer::Failed(refused(outcome)),
-        Heard::Lost => return Transfer::Failed(LOST.to_owned()),
-        Heard::Silence => {
-            return Transfer::Failed("The cctg hub did not answer; nothing was sent.".to_owned());
+    let deadline = tokio::time::Instant::now() + OFFER_WAIT;
+    loop {
+        match next_for(uploads, states, transfer_id, deadline, false).await {
+            Wait::Accepted => break,
+            Wait::Progress => continue,
+            Wait::Final | Wait::Corrupt => {
+                let state = states.remove(&transfer_id).expect("state");
+                return (
+                    transfer_id,
+                    Transfer::Done {
+                        parts: state.parts,
+                        lost: false,
+                    },
+                );
+            }
+            Wait::Refused(outcome) => {
+                states.remove(&transfer_id);
+                return (transfer_id, Transfer::Failed(refused(outcome)));
+            }
+            Wait::Lost => {
+                states.remove(&transfer_id);
+                return (transfer_id, Transfer::Failed(LOST.to_owned()));
+            }
+            Wait::Timeout => {
+                states.remove(&transfer_id);
+                return (
+                    transfer_id,
+                    Transfer::Failed("The cctg hub did not answer; nothing was sent.".to_owned()),
+                );
+            }
+            Wait::Ready => continue,
         }
     }
     for chunk in files::chunks(transfer_id, &bytes) {
-        match room_or_heard(outbox, uploads, transfer_id).await {
-            Some(Heard::Outcome(outcome, _)) => return Transfer::Failed(refused(outcome)),
-            Some(_) => return Transfer::Failed(LOST.to_owned()),
-            None => {}
-        }
-        if outbox.send(AgentMsg::FileChunk(chunk)).await.is_err() {
-            return Transfer::Failed(LOST.to_owned());
-        }
-    }
-    match hear(uploads, transfer_id, SENT_WAIT).await {
-        Heard::Outcome(FileOutcome::Sent, parts) => {
-            info!(size, "file sent to the topic");
-            if parts.len() == files.len() {
-                Transfer::Done(
-                    parts
-                        .iter()
-                        .map(|part| *part == FileOutcome::Sent)
-                        .collect(),
-                )
-            } else {
-                Transfer::Done(vec![true; files.len()])
+        loop {
+            match wait_room(outbox, uploads, states, transfer_id).await {
+                Wait::Ready => break,
+                Wait::Refused(outcome) => {
+                    states.remove(&transfer_id);
+                    return (transfer_id, Transfer::Failed(refused(outcome)));
+                }
+                Wait::Lost => {
+                    states.remove(&transfer_id);
+                    return (transfer_id, Transfer::Failed(LOST.to_owned()));
+                }
+                Wait::Final | Wait::Corrupt => {
+                    let state = states.remove(&transfer_id).expect("state");
+                    return (
+                        transfer_id,
+                        Transfer::Done {
+                            parts: state.parts,
+                            lost: false,
+                        },
+                    );
+                }
+                Wait::Accepted | Wait::Progress | Wait::Timeout => {}
             }
         }
-        Heard::Outcome(outcome, _) => Transfer::Failed(refused(outcome)),
-        Heard::Lost => Transfer::Failed(LOST.to_owned()),
-        Heard::Silence => Transfer::Pending,
+        if outbox.send(AgentMsg::FileChunk(chunk)).await.is_err() {
+            mark_lost(states);
+            states.remove(&transfer_id);
+            return (transfer_id, Transfer::Failed(LOST.to_owned()));
+        }
     }
+    // After the last chunk: a progress receipt lets the call go on with the
+    // following group, while a final answer ends this transfer.
+    let started = tokio::time::Instant::now();
+    let mut deadline = started + RECEIPT_WAIT;
+    let mut old_peer = false;
+    loop {
+        match next_for(uploads, states, transfer_id, deadline, true).await {
+            Wait::Progress => {
+                let state = states.get(&transfer_id).expect("state");
+                return (transfer_id, Transfer::Waiting(state.parts.clone()));
+            }
+            Wait::Final | Wait::Corrupt => {
+                let state = states.remove(&transfer_id).expect("state");
+                return (
+                    transfer_id,
+                    Transfer::Done {
+                        parts: state.parts,
+                        lost: false,
+                    },
+                );
+            }
+            Wait::Refused(outcome) => {
+                states.remove(&transfer_id);
+                return (transfer_id, Transfer::Failed(refused(outcome)));
+            }
+            Wait::Lost => {
+                let state = states.remove(&transfer_id).expect("state");
+                return (
+                    transfer_id,
+                    Transfer::Done {
+                        parts: state.parts,
+                        lost: true,
+                    },
+                );
+            }
+            Wait::Accepted | Wait::Ready => continue,
+            Wait::Timeout => {
+                if !old_peer {
+                    // An older hub has no progress receipts: wait for its
+                    // single final answer as before.
+                    old_peer = true;
+                    deadline = started + SENT_WAIT;
+                    continue;
+                }
+                let state = states.get_mut(&transfer_id).expect("state");
+                for part in &mut state.parts {
+                    if *part == PartStatus::Pending {
+                        *part = PartStatus::Unknown;
+                    }
+                }
+                state.final_ = true;
+                let parts = state.parts.clone();
+                states.remove(&transfer_id);
+                return (transfer_id, Transfer::Done { parts, lost: false });
+            }
+        }
+    }
+}
+
+struct PendingGroup {
+    transfer_id: u64,
+    indexes: Vec<usize>,
+}
+
+async fn wait_pending(
+    uploads: &mut mpsc::UnboundedReceiver<Upload>,
+    states: &mut HashMap<u64, TransferState>,
+    pending: &[PendingGroup],
+    deadline: tokio::time::Instant,
+) {
+    loop {
+        if pending.iter().all(|group| {
+            states
+                .get(&group.transfer_id)
+                .is_none_or(|state| state.final_)
+        }) {
+            return;
+        }
+        match tokio::time::timeout_at(deadline, uploads.recv()).await {
+            Err(_) => return,
+            Ok(None) => {
+                mark_lost(states);
+                return;
+            }
+            Ok(Some(Upload::Lost)) => {
+                mark_lost(states);
+                return;
+            }
+            Ok(Some(Upload::Answer {
+                transfer_id,
+                outcome,
+                parts,
+                receipt,
+            })) => {
+                let answer = Answer {
+                    outcome,
+                    parts,
+                    receipt,
+                };
+                if let Some(state) = states.get_mut(&transfer_id) {
+                    let _ = apply_answer(state, &answer, true);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FileResult {
+    /// Safe basename only; the offered path is never echoed.
+    name: String,
+    status: PartStatus,
+    reason: Option<String>,
+    lost: bool,
+}
+
+fn display_name(path: &str) -> String {
+    let last = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    files::clean_name(last, "file")
+}
+
+fn result_line(result: &FileResult) -> String {
+    match result.status {
+        PartStatus::Confirmed => "sent".to_owned(),
+        PartStatus::Rejected => match &result.reason {
+            Some(reason) => format!("not sent: {reason}"),
+            None => "not sent: Telegram did not take it".to_owned(),
+        },
+        PartStatus::Pending => PENDING.to_owned(),
+        PartStatus::Stored => "not sent to Telegram: available in the cctg client".to_owned(),
+        PartStatus::Unknown if result.lost => {
+            "not confirmed: the link to the cctg hub dropped".to_owned()
+        }
+        PartStatus::Unknown => {
+            "not confirmed: the cctg hub did not say whether Telegram took it".to_owned()
+        }
+    }
+}
+
+fn format_files(results: &[FileResult], one_by_one: bool) -> (String, bool) {
+    let sent = results
+        .iter()
+        .filter(|result| result.status == PartStatus::Confirmed)
+        .count();
+    let uncertain = results
+        .iter()
+        .filter(|result| matches!(result.status, PartStatus::Pending | PartStatus::Unknown))
+        .count();
+    let stored = results
+        .iter()
+        .filter(|result| result.status == PartStatus::Stored)
+        .count();
+    let mut text = format!(
+        "{sent} of {} files sent to the Telegram topic of this session",
+        results.len()
+    );
+    if one_by_one {
+        text.push_str(" (one by one: the cctg hub is older than this agent and sends no albums)");
+    }
+    text.push(':');
+    for result in results {
+        text.push_str(&format!("\n- {}: {}", result.name, result_line(result)));
+    }
+    (text, sent == 0 && uncertain == 0 && stored == 0)
 }
 
 /// Sends the files of one call; the tool answer text and whether it is an
@@ -2432,6 +2872,9 @@ async fn upload(
     work: Option<&Path>,
     sandbox: Option<&Arc<Guard>>,
 ) -> (String, bool) {
+    // Answers and losses of earlier calls mean nothing to this one; inside
+    // a call, progress answers of earlier groups stay tracked.
+    while uploads.try_recv().is_ok() {}
     let [path] = call.paths.as_slice() else {
         return upload_several(call, albums, outbox, uploads, work, sandbox).await;
     };
@@ -2442,27 +2885,56 @@ async fn upload(
     // Without a caption the topic still says what the file is (TASK-051):
     // a photo shows no name of its own.
     let caption = call.caption.clone().unwrap_or_else(|| file.name.clone());
-    match transfer(outbox, uploads, &[file], Some(caption), albums).await {
-        Transfer::Done(sent) if sent.iter().all(|&sent| sent) => (
+    let mut states = HashMap::new();
+    let (transfer_id, outcome) = transfer(
+        outbox,
+        uploads,
+        &mut states,
+        std::slice::from_ref(&file),
+        Some(caption),
+        albums,
+    )
+    .await;
+    let (status, lost) = match outcome {
+        Transfer::NoAlbum => unreachable!("one file is never an album"),
+        Transfer::Failed(text) => return (text, true),
+        Transfer::Done { parts, lost } => {
+            (parts.first().copied().unwrap_or(PartStatus::Unknown), lost)
+        }
+        Transfer::Waiting(_) => {
+            let pending = [PendingGroup {
+                transfer_id,
+                indexes: vec![0],
+            }];
+            let deadline = tokio::time::Instant::now() + SENT_WAIT;
+            wait_pending(uploads, &mut states, &pending, deadline).await;
+            let state = states.remove(&transfer_id);
+            let status = state
+                .as_ref()
+                .and_then(|state| state.parts.first().copied())
+                .unwrap_or(PartStatus::Unknown);
+            (status, state.as_ref().is_some_and(|state| state.lost))
+        }
+    };
+    match status {
+        PartStatus::Confirmed => (
             "Sent to the Telegram topic of this session.".to_owned(),
             false,
         ),
-        Transfer::Done(_) => (refused(FileOutcome::Failed), true),
-        Transfer::Pending => (PENDING.to_owned(), false),
-        Transfer::Failed(text) => (text, true),
-        Transfer::NoAlbum => unreachable!("one file is never an album"),
+        PartStatus::Rejected => (refused(FileOutcome::Failed), true),
+        PartStatus::Pending => (PENDING.to_owned(), false),
+        PartStatus::Stored => (STORED.to_owned(), false),
+        PartStatus::Unknown if lost => (UNCONFIRMED_LOST.to_owned(), false),
+        PartStatus::Unknown => (UNCONFIRMED.to_owned(), false),
     }
 }
-
-/// What became of one file of a `paths` call.
-const SENT: &str = "sent";
 
 /// The files of a `paths` call (TASK-059), in order, in as few groups as
 /// fit ([`wire::MAX_ALBUM`] files and [`files::MAX_UPLOAD`] bytes each, what
 /// the hub holds for Telegram at a time). A group goes as one album offer
 /// while the hub on line takes albums, else one file after another; the
 /// caption goes with the first transfer. A file that cannot be read is left
-/// out; the answer lists what became of each.
+/// out; the answer lists what became of each by safe basename (TASK-128).
 async fn upload_several(
     call: &FileCall,
     albums: &watch::Receiver<bool>,
@@ -2471,56 +2943,163 @@ async fn upload_several(
     work: Option<&Path>,
     sandbox: Option<&Arc<Guard>>,
 ) -> (String, bool) {
-    let mut results = vec![String::new(); call.paths.len()];
+    let mut results: Vec<FileResult> = call
+        .paths
+        .iter()
+        .map(|path| FileResult {
+            name: display_name(path),
+            status: PartStatus::Rejected,
+            reason: None,
+            lost: false,
+        })
+        .collect();
+    let mut readable: Vec<Option<Readable>> = Vec::with_capacity(call.paths.len());
+    for (index, path) in call.paths.iter().enumerate() {
+        match read_file(path, work, sandbox).await {
+            Ok(file) => {
+                results[index].name = file.name.clone();
+                results[index].status = PartStatus::Pending;
+                results[index].reason = None;
+                readable.push(Some(file));
+            }
+            Err(error) => {
+                results[index].status = PartStatus::Rejected;
+                results[index].reason = Some(error);
+                results[index].lost = false;
+                readable.push(None);
+            }
+        }
+    }
+    let mut states = HashMap::new();
+    let mut pending: Vec<PendingGroup> = Vec::new();
     let mut caption = call.caption.clone();
     let mut one_by_one = false;
+    let mut lost = false;
     let mut group: Vec<(usize, Readable)> = Vec::new();
-    for (index, path) in call.paths.iter().enumerate() {
-        let file = match read_file(path, work, sandbox).await {
-            Ok(file) => file,
-            Err(error) => {
-                results[index] = format!("not sent: {error}");
-                continue;
-            }
-        };
-        let bytes: u64 = group.iter().map(|(_, file)| file.bytes.len() as u64).sum();
-        if group.len() == wire::MAX_ALBUM || bytes + file.bytes.len() as u64 > files::MAX_UPLOAD {
-            let full = std::mem::take(&mut group);
-            one_by_one |=
-                send_group(full, caption.take(), outbox, uploads, albums, &mut results).await;
+    let mut group_bytes = 0u64;
+    for (index, file) in readable.into_iter().enumerate() {
+        let Some(file) = file else { continue };
+        if lost {
+            results[index].status = PartStatus::Rejected;
+            results[index].reason = Some("The cctg hub link is gone; nothing was sent.".to_owned());
+            continue;
         }
+        if !group.is_empty()
+            && (group.len() == wire::MAX_ALBUM
+                || group_bytes + file.bytes.len() as u64 > files::MAX_UPLOAD)
+        {
+            let full = std::mem::take(&mut group);
+            group_bytes = 0;
+            let (fallback, stopped) = send_group(
+                full,
+                caption.take(),
+                outbox,
+                uploads,
+                albums,
+                &mut states,
+                &mut pending,
+                &mut results,
+            )
+            .await;
+            one_by_one |= fallback;
+            lost |= stopped;
+        }
+        group_bytes += file.bytes.len() as u64;
         group.push((index, file));
     }
-    if !group.is_empty() {
-        one_by_one |=
-            send_group(group, caption.take(), outbox, uploads, albums, &mut results).await;
+    if !group.is_empty() && !lost {
+        let (fallback, _) = send_group(
+            group,
+            caption.take(),
+            outbox,
+            uploads,
+            albums,
+            &mut states,
+            &mut pending,
+            &mut results,
+        )
+        .await;
+        one_by_one |= fallback;
     }
-    let sent = results.iter().filter(|result| *result == SENT).count();
-    let pending = results.iter().filter(|result| *result == PENDING).count();
-    let mut text = format!(
-        "{sent} of {} files sent to the Telegram topic of this session",
-        results.len()
-    );
-    if one_by_one {
-        text.push_str(" (one by one: the cctg hub is older than this agent and sends no albums)");
+    if !pending.is_empty() {
+        let deadline = tokio::time::Instant::now() + SENT_WAIT;
+        wait_pending(uploads, &mut states, &pending, deadline).await;
+        for group in &pending {
+            if let Some(state) = states.remove(&group.transfer_id) {
+                for (position, &index) in group.indexes.iter().enumerate() {
+                    if let Some(status) = state.parts.get(position) {
+                        results[index].status = *status;
+                        results[index].lost = state.lost;
+                    }
+                }
+            }
+        }
     }
-    text.push(':');
-    for (path, result) in call.paths.iter().zip(&results) {
-        text.push_str(&format!("\n- {path}: {result}"));
+    format_files(&results, one_by_one)
+}
+
+/// Notes what became of one group's files; `true` when the hub link is gone.
+fn record_outcome(
+    transfer_id: u64,
+    outcome: Transfer,
+    indexes: Vec<usize>,
+    results: &mut [FileResult],
+    pending: &mut Vec<PendingGroup>,
+) -> bool {
+    match outcome {
+        Transfer::NoAlbum => unreachable!("caller splits albums"),
+        Transfer::Failed(text) => {
+            let stopped = text == LOST || text == "The cctg hub link is gone; nothing was sent.";
+            for index in indexes {
+                if let Some(result) = results.get_mut(index) {
+                    result.status = PartStatus::Rejected;
+                    result.reason = Some(text.clone());
+                    result.lost = false;
+                }
+            }
+            stopped
+        }
+        Transfer::Done { parts, lost } => {
+            for (position, index) in indexes.into_iter().enumerate() {
+                if let Some(result) = results.get_mut(index) {
+                    result.status = parts.get(position).copied().unwrap_or(PartStatus::Unknown);
+                    result.reason = None;
+                    result.lost = lost;
+                }
+            }
+            lost
+        }
+        Transfer::Waiting(parts) => {
+            for (position, &index) in indexes.iter().enumerate() {
+                if let Some(result) = results.get_mut(index) {
+                    result.status = parts.get(position).copied().unwrap_or(PartStatus::Pending);
+                    result.reason = None;
+                    result.lost = false;
+                }
+            }
+            pending.push(PendingGroup {
+                transfer_id,
+                indexes,
+            });
+            false
+        }
     }
-    (text, sent == 0 && pending == 0)
 }
 
 /// Sends one group of a `paths` call and notes what became of each file;
-/// `true` when the hub took no album and the files went one by one.
+/// returns whether the hub took no album (files went one by one) and
+/// whether the link is gone.
+#[allow(clippy::too_many_arguments)]
 async fn send_group(
     group: Vec<(usize, Readable)>,
     caption: Option<String>,
     outbox: &mpsc::Sender<AgentMsg>,
     uploads: &mut mpsc::UnboundedReceiver<Upload>,
     albums: &watch::Receiver<bool>,
-    results: &mut [String],
-) -> bool {
+    states: &mut HashMap<u64, TransferState>,
+    pending: &mut Vec<PendingGroup>,
+    results: &mut [FileResult],
+) -> (bool, bool) {
     let (indexes, files): (Vec<usize>, Vec<Readable>) = group.into_iter().unzip();
     // A lone file says what it is, as with `path` (TASK-051); in an album
     // the hub names the photos that have no caption.
@@ -2531,36 +3110,40 @@ async fn send_group(
         [one] => lone(one, caption),
         _ => caption,
     };
-    let outcome = transfer(outbox, uploads, &files, caption.clone(), albums).await;
-    let outcomes = match outcome {
+    let (transfer_id, outcome) =
+        transfer(outbox, uploads, states, &files, caption.clone(), albums).await;
+    match outcome {
         Transfer::NoAlbum => {
             let mut caption = caption;
-            let mut outcomes = Vec::with_capacity(files.len());
-            for file in &files {
-                let caption = lone(file, caption.take());
-                let outcome =
-                    transfer(outbox, uploads, std::slice::from_ref(file), caption, albums).await;
-                outcomes.push(outcome);
+            let mut stopped = false;
+            for (index, file) in indexes.into_iter().zip(files) {
+                if stopped {
+                    if let Some(result) = results.get_mut(index) {
+                        result.status = PartStatus::Rejected;
+                        result.reason =
+                            Some("The cctg hub link is gone; nothing was sent.".to_owned());
+                    }
+                    continue;
+                }
+                let caption = lone(&file, caption.take());
+                let (id, outcome) = transfer(
+                    outbox,
+                    uploads,
+                    states,
+                    std::slice::from_ref(&file),
+                    caption,
+                    albums,
+                )
+                .await;
+                stopped |= record_outcome(id, outcome, vec![index], results, pending);
             }
-            outcomes
+            (true, stopped)
         }
-        outcome => vec![outcome],
-    };
-    let one_by_one = outcomes.len() > 1;
-    for (position, index) in indexes.into_iter().enumerate() {
-        let (outcome, position) = match outcomes.as_slice() {
-            [outcome] => (outcome, position),
-            _ => (&outcomes[position], 0),
-        };
-        results[index] = match outcome {
-            Transfer::Done(sent) if sent.get(position) == Some(&true) => SENT.to_owned(),
-            Transfer::Done(_) => "not sent: Telegram did not take it".to_owned(),
-            Transfer::Pending => PENDING.to_owned(),
-            Transfer::Failed(text) => format!("not sent: {text}"),
-            Transfer::NoAlbum => unreachable!("one file is never an album"),
-        };
+        outcome => {
+            let stopped = record_outcome(transfer_id, outcome, indexes, results, pending);
+            (false, stopped)
+        }
     }
-    one_by_one
 }
 
 /// The tool answer text for a hub outcome that is not success.
@@ -6189,6 +6772,7 @@ mod tests {
             size,
             caption,
             parts,
+            report,
         } = agent_line(&mut reader).await
         else {
             panic!("an offer first");
@@ -6198,10 +6782,12 @@ mod tests {
             ("shot.png", png.len() as u64, Some("look"))
         );
         assert!(parts.is_empty(), "one file is no album");
+        assert!(report, "TASK-128 receipt request");
         let accepted = HubMsg::FileAnswer {
             transfer_id,
             outcome: FileOutcome::Accepted,
             parts: Vec::new(),
+            receipt: None,
         };
         wire::write_msg(&mut write, &accepted).await.unwrap();
         let mut assembly = files::Assembly::new(size);
@@ -6218,6 +6804,7 @@ mod tests {
             transfer_id,
             outcome: FileOutcome::Sent,
             parts: Vec::new(),
+            receipt: None,
         };
         wire::write_msg(&mut write, &sent).await.unwrap();
         let answer = claude.recv().await;
@@ -6236,6 +6823,7 @@ mod tests {
             transfer_id,
             outcome: FileOutcome::NoTopic,
             parts: Vec::new(),
+            receipt: None,
         };
         wire::write_msg(&mut write, &refused).await.unwrap();
         let answer = claude.recv().await;
@@ -6258,6 +6846,7 @@ mod tests {
             transfer_id,
             outcome: FileOutcome::Accepted,
             parts: Vec::new(),
+            receipt: None,
         };
         wire::write_msg(&mut write, &accepted).await.unwrap();
         drop((reader, write));
@@ -6305,6 +6894,7 @@ mod tests {
             size,
             caption,
             parts,
+            ..
         } = agent_line(reader).await
         else {
             panic!("an offer");
@@ -6313,6 +6903,7 @@ mod tests {
             transfer_id,
             outcome: FileOutcome::Accepted,
             parts: Vec::new(),
+            receipt: None,
         };
         wire::write_msg(write, &accepted).await.unwrap();
         let mut assembly = files::Assembly::new(size);
@@ -6326,6 +6917,7 @@ mod tests {
             transfer_id,
             outcome: FileOutcome::Sent,
             parts: answer,
+            receipt: None,
         };
         wire::write_msg(write, &sent).await.unwrap();
         (name, caption, parts, assembly.into_bytes())
@@ -6506,6 +7098,7 @@ mod tests {
                 size,
                 caption,
                 parts,
+                ..
             }) = tokio::time::timeout(WAIT, link.recv()).await.unwrap()
             else {
                 panic!("an offer");
@@ -6521,6 +7114,7 @@ mod tests {
                     transfer_id,
                     outcome: FileOutcome::Busy,
                     parts: Vec::new(),
+                    receipt: None,
                 })
                 .unwrap();
         }
@@ -6576,6 +7170,7 @@ mod tests {
                 transfer_id,
                 outcome: FileOutcome::Accepted,
                 parts: Vec::new(),
+                receipt: None,
             })
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -6586,5 +7181,306 @@ mod tests {
             .unwrap();
         assert_eq!((text.as_str(), is_error), (LOST, true));
         drop(link);
+    }
+
+    fn pending_receipt() -> FileReceipt {
+        FileReceipt {
+            is_final: false,
+            parts: vec![FilePartReceipt {
+                pending: true,
+                ..Default::default()
+            }],
+        }
+    }
+
+    async fn read_offer_chunks(link: &mut mpsc::Receiver<AgentMsg>) -> (u64, bool) {
+        let Some(AgentMsg::FileOffer {
+            transfer_id,
+            report,
+            ..
+        }) = link.recv().await
+        else {
+            panic!("an offer first");
+        };
+        (transfer_id, report)
+    }
+
+    async fn drain_chunks(link: &mut mpsc::Receiver<AgentMsg>, size: u64) -> Vec<u8> {
+        let mut assembly = files::Assembly::new(size);
+        while !assembly.is_complete() {
+            match link.recv().await {
+                Some(AgentMsg::FileChunk(chunk)) => {
+                    assembly.push(&chunk).unwrap();
+                }
+                other => panic!("chunk expected, got {other:?}"),
+            }
+        }
+        assembly.into_bytes()
+    }
+
+    #[tokio::test]
+    async fn send_file_parses_progress_and_final_receipt_bits() {
+        let dir = crate::hub::testdir::TempDir::new("agent-receipts");
+        let file = dir.path().join("report.md");
+        let body = b"# Report\n\nsynthetic only\n";
+        std::fs::write(&file, body).unwrap();
+        let call = FileCall {
+            id: serde_json::json!(1),
+            paths: vec![file.to_string_lossy().into_owned()],
+            caption: Some("report".into()),
+        };
+        let (outbox, mut link) = mpsc::channel(QUEUE);
+        let (events, mut uploads) = mpsc::unbounded_channel();
+        let albums = watch::channel(true).1;
+        let mut sending =
+            tokio::spawn(
+                async move { upload(&call, &albums, &outbox, &mut uploads, None, None).await },
+            );
+        let (transfer_id, report) = read_offer_chunks(&mut link).await;
+        assert!(report, "the new agent asks for receipts");
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Accepted,
+                parts: Vec::new(),
+                receipt: None,
+            })
+            .unwrap();
+        assert_eq!(drain_chunks(&mut link, body.len() as u64).await, body);
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Other,
+                parts: Vec::new(),
+                receipt: Some(pending_receipt()),
+            })
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut sending)
+                .await
+                .is_err(),
+            "a non-final receipt never ends the call"
+        );
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Other,
+                parts: Vec::new(),
+                receipt: Some(FileReceipt {
+                    is_final: true,
+                    parts: vec![FilePartReceipt {
+                        confirmed: true,
+                        rejected: true,
+                        ..Default::default()
+                    }],
+                }),
+            })
+            .unwrap();
+        let (text, is_error) = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (text.as_str(), is_error),
+            ("Sent to the Telegram topic of this session.", false)
+        );
+        assert!(link.try_recv().is_err(), "no transfer is sent again");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_failure_after_the_bytes_never_claims_nothing_was_sent() {
+        let dir = crate::hub::testdir::TempDir::new("agent-legacy-failed");
+        let file = dir.path().join("report.md");
+        let body = b"# Report\n\nsynthetic only\n";
+        std::fs::write(&file, body).unwrap();
+        let call = FileCall {
+            id: serde_json::json!(1),
+            paths: vec![file.to_string_lossy().into_owned()],
+            caption: None,
+        };
+        let (outbox, mut link) = mpsc::channel(QUEUE);
+        let (events, mut uploads) = mpsc::unbounded_channel();
+        let albums = watch::channel(true).1;
+        let sending =
+            tokio::spawn(
+                async move { upload(&call, &albums, &outbox, &mut uploads, None, None).await },
+            );
+        let (transfer_id, _) = read_offer_chunks(&mut link).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Accepted,
+                parts: Vec::new(),
+                receipt: None,
+            })
+            .unwrap();
+        assert_eq!(drain_chunks(&mut link, body.len() as u64).await, body);
+        // An old hub's `failed` speaks of the primary only; its forum
+        // mirror may have taken the file.
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Failed,
+                parts: Vec::new(),
+                receipt: None,
+            })
+            .unwrap();
+        let (text, is_error) = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((text.as_str(), is_error), (UNCONFIRMED, false));
+        assert!(!text.contains("nothing"), "{text}");
+        assert!(!text.to_lowercase().contains("try again"), "{text}");
+        assert!(link.try_recv().is_err(), "no transfer is sent again");
+    }
+
+    #[tokio::test]
+    async fn a_stored_file_is_reported_available_without_a_retry() {
+        let dir = crate::hub::testdir::TempDir::new("agent-stored");
+        let file = dir.path().join("report.md");
+        let body = b"# Report\n\nsynthetic only\n";
+        std::fs::write(&file, body).unwrap();
+        let call = FileCall {
+            id: serde_json::json!(1),
+            paths: vec![file.to_string_lossy().into_owned()],
+            caption: None,
+        };
+        let (outbox, mut link) = mpsc::channel(QUEUE);
+        let (events, mut uploads) = mpsc::unbounded_channel();
+        let albums = watch::channel(true).1;
+        let sending =
+            tokio::spawn(
+                async move { upload(&call, &albums, &outbox, &mut uploads, None, None).await },
+            );
+        let (transfer_id, _) = read_offer_chunks(&mut link).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Accepted,
+                parts: Vec::new(),
+                receipt: None,
+            })
+            .unwrap();
+        let _ = drain_chunks(&mut link, body.len() as u64).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Other,
+                parts: Vec::new(),
+                receipt: Some(FileReceipt {
+                    is_final: true,
+                    parts: vec![FilePartReceipt {
+                        rejected: true,
+                        stored: Some(FileStorageState::Available),
+                        ..Default::default()
+                    }],
+                }),
+            })
+            .unwrap();
+        let (text, is_error) = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((text.as_str(), is_error), (STORED, false));
+        assert!(!text.contains("nothing was sent"));
+        assert!(link.try_recv().is_err(), "no transfer is sent again");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_receipt_is_unknown_and_never_sent_again() {
+        let dir = crate::hub::testdir::TempDir::new("agent-bad-receipt");
+        let file = dir.path().join("report.md");
+        let body = b"# Report\n\nsynthetic only\n";
+        std::fs::write(&file, body).unwrap();
+        let call = FileCall {
+            id: serde_json::json!(1),
+            paths: vec![file.to_string_lossy().into_owned()],
+            caption: None,
+        };
+        let (outbox, mut link) = mpsc::channel(QUEUE);
+        let (events, mut uploads) = mpsc::unbounded_channel();
+        let albums = watch::channel(true).1;
+        let sending =
+            tokio::spawn(
+                async move { upload(&call, &albums, &outbox, &mut uploads, None, None).await },
+            );
+        let (transfer_id, _) = read_offer_chunks(&mut link).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Accepted,
+                parts: Vec::new(),
+                receipt: None,
+            })
+            .unwrap();
+        let _ = drain_chunks(&mut link, body.len() as u64).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Other,
+                parts: Vec::new(),
+                receipt: Some(FileReceipt {
+                    is_final: true,
+                    parts: Vec::new(),
+                }),
+            })
+            .unwrap();
+        let (text, is_error) = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((text.as_str(), is_error), (UNCONFIRMED, false));
+        assert!(link.try_recv().is_err(), "no transfer is sent again");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_album_reply_with_the_wrong_length_is_not_all_sent() {
+        let dir = crate::hub::testdir::TempDir::new("agent-legacy-part-len");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, b"aa").unwrap();
+        std::fs::write(&b, b"bb").unwrap();
+        let call = FileCall {
+            id: serde_json::json!(1),
+            paths: vec![
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+            ],
+            caption: None,
+        };
+        let (outbox, mut link) = mpsc::channel(QUEUE);
+        let (events, mut uploads) = mpsc::unbounded_channel();
+        let albums = watch::channel(true).1;
+        let sending =
+            tokio::spawn(
+                async move { upload(&call, &albums, &outbox, &mut uploads, None, None).await },
+            );
+        let (transfer_id, _) = read_offer_chunks(&mut link).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Accepted,
+                parts: Vec::new(),
+                receipt: None,
+            })
+            .unwrap();
+        let _ = drain_chunks(&mut link, 4).await;
+        events
+            .send(Upload::Answer {
+                transfer_id,
+                outcome: FileOutcome::Sent,
+                parts: vec![FileOutcome::Sent],
+                receipt: None,
+            })
+            .unwrap();
+        let (text, is_error) = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!is_error);
+        assert!(text.starts_with("0 of 2 files sent"), "{text}");
+        assert!(text.contains("not confirmed"), "{text}");
+        assert!(!text.contains("2 of 2"), "{text}");
     }
 }

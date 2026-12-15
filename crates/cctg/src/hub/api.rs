@@ -142,10 +142,20 @@ pub struct Message {
     /// A `pinned_message` service message: the message that was pinned.
     pub pinned_message: Option<MessageRef>,
     /// The file of the message and its caption (TASK-032), a rich message's
-    /// blocks (TASK-079). Boxed: a sent message in every scheduler answer
-    /// stays small.
+    /// blocks (TASK-079), and the sendMediaGroup receipt. Boxed: a sent
+    /// message in every scheduler answer stays small.
     #[serde(flatten)]
     pub media: Box<MessageMedia>,
+}
+
+/// Which messages a `sendMediaGroup` answer carried (TASK-128): the
+/// requested count and, per requested position, its own positive id, or 0
+/// for no id / a shared (duplicate) id. An empty `ids` means the answer did
+/// not match the request at all, so no position can be trusted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlbumReceipt {
+    pub expected: usize,
+    pub ids: Vec<i64>,
 }
 
 /// The author of a forwarded message (`MessageOrigin`), only what the hub
@@ -180,6 +190,11 @@ pub struct MessageMedia {
     pub video: Option<FileInfo>,
     pub voice: Option<FileInfo>,
     pub audio: Option<FileInfo>,
+    /// Receipt of `sendMediaGroup` by requested position (TASK-128). Built
+    /// only from our own request/response; never read from JSON or from an
+    /// incoming update.
+    #[serde(skip)]
+    pub album: Option<AlbumReceipt>,
 }
 
 /// The fields of `Document`, `Video`, `Voice`, `Audio` and `Animation` the
@@ -229,6 +244,37 @@ impl ApiError {
             let description = description.to_ascii_uppercase();
             description.contains("PHOTO") || description.contains("IMAGE")
         })
+    }
+}
+
+/// The receipt of a `sendMediaGroup` answer (TASK-128): usable only when
+/// the array has exactly the requested length; positions with a missing,
+/// non-positive or duplicated id are 0 (`unknown`).
+fn album_receipt(expected: usize, messages: &[Message]) -> AlbumReceipt {
+    if messages.is_empty() || messages.len() != expected {
+        return AlbumReceipt {
+            expected,
+            ids: Vec::new(),
+        };
+    }
+    let raw: Vec<i64> = messages.iter().map(|message| message.message_id).collect();
+    let ids = raw
+        .iter()
+        .map(|&id| {
+            if id > 0 && raw.iter().filter(|&&other| other == id).count() == 1 {
+                id
+            } else {
+                0
+            }
+        })
+        .collect();
+    AlbumReceipt { expected, ids }
+}
+
+impl Message {
+    /// The sendMediaGroup receipt, when one was built for this message.
+    pub fn album(&self) -> Option<&AlbumReceipt> {
+        self.media.album.as_ref()
     }
 }
 
@@ -874,7 +920,9 @@ impl BotApi {
             .multipart(form)
             .timeout(DOCUMENT_TIMEOUT);
         let messages: Vec<Message> = self.post(method, Some(place.chat), request).await?;
-        Ok(messages.into_iter().next().unwrap_or_default())
+        let mut first = messages.first().cloned().unwrap_or_default();
+        first.media.album = Some(album_receipt(items.len(), &messages));
+        Ok(first)
     }
 
     /// One multipart upload: the bytes as field `field` of `method`.
@@ -2264,6 +2312,203 @@ mod tests {
         );
         assert_eq!(api.gate.count(Method::LeaveChat, Class::Group).0, 0);
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn album_receipt_maps_positions_and_rejects_bad_shapes() {
+        let docs = |n: usize| -> Vec<Document> {
+            (0..n)
+                .map(|i| Document {
+                    file_name: format!("{i}.bin"),
+                    bytes: Bytes::from_static(b"x"),
+                    caption: None,
+                })
+                .collect()
+        };
+        let place = Place::new(Chat::GROUP, None);
+        let ok = |ids: &[i64]| {
+            let result: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({ "message_id": id, "chat": { "id": -1001 } }))
+                .collect();
+            http_answer(
+                "200 OK",
+                "content-type: application/json\r\n",
+                json!({ "ok": true, "result": result })
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let (url, _) = fake_server(vec![
+            ok(&[10, 11]),
+            ok(&[10, 10]),
+            ok(&[10]),
+            ok(&[]),
+            http_answer(
+                "200 OK",
+                "content-type: application/json\r\n",
+                br#"{"ok":true,"result":{"message_id":1}}"#,
+            ),
+        ])
+        .await;
+        let two = docs(2);
+        let first = test_api(&url)
+            .send_media_group(place, &two, false, false)
+            .await
+            .unwrap();
+        assert_eq!(first.message_id, 10);
+        assert_eq!(
+            first.album(),
+            Some(&AlbumReceipt {
+                expected: 2,
+                ids: vec![10, 11]
+            })
+        );
+        let duplicated = test_api(&url)
+            .send_media_group(place, &two, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            duplicated.album(),
+            Some(&AlbumReceipt {
+                expected: 2,
+                ids: vec![0, 0]
+            }),
+            "a duplicate id leaves both positions unknown"
+        );
+        let short = test_api(&url)
+            .send_media_group(place, &two, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            short.album(),
+            Some(&AlbumReceipt {
+                expected: 2,
+                ids: Vec::new()
+            }),
+            "a wrong array length cannot be mapped"
+        );
+        let empty = test_api(&url)
+            .send_media_group(place, &two, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            empty.album(),
+            Some(&AlbumReceipt {
+                expected: 2,
+                ids: Vec::new()
+            })
+        );
+        let malformed = test_api(&url)
+            .send_media_group(place, &two, false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(malformed, ApiError::Decode(_)), "{malformed:?}");
+        // The internal receipt never comes from JSON and is never encoded.
+        let decoded: Message =
+            serde_json::from_str(r#"{"message_id":5,"album":{"expected":1,"ids":[7]}}"#).unwrap();
+        assert!(decoded.album().is_none());
+        let other: Message =
+            serde_json::from_str(r#"{"message_id":5,"album":{"expected":1,"ids":[5]}}"#).unwrap();
+        assert!(other.album().is_none());
+    }
+
+    #[tokio::test]
+    async fn media_group_failures_decide_unknown_without_a_retry() {
+        let place = Place::new(Chat::GROUP, Some(100));
+        let item = |name: &str| Document {
+            file_name: name.into(),
+            bytes: Bytes::from_static(b"x"),
+            caption: None,
+        };
+        let items = vec![item("a.png"), item("b.png")];
+        let (url, seen) = fake_server(vec![
+            http_answer(
+                "400 Bad Request",
+                "content-type: application/json\r\n",
+                br#"{"ok":false,"error_code":400,"description":"Bad Request: PHOTO_INVALID_DIMENSIONS"}"#,
+            ),
+            http_answer(
+                "200 OK",
+                "content-type: application/json\r\n",
+                br#"{"ok":true,"result":[{"message_id":20},{"message_id":21}]}"#,
+            ),
+            http_answer(
+                "429 Too Many Requests",
+                "content-type: application/json\r\nRetry-After: 7\r\n",
+                br#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":7}}"#,
+            ),
+            http_answer(
+                "200 OK",
+                "content-type: application/json\r\n",
+                br#"{"ok":true,"result":[{"message_id":30},{"message_id":31}]}"#,
+            ),
+            http_answer(
+                "502 Bad Gateway",
+                "content-type: application/json\r\n",
+                br#"{"ok":false,"error_code":502,"description":"Bad Gateway"}"#,
+            ),
+            http_answer(
+                "200 OK",
+                "content-type: application/json\r\ncontent-length: 100\r\n",
+                br#"[{"message_id":40}"#,
+            ),
+        ])
+        .await;
+        assert!(
+            api_refusal(test_api(&url), place, &items)
+                .await
+                .is_photo_refusal()
+        );
+        let first = test_api(&url);
+        let documents = first
+            .send_media_group(place, &items, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            documents.album(),
+            Some(&AlbumReceipt {
+                expected: 2,
+                ids: vec![20, 21]
+            })
+        );
+        assert!(matches!(
+            test_api(&url)
+                .send_media_group(place, &items, false, false)
+                .await,
+            Err(ApiError::RetryAfter(d)) if d == Duration::from_secs(7)
+        ));
+        let after = test_api(&url)
+            .send_media_group(place, &items, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            after.album(),
+            Some(&AlbumReceipt {
+                expected: 2,
+                ids: vec![30, 31]
+            })
+        );
+        assert!(matches!(
+            test_api(&url)
+                .send_media_group(place, &items, false, false)
+                .await,
+            Err(ApiError::Telegram { code: 502, .. })
+        ));
+        assert!(
+            test_api(&url)
+                .send_media_group(place, &items, false, false)
+                .await
+                .is_err(),
+            "a body cut after its headers is an error, never a success"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    async fn api_refusal(api: BotApi, place: Place, items: &[Document]) -> ApiError {
+        api.send_media_group(place, items, true, false)
+            .await
+            .unwrap_err()
     }
 
     #[tokio::test]

@@ -48,9 +48,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cctg_front::proto::{
-    self, ActionOutcome, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_ECHO, CAP_FILES, CAP_FLEET,
-    CAP_INTERRUPT, CAP_ITEMS, CAP_LIMIT_WINDOWS, CAP_PULSE, DeviceView, ErrorCode, FrameError,
-    FrontMsg, HubFrontMsg, MAX_DOWN, MAX_FRONT_FILE, MAX_UP, ReadError, RefusalKind,
+    self, ActionOutcome, AttachmentFailure, Bye, CAP_ACTIONS, CAP_ATTACHMENTS, CAP_DEVICES,
+    CAP_ECHO, CAP_FILES, CAP_FLEET, CAP_INTERRUPT, CAP_ITEMS, CAP_LIMIT_WINDOWS, CAP_PULSE,
+    DeviceView, ErrorCode, FrameError, FrontMsg, HubFrontMsg, MAX_DOWN, MAX_FRONT_FILE, MAX_UP,
+    ReadError, RefusalKind,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -73,7 +74,10 @@ use super::items::{
     Watch, Watches,
 };
 use super::people::NO_NAME;
-use super::slots::{Action, ActionAsk, DeliveryFeed, MAX_SUBMIT_TEXT, UnreadAsk, UnreadFeed};
+use super::slots::{
+    Action, ActionAsk, AttachmentAsk, AttachmentsFeed, DeliveryFeed, MAX_SUBMIT_TEXT, UnreadAsk,
+    UnreadFeed,
+};
 use super::updates::Routed;
 use crate::fleet::{Cursor, Snapshot};
 use crate::tls::Stream;
@@ -149,6 +153,9 @@ pub struct Front {
     pub unread: Option<mpsc::Sender<UnreadAsk>>,
     /// TASK-107: frontend actions (`Slots::action_asks`).
     pub actions: mpsc::Sender<ActionAsk>,
+    /// TASK-128: private attachments (`Slots::attachment_asks`), when the
+    /// hub's temporary store is available. Absent disables only this plane.
+    pub attachments: Option<mpsc::Sender<AttachmentAsk>>,
     /// Concurrent file-upload assemblies now (TASK-112); at most
     /// [`MAX_UPLOADS`], ~2x50 MiB plus one in-flight chunk.
     pub uploads: Arc<AtomicUsize>,
@@ -330,6 +337,25 @@ struct Link {
     delivery_revision: u64,
     /// The link's one open upload (TASK-112).
     upload: Option<Upload>,
+    /// The client announced [`CAP_ATTACHMENTS`] and the hub has the store.
+    accepts_attachments: bool,
+    attachments: Option<LinkAttachments>,
+}
+
+/// The link's one selected-session attachment subscription (TASK-128).
+struct LinkAttachments {
+    feed: AttachmentsFeed,
+    req: u64,
+    session: String,
+}
+
+/// One read block expected on a link (at most one at a time).
+struct PendingAttachmentRead {
+    req: u64,
+    watch_req: u64,
+    session: String,
+    id: String,
+    offset: u64,
 }
 
 /// An upload being assembled on the link (TASK-112). Dropping it (a broken
@@ -592,7 +618,9 @@ impl Link {
         let frame = proto::encode(msg);
         if matches!(
             msg,
-            HubFrontMsg::Unread { .. } | HubFrontMsg::TelegramDelivery { .. }
+            HubFrontMsg::Unread { .. }
+                | HubFrontMsg::TelegramDelivery { .. }
+                | HubFrontMsg::Attachments { .. }
         ) && frame.len() > MAX_DOWN
         {
             // A partial replacement would silently clear omitted topics.
@@ -613,6 +641,18 @@ impl Link {
         }
         self.delivery_revision += 1;
         self.send(&projection.frame(self.delivery_revision)).await
+    }
+
+    async fn send_attachments(&mut self, front: &Front, who: &Who) -> bool {
+        let Some(atts) = &mut self.attachments else {
+            return true;
+        };
+        let msg = atts.feed.borrow_and_update().clone();
+        if let Some(reason) = access_denied(front, who) {
+            self.bye(reason).await;
+            return false;
+        }
+        self.send(&msg).await
     }
 
     async fn send_unread(&mut self, front: &Front, who: &Who) -> bool {
@@ -763,17 +803,22 @@ pub async fn run_link(
         delivery: None,
         delivery_revision: 0,
         upload: None,
+        accepts_attachments: false,
+        attachments: None,
     };
-    let (since, wants_unread, wants_delivery) =
+    let (since, wants_unread, wants_delivery, _wants_attachments) =
         match tokio::time::timeout_at(deadline, up.recv()).await {
             Ok(Some(Up::Frame(frame))) => match proto::decode_up(&frame) {
                 Ok(FrontMsg::AttachFrontend { since, caps, .. }) => {
                     link.tagged_limits = caps.iter().any(|cap| cap == CAP_LIMIT_WINDOWS);
                     link.accepts_files = caps.iter().any(|cap| cap == CAP_FILES);
+                    link.accepts_attachments = caps.iter().any(|cap| cap == CAP_ATTACHMENTS)
+                        && front.attachments.is_some();
                     (
                         since,
                         proto::supports_unread(&caps),
                         caps.iter().any(|cap| cap == proto::CAP_TELEGRAM_DELIVERY),
+                        caps.iter().any(|cap| cap == CAP_ATTACHMENTS),
                     )
                 }
                 Err(FrameError::Version) => {
@@ -819,6 +864,9 @@ pub async fn run_link(
     if link.accepts_files {
         caps.push(CAP_FILES.to_owned());
     }
+    if link.accepts_attachments {
+        caps.push(CAP_ATTACHMENTS.to_owned());
+    }
     if wants_unread && let Some(tx) = &front.unread {
         let Some(feed) = subscribe(tx, |reply| UnreadAsk::Subscribe {
             who: who.clone(),
@@ -861,6 +909,18 @@ pub async fn run_link(
     }
     info!(conn, %peer, "frontend attached");
     relay(&who, feed, live, &mut up, &mut link, &front, &mut changes).await;
+    if let Some(atts) = link.attachments.take()
+        && let Some(tx) = front.attachments.as_ref()
+    {
+        let _ = tokio::time::timeout(
+            WRITE_TIMEOUT,
+            tx.send(AttachmentAsk::Unwatch {
+                conn,
+                req: atts.req,
+            }),
+        )
+        .await;
+    }
     link.out.close().await;
     info!(conn, "frontend left");
 }
@@ -888,10 +948,13 @@ async fn relay(
     let conn = link.conn;
     let mut items = Transcripts::default();
     let mut actions = Actions::default();
+    let mut attachment_reads = JoinSet::new();
+    let mut pending_read: Option<PendingAttachmentRead> = None;
     let mut live_open = true;
     loop {
         let next_beat = link.liveness.next();
         let mut out = Vec::new();
+        let mut attachment_permit = None;
         tokio::select! {
             frame = up.recv() => {
                 link.liveness.heard();
@@ -1036,6 +1099,125 @@ async fn relay(
                                 link.error(ErrorCode::Malformed, None).await
                             }
                         }
+                        Ok(FrontMsg::WatchAttachments { req, session }) => {
+                            if !link.accepts_attachments {
+                                link.error(ErrorCode::Unsupported, None).await
+                            } else if !items::plain_session_id(&session) {
+                                link.error(ErrorCode::Malformed, None).await
+                            } else if let Some(tx) = front.attachments.as_ref() {
+                                pending_read = None;
+                                match subscribe_attachments(tx, who, link.conn, req, session.clone()).await {
+                                    Some(feed) => {
+                                        link.attachments = Some(LinkAttachments {
+                                            feed,
+                                            req,
+                                            session,
+                                        });
+                                        link.send_attachments(front, who).await
+                                    }
+                                    None => {
+                                        out.push(HubFrontMsg::AttachmentFailed {
+                                            req,
+                                            why: AttachmentFailure::Unavailable,
+                                        });
+                                        true
+                                    }
+                                }
+                            } else {
+                                link.error(ErrorCode::Unsupported, None).await
+                            }
+                        }
+                        Ok(FrontMsg::UnwatchAttachments { req }) => {
+                            if !link.accepts_attachments {
+                                link.error(ErrorCode::Unsupported, None).await
+                            } else {
+                                if link.attachments.as_ref().is_some_and(|a| a.req == req) {
+                                    if let Some(tx) = front.attachments.as_ref() {
+                                        let _ = tokio::time::timeout(
+                                            WRITE_TIMEOUT,
+                                            tx.send(AttachmentAsk::Unwatch {
+                                                conn: link.conn,
+                                                req,
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                    link.attachments = None;
+                                    pending_read = None;
+                                }
+                                true
+                            }
+                        }
+                        Ok(FrontMsg::ReadAttachment {
+                            req,
+                            session,
+                            id,
+                            offset,
+                            watch_req,
+                        }) => {
+                            if !link.accepts_attachments {
+                                link.error(ErrorCode::Unsupported, None).await
+                            } else if !(items::plain_session_id(&session)
+                                && id.len() == 32
+                                && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                            {
+                                out.push(HubFrontMsg::AttachmentFailed {
+                                    req,
+                                    why: AttachmentFailure::Invalid,
+                                });
+                                true
+                            } else if pending_read.is_some() {
+                                out.push(HubFrontMsg::AttachmentFailed {
+                                    req,
+                                    why: AttachmentFailure::Busy,
+                                });
+                                true
+                            } else if !link.attachments.as_ref().is_some_and(|a| {
+                                a.req == watch_req && a.session == session
+                            }) {
+                                out.push(HubFrontMsg::AttachmentFailed {
+                                    req,
+                                    why: AttachmentFailure::Unavailable,
+                                });
+                                true
+                            } else if let Some(tx) = front.attachments.as_ref() {
+                                let (reply, rx) = oneshot::channel();
+                                let ask = AttachmentAsk::Read {
+                                    conn: link.conn,
+                                    who: who.clone(),
+                                    req,
+                                    watch_req,
+                                    session: session.clone(),
+                                    id: id.clone(),
+                                    offset,
+                                    reply,
+                                };
+                                match tokio::time::timeout(WRITE_TIMEOUT, tx.send(ask)).await {
+                                    Ok(Ok(())) => {
+                                        pending_read = Some(PendingAttachmentRead {
+                                            req,
+                                            watch_req,
+                                            session,
+                                            id,
+                                            offset,
+                                        });
+                                        attachment_reads.spawn(async move {
+                                            (req, rx.await.unwrap_or(Err(AttachmentFailure::Unavailable)))
+                                        });
+                                        true
+                                    }
+                                    _ => {
+                                        out.push(HubFrontMsg::AttachmentFailed {
+                                            req,
+                                            why: AttachmentFailure::Unavailable,
+                                        });
+                                        true
+                                    }
+                                }
+                            } else {
+                                link.error(ErrorCode::Unsupported, None).await
+                            }
+                        }
                         Err(FrameError::UnknownType(kind)) => {
                             link.error(ErrorCode::UnknownType, Some(kind)).await
                         }
@@ -1065,8 +1247,30 @@ async fn relay(
                     };
                     let (start, next) = Feed::start(attached, Viewer::Owner);
                     feed = next;
-                    if !link.start(start, &front.devices).await || !link.send_unread(front, who).await || !link.send_delivery(front, who).await {
+                    if !link.start(start, &front.devices).await
+                        || !link.send_unread(front, who).await
+                        || !link.send_delivery(front, who).await
+                    {
                         return;
+                    }
+                    // A full replacement again after resync: re-watch the
+                    // selected session if there was one.
+                    if let (Some(atts), Some(tx)) = (
+                        link.attachments.as_ref().map(|a| (a.req, a.session.clone())),
+                        front.attachments.as_ref(),
+                    ) {
+                        if let Some(feed) =
+                            subscribe_attachments(tx, who, conn, atts.0, atts.1.clone()).await
+                        {
+                            link.attachments = Some(LinkAttachments {
+                                feed,
+                                req: atts.0,
+                                session: atts.1,
+                            });
+                        }
+                        if !link.send_attachments(front, who).await {
+                            return;
+                        }
                     }
                 }
                 FeedItem::Closed => return link.bye(Bye::Stopping).await,
@@ -1074,6 +1278,46 @@ async fn relay(
             open = feed_changed(&mut link.delivery) => {
                 if !open { return link.bye(access_denied(front, who).unwrap_or(Bye::Stopping)).await; }
                 if !link.send_delivery(front, who).await { return; }
+            }
+            open = attachment_feed_changed(&mut link.attachments) => {
+                if !open {
+                    link.attachments = None;
+                    pending_read = None;
+                } else if !link.send_attachments(front, who).await {
+                    return;
+                }
+            }
+            Some(done) = attachment_reads.join_next(), if !attachment_reads.is_empty() => {
+                if let Ok((req, result)) = done
+                    && pending_read.as_ref().is_some_and(|pending| pending.req == req)
+                {
+                    let pending = pending_read.take().expect("checked");
+                    if link.attachments.as_ref().is_some_and(|a| {
+                        a.req == pending.watch_req && a.session == pending.session
+                    }) {
+                        match result {
+                            Ok(chunk) if chunk.offset == pending.offset => {
+                                let frame = proto::attachment_chunk_frame(
+                                    req,
+                                    &pending.session,
+                                    &pending.id,
+                                    chunk.offset,
+                                    &chunk.data,
+                                );
+                                out.push(frame);
+                                attachment_permit = Some(chunk.permit);
+                            }
+                            Ok(_) => out.push(HubFrontMsg::AttachmentFailed {
+                                req,
+                                why: AttachmentFailure::Invalid,
+                            }),
+                            Err(why) => out.push(HubFrontMsg::AttachmentFailed {
+                                req,
+                                why,
+                            }),
+                        }
+                    }
+                }
             }
             open = feed_changed(&mut link.unread) => {
                 if !open { return link.bye(Bye::Stopping).await; }
@@ -1133,6 +1377,40 @@ async fn relay(
                 return;
             }
         }
+        // The read permit stays until its frame was written (or dropped).
+        drop(attachment_permit);
+    }
+}
+
+async fn subscribe_attachments(
+    tx: &mpsc::Sender<AttachmentAsk>,
+    who: &Who,
+    conn: u64,
+    req: u64,
+    session: String,
+) -> Option<AttachmentsFeed> {
+    let (reply, rx) = oneshot::channel();
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        tx.send(AttachmentAsk::Subscribe {
+            conn,
+            who: who.clone(),
+            req,
+            session,
+            reply,
+        })
+        .await
+        .ok()?;
+        rx.await.ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn attachment_feed_changed(atts: &mut Option<LinkAttachments>) -> bool {
+    match atts {
+        Some(atts) => atts.feed.changed().await.is_ok(),
+        None => std::future::pending().await,
     }
 }
 
@@ -1291,11 +1569,15 @@ impl Transcripts {
     ) {
         match applied {
             Applied::Skip => {}
-            Applied::Forward(page) => out.push(HubFrontMsg::Live {
-                session: session.to_owned(),
-                page,
-            }),
-            Applied::Reset(page) => {
+            Applied::Forward(mut page) => {
+                items::redact_page(&mut page);
+                out.push(HubFrontMsg::Live {
+                    session: session.to_owned(),
+                    page,
+                });
+            }
+            Applied::Reset(mut page) => {
+                items::redact_page(&mut page);
                 // A catch-up asked before the reset brings the old log.
                 let epoch = self.next_epoch();
                 if let Some(watch) = self.watches.get_mut(session) {
@@ -1348,10 +1630,11 @@ impl Transcripts {
     ) {
         match origin {
             Origin::Req(req) => out.push(match reply {
-                Ok(ItemsReply::Page(page)) => HubFrontMsg::Items {
-                    req,
-                    page: (*page).clone(),
-                },
+                Ok(ItemsReply::Page(page)) => {
+                    let mut page = (*page).clone();
+                    items::redact_page(&mut page);
+                    HubFrontMsg::Items { req, page }
+                }
                 Ok(ItemsReply::Failed(why)) => HubFrontMsg::ItemsFailed { req, why },
                 Err(_) => HubFrontMsg::ItemsFailed {
                     req,
@@ -1534,6 +1817,7 @@ mod tests {
             unread: None,
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,
+            attachments: None,
             watches: Watches::default(),
             live: broadcast::channel(1).0,
             counters: ItemCounters::default(),
@@ -1590,6 +1874,8 @@ mod tests {
             delivery: None,
             delivery_revision: 0,
             upload: None,
+            accepts_attachments: false,
+            attachments: None,
         };
         let (_up_tx, mut up) = mpsc::channel(4);
         let who = Who::Frontend {
@@ -1693,6 +1979,8 @@ mod tests {
                     delivery: None,
                     delivery_revision: 0,
                     upload: None,
+                    accepts_attachments: false,
+                    attachments: None,
                 },
             )
         };
@@ -1772,6 +2060,8 @@ mod tests {
             delivery: None,
             delivery_revision: 0,
             upload: None,
+            accepts_attachments: false,
+            attachments: None,
         };
         // The happy path: start, two chunks, one Action::File.
         let mut link = new_link();
@@ -2010,6 +2300,7 @@ mod tests {
                 unread: None,
                 items: mpsc::channel(1).0,
                 actions: mpsc::channel(1).0,
+                attachments: None,
                 watches: Watches::default(),
                 live: broadcast::channel(1).0,
                 counters: ItemCounters::default(),
@@ -2086,6 +2377,7 @@ mod tests {
             unread: None,
             items: mpsc::channel(1).0,
             actions: mpsc::channel(1).0,
+            attachments: None,
             watches: Watches::default(),
             live: broadcast::channel(1).0,
             counters: ItemCounters::default(),
@@ -2237,6 +2529,8 @@ mod tests {
             delivery: None,
             delivery_revision: 0,
             upload: None,
+            accepts_attachments: false,
+            attachments: None,
         };
         let sent = tokio::spawn(async move { link.snapshot(snapshot, &devices).await });
         let mut lines = TokioBufReader::new(client).lines();
@@ -2319,6 +2613,8 @@ mod tests {
             delivery: None,
             delivery_revision: 0,
             upload: None,
+            accepts_attachments: false,
+            attachments: None,
         };
         let (up, mut up_rx) = mpsc::channel(16);
         let who = Who::Frontend {
@@ -2484,6 +2780,8 @@ mod tests {
             delivery: None,
             delivery_revision: 0,
             upload: None,
+            accepts_attachments: false,
+            attachments: None,
         };
         let mut msg = HubFrontMsg::Unread {
             cursor: Cursor { epoch: 1, seq: 2 },
@@ -2766,6 +3064,8 @@ mod tests {
             delivery: None,
             delivery_revision: 0,
             upload: None,
+            accepts_attachments: false,
+            attachments: None,
         };
         let (up, mut up_rx) = mpsc::channel(16);
         let who = Who::Frontend {

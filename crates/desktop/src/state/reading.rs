@@ -230,6 +230,7 @@ impl State {
         self.scroll.seen = None;
         self.scroll.reading.pause();
         self.refresh_rows(tx);
+        self.sync_attachments(tx);
         self.visit.boundary = Some((generation, first));
         self.visit.jump = Some((first, 0));
         tx.instant();
@@ -243,6 +244,7 @@ impl State {
         self.visit.jump = None;
         self.visit.failed = false;
         self.refresh_rows(tx);
+        self.sync_attachments(tx);
         keys::focus(self, Region::Feed, tx);
     }
 

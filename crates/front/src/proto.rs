@@ -119,6 +119,8 @@ pub const CAP_LIMIT_WINDOWS: &str = "limit_windows";
 pub const CAP_INTERRUPT: &str = "interrupt";
 pub const CAP_ECHO: &str = "echo";
 pub const CAP_FILES: &str = "files";
+/// Private downloadable attachments of one selected session (TASK-128).
+pub const CAP_ATTACHMENTS: &str = "attachments";
 /// Largest file a frontend may upload (TASK-112); the hub refuses a
 /// `file_start` above it at once.
 pub const MAX_FRONT_FILE: u64 = 50 << 20;
@@ -146,6 +148,24 @@ pub fn file_chunk_frames(op: u64, bytes: &[u8]) -> impl Iterator<Item = FrontMsg
         .chunks(FRONT_FILE_CHUNK)
         .enumerate()
         .map(move |(n, piece)| file_chunk_frame(op, (n * FRONT_FILE_CHUNK) as u64, piece))
+}
+
+/// One `attachment_chunk` frame of raw bytes (TASK-128), standard base64.
+pub fn attachment_chunk_frame(
+    req: u64,
+    session: &str,
+    id: &str,
+    offset: u64,
+    data: &[u8],
+) -> HubFrontMsg {
+    use base64::Engine;
+    HubFrontMsg::AttachmentChunk {
+        req,
+        session: session.to_owned(),
+        id: id.to_owned(),
+        offset,
+        data: base64::engine::general_purpose::STANDARD.encode(data),
+    }
 }
 
 /// The decoded bytes of a `file_chunk`'s `data` (TASK-112): `None` when it
@@ -263,9 +283,80 @@ pub fn viewed_frames(
     Some(frames)
 }
 
+/// One downloadable original file the hub kept for the owner of a selected
+/// session (TASK-128). No source path, route, count or Bot API reason.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentEntry {
+    /// Opaque hub-generated id; never authentication.
+    pub id: String,
+    /// Position in the offered call, from 0.
+    pub index: u32,
+    /// Album message group, when the offer was several files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
+    pub name: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub kind: AttachmentKind,
+    /// Lowercase hex SHA-256 of the exact bytes.
+    pub sha256: String,
+    /// Still downloadable now; expired or invalidated entries are omitted.
+    pub available: bool,
+    /// Milliseconds left before the 15-minute TTL ends.
+    #[serde(default)]
+    pub remaining_ms: u64,
+    /// Aggregate of the Telegram copies from the hub's ledger.
+    pub telegram: TelegramFileState,
+}
+
+impl fmt::Debug for AttachmentEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentEntry")
+            .field("id_len", &self.id.len())
+            .field("index", &self.index)
+            .field("size", &self.size)
+            .field("kind", &self.kind)
+            .field("available", &self.available)
+            .field("telegram", &self.telegram)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Photo,
+    Document,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramFileState {
+    Confirmed,
+    Partial,
+    Pending,
+    Unknown,
+    Rejected,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentFailure {
+    Unavailable,
+    Busy,
+    Invalid,
+    #[serde(other)]
+    Other,
+}
+
 /// The longest type name an [`FrameError::UnknownType`] keeps, in bytes.
 const TYPE_ECHO: usize = 64;
-const UP_KINDS: [&str; 14] = [
+const UP_KINDS: [&str; 17] = [
     "attach_frontend",
     "ping",
     "pong",
@@ -280,6 +371,9 @@ const UP_KINDS: [&str; 14] = [
     "interrupt",
     "file_start",
     "file_chunk",
+    "watch_attachments",
+    "unwatch_attachments",
+    "read_attachment",
 ];
 
 /// A client frame. `Debug` never prints a join code.
@@ -390,6 +484,26 @@ pub enum FrontMsg {
         offset: u64,
         data: String,
     },
+    /// Select one session for private attachment replacements
+    /// (capability [`CAP_ATTACHMENTS`], TASK-128). Replaces the previous
+    /// subscription; `req` identifies this watch for later cancels.
+    WatchAttachments {
+        req: u64,
+        session: String,
+    },
+    /// Drop the subscription of `req`; ignored if a newer watch replaced it.
+    UnwatchAttachments {
+        req: u64,
+    },
+    /// Read one block at `offset` of attachment `id` in `session`, under
+    /// the current `watch_req` subscription. One block in flight per link.
+    ReadAttachment {
+        req: u64,
+        session: String,
+        id: String,
+        offset: u64,
+        watch_req: u64,
+    },
 }
 
 impl fmt::Debug for FrontMsg {
@@ -464,6 +578,19 @@ impl fmt::Debug for FrontMsg {
             Self::FileChunk { op, offset, .. } => f
                 .debug_struct("FileChunk")
                 .field("op", op)
+                .field("offset", offset)
+                .finish_non_exhaustive(),
+            Self::WatchAttachments { req, .. } => f
+                .debug_struct("WatchAttachments")
+                .field("req", req)
+                .finish_non_exhaustive(),
+            Self::UnwatchAttachments { req } => f
+                .debug_struct("UnwatchAttachments")
+                .field("req", req)
+                .finish(),
+            Self::ReadAttachment { req, offset, .. } => f
+                .debug_struct("ReadAttachment")
+                .field("req", req)
                 .field("offset", offset)
                 .finish_non_exhaustive(),
         }
@@ -644,6 +771,30 @@ pub enum HubFrontMsg {
         op: u64,
         next_offset: u64,
     },
+    /// Full private replacement of the downloadable attachments of one
+    /// watched session (TASK-128). Apply only when the fleet reached
+    /// `cursor`; revisions increase per subscription.
+    Attachments {
+        req: u64,
+        cursor: fleet::Cursor,
+        revision: u64,
+        session: String,
+        entries: Vec<AttachmentEntry>,
+    },
+    /// One block of `id` at `offset`, standard base64, at most
+    /// `FRONT_FILE_CHUNK` raw bytes; the end is the exact file size.
+    AttachmentChunk {
+        req: u64,
+        session: String,
+        id: String,
+        offset: u64,
+        data: String,
+    },
+    /// The read of `req` failed (no metadata or reason detail).
+    AttachmentFailed {
+        req: u64,
+        why: AttachmentFailure,
+    },
     /// Decoding only: a type this build does not know. The hub never sends it.
     #[serde(other)]
     Unknown,
@@ -728,6 +879,27 @@ impl fmt::Debug for HubFrontMsg {
                 .debug_struct("FileProgress")
                 .field("op", op)
                 .field("next_offset", next_offset)
+                .finish(),
+            Self::Attachments {
+                req,
+                revision,
+                entries,
+                ..
+            } => f
+                .debug_struct("Attachments")
+                .field("req", req)
+                .field("revision", revision)
+                .field("entries", &entries.len())
+                .finish(),
+            Self::AttachmentChunk { req, offset, .. } => f
+                .debug_struct("AttachmentChunk")
+                .field("req", req)
+                .field("offset", offset)
+                .finish_non_exhaustive(),
+            Self::AttachmentFailed { req, why } => f
+                .debug_struct("AttachmentFailed")
+                .field("req", req)
+                .field("why", why)
                 .finish(),
             Self::Unknown => f.write_str("Unknown"),
         }

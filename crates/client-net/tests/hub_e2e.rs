@@ -170,6 +170,7 @@ impl Hub {
             live: slots.live_pages(),
             counters: slots.item_counters(),
             actions: slots.action_asks(),
+            attachments: None,
         };
         let (agents, agent_rx) = mpsc::channel(64);
         let (hooks, hook_rx) = mpsc::channel(64);

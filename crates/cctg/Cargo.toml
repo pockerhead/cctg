@@ -57,6 +57,11 @@ vt100 = "0.16"
 # Dates and names of the saved ACME certificate (TASK-101); already in the
 # lock file.
 x509-parser = { version = "0.18", default-features = false }
+# Temporary attachment files on the hub (TASK-128): anonymous handles in a
+# private state directory.
+tempfile = "3.19"
+# Free bytes of the state volume before an attachment write (TASK-128).
+fs2 = "0.4"
 
 # The pseudo-terminal of `cctg run`, raw mode, signals, the macOS process
 # walk (TASK-044); install_e2e's setsid. Already in the lock file through

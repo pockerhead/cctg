@@ -221,10 +221,24 @@ pub struct Revoked {
     pub saved: bool,
 }
 
+/// The proven source of an agent file (TASK-128).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceProof {
+    /// The enrolled agent device, or `None` for the shared secret.
+    pub enrolled: Option<String>,
+    pub owner: PrivateChat,
+    /// Nonpersistent generation of the active record; shared is always 0.
+    pub generation: u64,
+}
+
 struct Inner {
     devices: Vec<Device>,
     seen: HashMap<String, SystemTime>,
     shared_seen: Option<SystemTime>,
+    /// Nonpersistent generation of each active record (TASK-128): a fresh
+    /// marker on enroll and on a real owner change, removed on revoke.
+    generations: HashMap<String, u64>,
+    next_generation: u64,
 }
 
 struct Shared {
@@ -261,6 +275,12 @@ impl Devices {
     fn with(state_dir: Option<PathBuf>, shared: Option<Secret>, devices: Vec<Device>) -> Self {
         let (changes, _) = watch::channel(0);
         let (spent, _) = broadcast::channel(16);
+        let mut generations = HashMap::new();
+        let mut next_generation = 0u64;
+        for device in &devices {
+            next_generation += 1;
+            generations.insert(device.id.clone(), next_generation);
+        }
         Self(Arc::new(Shared {
             state_dir,
             shared,
@@ -268,6 +288,8 @@ impl Devices {
                 devices,
                 seen: HashMap::new(),
                 shared_seen: None,
+                generations,
+                next_generation,
             }),
             changes,
             spent,
@@ -464,8 +486,12 @@ impl Devices {
         };
         let name = device.name.clone();
         inner.devices.push(device);
+        inner.next_generation += 1;
+        let generation = inner.next_generation;
+        inner.generations.insert(id.clone(), generation);
         if let Err(error) = self.save(&inner.devices) {
             inner.devices.pop();
+            inner.generations.remove(&id);
             return Err(JoinError::Io(error.kind()));
         }
         drop(inner);
@@ -489,6 +515,7 @@ impl Devices {
         let at = inner.devices.iter().position(|device| device.id == id)?;
         let device = inner.devices.remove(at);
         inner.seen.remove(id);
+        inner.generations.remove(id);
         let saved = match self.save(&inner.devices) {
             Ok(()) => true,
             Err(error) => {
@@ -541,6 +568,11 @@ impl Devices {
             inner.devices[at].owner = before;
             return Err(error);
         }
+        if before != Some(owner) {
+            inner.next_generation += 1;
+            let generation = inner.next_generation;
+            inner.generations.insert(id.to_owned(), generation);
+        }
         drop(inner);
         if before != Some(owner) {
             self.0.changes.send_modify(|count| *count += 1);
@@ -585,6 +617,59 @@ impl Devices {
             .iter()
             .find(|device| device.id == id)
             .map(|device| device.name.clone())
+    }
+
+    /// The proven owner and nonpersistent marker of an agent link's
+    /// source (TASK-128): an enrolled agent record with its owner (or the
+    /// installation's sole user when a legacy record has no owner), or the
+    /// shared secret only when the installation has one sole owner. All
+    /// read under one lock: a revoked record is never mistaken for shared.
+    pub fn source_proof(
+        &self,
+        enrolled: Option<&str>,
+        sole_owner: Option<PrivateChat>,
+    ) -> Option<SourceProof> {
+        let inner = self.lock();
+        match enrolled {
+            Some(id) => {
+                let device = inner
+                    .devices
+                    .iter()
+                    .find(|device| device.id == id && device.role == Role::Agent)?;
+                let owner = device.owner.or(sole_owner)?;
+                let generation = *inner.generations.get(id)?;
+                Some(SourceProof {
+                    enrolled: Some(id.to_owned()),
+                    owner,
+                    generation,
+                })
+            }
+            None => {
+                self.0.shared.as_ref()?;
+                let owner = sole_owner?;
+                Some(SourceProof {
+                    enrolled: None,
+                    owner,
+                    generation: 0,
+                })
+            }
+        }
+    }
+
+    /// Whether `proof` still holds: same record, role and owner, same
+    /// generation (every owner change makes a new one) and same sole-user
+    /// premise for shared or legacy records.
+    pub fn source_active(&self, proof: &SourceProof, sole_owner: Option<PrivateChat>) -> bool {
+        let inner = self.lock();
+        match &proof.enrolled {
+            Some(id) => inner.devices.iter().any(|device| {
+                &device.id == id
+                    && device.role == Role::Agent
+                    && device.owner.or(sole_owner) == Some(proof.owner)
+                    && inner.generations.get(id) == Some(&proof.generation)
+            }),
+            None => self.0.shared.is_some() && sole_owner == Some(proof.owner),
+        }
     }
 
     /// Temp file, fsync, rename; only the owner may read it.

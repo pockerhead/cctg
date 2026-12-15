@@ -8,13 +8,14 @@
 use std::path::{Path, PathBuf};
 
 /// Files that keep the hub's own state; they may touch files anywhere.
-const OWN_STATE: [&str; 6] = [
+const OWN_STATE: [&str; 7] = [
     "config.rs",
     "devices.rs",
     "offset.rs",
     "testdir.rs",
     "answers/journal.rs",
     "flood/store.rs",
+    "slots/attachments/store.rs",
 ];
 
 /// Out-of-line children of cfg(test) modules. Keep exact paths: neither a
@@ -383,6 +384,12 @@ fn the_guard_sees_a_file_read() {
         offending("slots.rs", multi),
         ["4: let _ = std::fs::read(p);"]
     );
+    // TASK-128: only the exact attachment state module may touch files;
+    // its neighbor `slots/attachments.rs` is still checked as plain hub.
+    assert!(OWN_STATE.contains(&"slots/attachments/store.rs"));
+    assert!(!OWN_STATE.contains(&"slots/attachments.rs"));
+    let read = "fn f(p: &Path) { let _ = p.metadata(); }\n";
+    assert_eq!(offending("slots/attachments.rs", read).len(), 1);
     // `registry.rs` may touch files only inside `RegistryStore`.
     let registry = "impl RegistryStore {\n    fn save(&self) { std::fs::write(p, b); }\n}\n\
                     fn other() { std::fs::write(p, b); }\n";

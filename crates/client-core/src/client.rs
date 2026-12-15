@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 
+use crate::attachments::{AttachmentOutcome, AttachmentProgress, AttachmentView, Attachments};
 use crate::proto::{
-    self, ActionOutcome, AnswerId, Bye, CAP_ACTIONS, CAP_DEVICES, CAP_FILES, CAP_FLEET,
-    CAP_INTERRUPT, CAP_ITEMS, CAP_LIMIT_WINDOWS, CAP_UNREAD, ClientInfo, ErrorCode, FrameError,
-    FrontMsg, HubFrontMsg, QuestionReply, ReadError,
+    self, ActionOutcome, AnswerId, Bye, CAP_ACTIONS, CAP_ATTACHMENTS, CAP_DEVICES, CAP_FILES,
+    CAP_FLEET, CAP_INTERRUPT, CAP_ITEMS, CAP_LIMIT_WINDOWS, CAP_UNREAD, ClientInfo, ErrorCode,
+    FrameError, FrontMsg, HubFrontMsg, QuestionReply, ReadError,
 };
 use crate::protocol_fleet::{Behavior, Event, InteractionKey, Resync};
 use crate::{
@@ -87,6 +88,20 @@ pub enum Command {
         bytes: Vec<u8>,
         caption: String,
     },
+    /// Select one session for its private attachment list (TASK-128);
+    /// needs the hub's `attachments` capability.
+    WatchAttachments {
+        session: String,
+    },
+    /// Drop the selected session's attachment list.
+    UnwatchAttachments,
+    /// Download one attachment of the selected session (one at a time).
+    DownloadAttachment {
+        session: String,
+        id: String,
+    },
+    /// Cancel the download in flight; no further blocks are requested.
+    CancelAttachmentDownload,
 }
 
 /// What an outbox entry is, for the UI (the text of a submit is not kept).
@@ -259,6 +274,8 @@ pub struct Client<T, S> {
     feeds: Feeds,
     unread: Unread,
     delivery: crate::delivery::Delivery,
+    attachments: Attachments,
+    attachment_req: u64,
     outbox: VecDeque<PendingOp>,
     upload: Option<Upload>,
     echoes: VecDeque<Echo>,
@@ -301,6 +318,8 @@ impl<T: Transport, S: Store> Client<T, S> {
             feeds: Feeds::default(),
             unread: Unread::default(),
             delivery: Default::default(),
+            attachments: Attachments::default(),
+            attachment_req: seed,
             outbox: VecDeque::new(),
             upload: None,
             echoes: VecDeque::new(),
@@ -429,6 +448,42 @@ impl<T: Transport, S: Store> Client<T, S> {
         matches!(&self.phase, Phase::Attached { caps } if caps.iter().any(|cap| cap == CAP_FILES))
     }
 
+    /// The attached hub sends private attachment lists (TASK-128).
+    pub fn attachments_capable(&self) -> bool {
+        self.attachments.capable()
+    }
+
+    /// The selected attachment session, if any.
+    pub fn selected_attachment_session(&self) -> Option<&str> {
+        self.attachments.selected()
+    }
+
+    /// Downloadable attachments of the selected session.
+    pub fn attachment_views(&self) -> &[AttachmentView] {
+        self.attachments.entries()
+    }
+
+    /// Ids that disappeared (expired or invalidated): show a fixed
+    /// unavailable notice without the old metadata.
+    pub fn missing_attachments(&self) -> &[String] {
+        self.attachments.missing()
+    }
+
+    /// The active download progress, if any.
+    pub fn attachment_progress(&self) -> Option<AttachmentProgress> {
+        self.attachments.progress()
+    }
+
+    /// Peeks at a finished or failed download by id without consuming it.
+    pub fn attachment_result(&self, id: &str) -> Option<&AttachmentOutcome> {
+        self.attachments.result(id)
+    }
+
+    /// Takes a finished download's one result by id.
+    pub fn take_attachment_result(&mut self, id: &str) -> Option<AttachmentOutcome> {
+        self.attachments.take_result(id)
+    }
+
     /// A file upload is in flight (TASK-112): the attach control shows it.
     pub fn uploading(&self) -> bool {
         self.upload.is_some()
@@ -481,7 +536,7 @@ impl<T: Transport, S: Store> Client<T, S> {
             }
             _ => None,
         };
-        [wake, ack, self.delivery.wake()]
+        [wake, ack, self.delivery.wake(), self.attachments.wake()]
             .into_iter()
             .flatten()
             .min()
@@ -490,6 +545,7 @@ impl<T: Transport, S: Store> Client<T, S> {
     pub fn on_tick(&mut self, now_ms: u64, jitter: u32) {
         self.jitter = jitter;
         let mut changed = self.delivery.tick(now_ms);
+        changed |= self.attachments.tick(now_ms);
         let mut timed_out = Vec::new();
         for entry in &mut self.outbox {
             if entry.state == OpState::Sending && now_ms >= entry.deadline {
@@ -597,6 +653,30 @@ impl<T: Transport, S: Store> Client<T, S> {
                 bytes,
                 caption,
             } => self.send_file(now_ms, session, name, bytes, caption),
+            Command::WatchAttachments { session } => {
+                let req = self.next_attachment_req();
+                if let Some(frame) = self.attachments.select(&session, req, &self.fleet, now_ms) {
+                    self.send(&frame);
+                } else {
+                    self.status.last_error = Some(ErrorCode::Unsupported);
+                }
+            }
+            Command::UnwatchAttachments => {
+                let req = self.next_attachment_req();
+                if let Some(frame) = self.attachments.unwatch(req, &self.fleet, now_ms) {
+                    self.send(&frame);
+                }
+            }
+            Command::DownloadAttachment { session, id } => {
+                let req = self.next_attachment_req();
+                if let Some(frame) =
+                    self.attachments
+                        .start_download(&session, &id, req, &self.fleet, now_ms)
+                {
+                    self.send(&frame);
+                }
+            }
+            Command::CancelAttachmentDownload => self.attachments.cancel_download(),
         }
         self.pump();
         self.rev += 1;
@@ -851,6 +931,7 @@ impl<T: Transport, S: Store> Client<T, S> {
                         proto::CAP_TELEGRAM_DELIVERY,
                         CAP_LIMIT_WINDOWS,
                         CAP_FILES,
+                        CAP_ATTACHMENTS,
                     ]
                     .map(str::to_owned)
                     .to_vec(),
@@ -993,6 +1074,7 @@ impl<T: Transport, S: Store> Client<T, S> {
             } if matches!(self.phase, Phase::Attaching) => {
                 self.delivery = Default::default();
                 self.unread.attach(proto::supports_unread(&caps));
+                self.attachments.attached(&caps);
                 if !self.unread.supported() {
                     self.feeds.forget_bindings();
                 }
@@ -1027,6 +1109,11 @@ impl<T: Transport, S: Store> Client<T, S> {
                 for frame in again {
                     self.send(&frame);
                 }
+                // A replay resumes the selected list; a snapshot follows
+                // on resync and resumes it then too.
+                if !self.fleet.awaiting_snapshot {
+                    self.resume_attachments(now);
+                }
             }
             HubFrontMsg::TelegramDelivery {
                 epoch,
@@ -1050,6 +1137,10 @@ impl<T: Transport, S: Store> Client<T, S> {
                 self.unread.reconcile(&self.fleet);
                 let frames = self.feeds.reconcile_snapshot(&previous, &self.fleet);
                 self.send_many(frames);
+                if let Some(req) = self.attachments.fleet_changed(&self.fleet) {
+                    self.send(&FrontMsg::UnwatchAttachments { req });
+                }
+                self.resume_attachments(now);
             }
             HubFrontMsg::Event { seq, event } => {
                 let (id, changes_sessions, removes_session) = match &event {
@@ -1071,12 +1162,16 @@ impl<T: Transport, S: Store> Client<T, S> {
                 if let Some(id) = id {
                     self.feeds.fleet_changed(&self.fleet, &[&id]);
                 }
+                if let Some(req) = self.attachments.fleet_changed(&self.fleet) {
+                    self.send(&FrontMsg::UnwatchAttachments { req });
+                }
             }
             HubFrontMsg::Resync { reason } => {
                 self.fleet.awaiting_snapshot = true;
                 self.feeds.cancel_preview();
                 self.unread.suspend();
                 self.delivery.rows.clear();
+                self.attachments.resync();
                 if reason == Resync::Restarted {
                     // The hub's dedup book died with its epoch: unacked
                     // actions show as unknown and are never re-sent.
@@ -1146,6 +1241,31 @@ impl<T: Transport, S: Store> Client<T, S> {
             HubFrontMsg::FileProgress { op, next_offset } => {
                 self.on_file_progress(op, next_offset, now);
             }
+            HubFrontMsg::Attachments { .. } => {
+                self.attachments.on_attachments(msg, &self.fleet, now);
+            }
+            HubFrontMsg::AttachmentChunk {
+                req,
+                session,
+                id,
+                offset,
+                data,
+            } => {
+                if let Some(frame) = self.attachments.on_chunk(
+                    req,
+                    &session,
+                    &id,
+                    offset,
+                    &data,
+                    now,
+                    &mut self.attachment_req,
+                ) {
+                    self.send(&frame);
+                }
+            }
+            HubFrontMsg::AttachmentFailed { req, why } => {
+                self.attachments.on_failed(req, why);
+            }
             HubFrontMsg::ActionAck { op, outcome } => {
                 // An ack for an op not in the outbox (evicted, or a
                 // duplicate) is ignored; a late ack still settles a timed
@@ -1168,6 +1288,18 @@ impl<T: Transport, S: Store> Client<T, S> {
             _ => return false,
         }
         true
+    }
+
+    fn next_attachment_req(&mut self) -> u64 {
+        self.attachment_req = self.attachment_req.wrapping_add(1);
+        self.attachment_req
+    }
+
+    fn resume_attachments(&mut self, now: u64) {
+        let req = self.next_attachment_req();
+        if let Some(frame) = self.attachments.resume(&self.fleet, req, now) {
+            self.send(&frame);
+        }
     }
 
     fn send(&mut self, msg: &FrontMsg) {
@@ -1194,6 +1326,7 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.feeds.disconnected();
         self.unread.suspend();
         self.delivery = Default::default();
+        self.attachments.disconnected();
         // The hub aborted the link's upload assembly with the link; its
         // bytes are dead weight from here on (TASK-112).
         self.upload = None;
@@ -1245,6 +1378,7 @@ impl<T: Transport, S: Store> Client<T, S> {
         self.feeds = self.feeds.empty_account();
         self.delivery = Default::default();
         self.unread.attach(false);
+        self.attachments.clear_account();
         self.outbox.clear();
         self.upload = None;
         self.echoes.clear();

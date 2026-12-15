@@ -383,6 +383,7 @@ async fn a_new_binary_is_taken_without_losing_a_line() {
         transfer_id,
         outcome: FileOutcome::Accepted,
         parts: Vec::new(),
+        receipt: None,
     };
     to_second.send(accepted).await.unwrap();
     let mut received = 0;
@@ -399,6 +400,7 @@ async fn a_new_binary_is_taken_without_losing_a_line() {
         transfer_id,
         outcome: FileOutcome::Sent,
         parts: Vec::new(),
+        receipt: None,
     };
     to_second.send(sent).await.unwrap();
     wait_for("the send_file answer", answered(121)).await;

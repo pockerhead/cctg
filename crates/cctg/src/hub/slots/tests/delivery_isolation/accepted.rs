@@ -1068,3 +1068,222 @@ async fn faster_forum_pairs_the_stop_once_and_private_lines_still_precede_its_co
     }
     h.shutdown().await;
 }
+
+/// TASK-128 step 1: a private primary locally refused before dispatch must
+/// not turn an admitted forum twin into a false `failed`. The twin really
+/// took the bytes; the agent hears a partial confirmation.
+#[tokio::test]
+async fn locally_refused_private_primary_with_admitted_forum_mirror_reports_partial() {
+    use answers::pool::Lane;
+    let dir = TempDir::new("file-twin-feedback");
+    let mut b = Bench::new(&dir, private_owner());
+    // One published forum mirror (GROUP topic 100); the second group goes.
+    b.slots.unshare_slot(SlotId(0), GroupChat::of(B_ID));
+    let pool = b
+        .slots
+        .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    // A fake Telegram that records every file call (method, chat, bytes) and
+    // gives each a distinct positive message id.
+    #[derive(Default)]
+    struct Seen {
+        calls: Mutex<Vec<(Place, usize, Vec<u8>)>>,
+        next: std::sync::atomic::AtomicI64,
+    }
+    struct FileFake {
+        inner: Arc<DispatchProbe>,
+        seen: Arc<Seen>,
+    }
+    impl Transport for FileFake {
+        async fn execute(&self, op: &Op) -> Delivery {
+            let item = match op {
+                Op::SendPhoto {
+                    chat,
+                    thread_id,
+                    document,
+                    ..
+                } => Some((Place::new(*chat, *thread_id), document)),
+                Op::SendDocument {
+                    chat,
+                    thread_id,
+                    document,
+                    ..
+                } => Some((Place::new(*chat, *thread_id), document)),
+                _ => None,
+            };
+            if let Some((place, document)) = item {
+                self.inner.fake.ops.lock().unwrap().push(op.clone());
+                self.seen.calls.lock().unwrap().push((
+                    place,
+                    document.bytes.len(),
+                    document.bytes.to_vec(),
+                ));
+                let id = self
+                    .seen
+                    .next
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .max(1);
+                return Ok(Outcome::Sent(Message {
+                    message_id: id,
+                    ..Message::default()
+                }));
+            }
+            self.inner.execute(op).await
+        }
+    }
+    let seen = Arc::new(Seen::default());
+    let fake = Arc::new(FileFake {
+        inner: b.transport.clone(),
+        seen: seen.clone(),
+    });
+    let outbox = Outbox::per_chat(fake, FAST.into(), FAST.into());
+    b.slots.dispatch = delivery::Dispatch::new(outbox, b.slots.done_tx.clone());
+    // The private chat's background lane has no slot left for the primary;
+    // a forum chat still has room for its twin.
+    let held = pool
+        .ticket(
+            Lane::Background(private_owner()),
+            MAX_QUEUED_MESSAGES / 2,
+            0,
+        )
+        .unwrap();
+    // Preconditions: the same document is refused for the private topic and
+    // admitted for the forum topic.
+    let probe = || Op::SendDocument {
+        origin: None,
+        chat: private_owner(),
+        thread_id: Some(700),
+        document: Document {
+            file_name: "report.md".into(),
+            bytes: bytes::Bytes::from_static(b"x"),
+            caption: None,
+        },
+        notify: false,
+    };
+    assert!(
+        b.slots
+            .reserve_dispatch(Some(private_owner()), &probe(), false, true, false)
+            .is_err()
+    );
+    let mut forum_probe = probe();
+    if let Op::SendDocument {
+        chat, thread_id, ..
+    } = &mut forum_probe
+    {
+        *chat = Chat::GROUP;
+        *thread_id = Some(100);
+    }
+    let credit = b
+        .slots
+        .reserve_dispatch(Some(Chat::GROUP), &forum_probe, false, true, false)
+        .expect("forum admits the same document");
+    drop(credit);
+    let mut agent = connect_files(&mut b.slots, 1, A, Some(10), true);
+    let body = b"# Report\n\nsynthetic only\n";
+    offer(&mut b.slots, 1, 1, "report.md", body.len() as u64);
+    assert_eq!(file_answers(&mut agent), [(1, FileOutcome::Accepted)]);
+    send_bytes(&mut b.slots, 1, 1, body);
+    b.settle().await;
+    let answers = file_answers(&mut agent);
+    assert!(
+        !answers
+            .iter()
+            .any(|(_, outcome)| *outcome == FileOutcome::Failed),
+        "the admitted mirror took the file; no total failure may be reported: {answers:?}"
+    );
+    assert!(
+        answers.contains(&(1, FileOutcome::Sent)),
+        "partial confirmation expected: {answers:?}"
+    );
+    let calls = seen.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "only the forum twin was attempted");
+    assert_eq!(calls[0].0, group_topic());
+    assert_eq!(calls[0].1, body.len());
+    assert_eq!(calls[0].2, body);
+    drop(calls);
+    drop(held);
+    b.transport.release.notify_one();
+}
+
+/// TASK-128 step 4: an agent that asked for receipts sees the partial state
+/// of a locally refused primary with a forum twin that took the file: a
+/// non-final `other` receipt after full assembly, then one final receipt
+/// with independent confirmed and rejected bits.
+#[tokio::test]
+async fn reported_file_with_refused_primary_and_taken_twin_gets_progress_and_partial_final() {
+    use answers::pool::Lane;
+    let dir = TempDir::new("file-twin-report");
+    let mut b = Bench::new(&dir, private_owner());
+    b.slots.unshare_slot(SlotId(0), GroupChat::of(B_ID));
+    let pool = b
+        .slots
+        .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    struct FileFake(Arc<DispatchProbe>);
+    impl Transport for FileFake {
+        async fn execute(&self, op: &Op) -> Delivery {
+            if matches!(
+                op,
+                Op::SendDocument { .. } | Op::SendPhoto { .. } | Op::SendAlbum { .. }
+            ) {
+                return Ok(Outcome::Sent(Message {
+                    message_id: 77,
+                    ..Message::default()
+                }));
+            }
+            self.0.execute(op).await
+        }
+    }
+    let fake = Arc::new(FileFake(b.transport.clone()));
+    let outbox = Outbox::per_chat(fake, FAST.into(), FAST.into());
+    b.slots.dispatch = delivery::Dispatch::new(outbox, b.slots.done_tx.clone());
+    let held = pool
+        .ticket(
+            Lane::Background(private_owner()),
+            MAX_QUEUED_MESSAGES / 2,
+            0,
+        )
+        .unwrap();
+    let mut agent = connect_files(&mut b.slots, 1, A, Some(10), true);
+    let body = b"# Report\n\nsynthetic only\n";
+    from_agent(
+        &mut b.slots,
+        1,
+        AgentMsg::FileOffer {
+            transfer_id: 1,
+            name: "report.md".into(),
+            size: body.len() as u64,
+            caption: Some("see".into()),
+            parts: Vec::new(),
+            report: true,
+        },
+    );
+    send_bytes(&mut b.slots, 1, 1, body);
+    b.settle().await;
+    let mut answers = Vec::new();
+    while let Ok(msg) = agent.try_recv() {
+        if let HubMsg::FileAnswer {
+            transfer_id,
+            outcome,
+            parts,
+            receipt,
+        } = msg
+        {
+            answers.push((transfer_id, outcome, parts, receipt));
+        }
+    }
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(
+        (answers[0].0, answers[0].1, answers[0].3.clone()),
+        (1, FileOutcome::Accepted, None)
+    );
+    let progress = answers[1].3.as_ref().expect("progress receipt");
+    assert_eq!(answers[1].1, FileOutcome::Other);
+    assert!(!progress.is_final);
+    assert!(progress.parts[0].pending && progress.parts[0].rejected);
+    let final_ = answers[2].3.as_ref().expect("final receipt");
+    assert_eq!(answers[2].1, FileOutcome::Sent);
+    assert!(answers[2].2.is_empty(), "a single file has no legacy parts");
+    assert!(final_.is_final);
+    assert!(final_.parts[0].confirmed && final_.parts[0].rejected);
+    assert!(!final_.parts[0].pending && !final_.parts[0].unknown);
+    drop(held);
+}

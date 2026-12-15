@@ -285,7 +285,14 @@ async fn exercise() {
     }
     check("four maximum forms");
     for socket in held {
-        answer(socket, r#"{"ok":true,"result":[{"message_id":1}]}"#).await;
+        let ids: Vec<serde_json::Value> = (1..=10)
+            .map(|id| serde_json::json!({ "message_id": id }))
+            .collect();
+        answer(
+            socket,
+            &serde_json::json!({ "ok": true, "result": ids }).to_string(),
+        )
+        .await;
     }
     for task in tasks {
         task.await.unwrap().unwrap();

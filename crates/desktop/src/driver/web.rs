@@ -183,3 +183,44 @@ pub fn page_ws() -> Option<String> {
     (location.protocol().ok()? == "https:")
         .then(|| format!("wss://{}/v1/front", location.host().unwrap_or_default()))
 }
+
+/// Hands bytes to the browser as a temporary Blob download (TASK-128):
+/// no navigation, no markup execution, node removed at once and the URL
+/// revoked later; the download count is local and never claims "saved".
+pub(super) fn download_attachment(name: &str, bytes: &[u8]) -> Result<(), ()> {
+    use wasm_bindgen::closure::Closure;
+    let window = web_sys::window().ok_or(())?;
+    let document = window.document().ok_or(())?;
+    let array = js_sys::Uint8Array::from(bytes);
+    let parts = js_sys::Array::new();
+    parts.push(&array);
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type("application/octet-stream");
+    let blob =
+        web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options).map_err(|_| ())?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| ())?;
+    let anchor = document
+        .create_element("a")
+        .map_err(|_| ())?
+        .dyn_into::<web_sys::HtmlAnchorElement>()
+        .map_err(|_| ())?;
+    anchor.set_href(&url);
+    anchor.set_download(name);
+    let cleanup = {
+        let url = url.clone();
+        Closure::<dyn FnMut()>::new(move || {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        })
+    };
+    if let Some(body) = document.body() {
+        let _ = body.append_child(&anchor);
+    }
+    anchor.click();
+    if let Some(parent) = anchor.parent_node() {
+        let _ = parent.remove_child(&anchor);
+    }
+    let callback: js_sys::Function = cleanup.as_ref().unchecked_ref::<js_sys::Function>().clone();
+    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&callback, 60_000);
+    cleanup.forget();
+    Ok(())
+}

@@ -832,3 +832,79 @@ fn viewed_batches_fit_the_encoded_limit_without_losing_ids() {
         Err(FrameError::Malformed)
     );
 }
+
+#[test]
+fn attachment_frames_round_trip_and_keep_metadata_out_of_debug() {
+    use cctg_front::proto::{
+        AttachmentEntry, AttachmentFailure, AttachmentKind, TelegramFileState,
+    };
+    let entry = AttachmentEntry {
+        id: "a".repeat(32),
+        index: 1,
+        group: Some(0),
+        name: "report.md".into(),
+        size: 25,
+        caption: Some("caption".into()),
+        kind: AttachmentKind::Document,
+        sha256: "b".repeat(64),
+        available: true,
+        remaining_ms: 60_000,
+        telegram: TelegramFileState::Partial,
+    };
+    let frames = vec![
+        HubFrontMsg::Attachments {
+            req: 3,
+            cursor: cursor(),
+            revision: 2,
+            session: "session".into(),
+            entries: vec![entry],
+        },
+        HubFrontMsg::AttachmentChunk {
+            req: 4,
+            session: "session".into(),
+            id: "a".repeat(32),
+            offset: 32,
+            data: "AAAA".into(),
+        },
+        HubFrontMsg::AttachmentFailed {
+            req: 5,
+            why: AttachmentFailure::Busy,
+        },
+    ];
+    for frame in &frames {
+        let encoded = proto::encode(frame);
+        assert_eq!(proto::decode_hub(&encoded).as_ref(), Ok(frame));
+    }
+    let debug = format!("{:?}", frames[0]);
+    assert!(!debug.contains("report.md") && !debug.contains("caption") && !debug.contains("bbbb"));
+    let debug = format!("{:?}", frames[1]);
+    assert!(!debug.contains("AAAA") && !debug.contains("session"));
+    let up = vec![
+        FrontMsg::WatchAttachments {
+            req: 1,
+            session: "session".into(),
+        },
+        FrontMsg::UnwatchAttachments { req: 1 },
+        FrontMsg::ReadAttachment {
+            req: 2,
+            session: "session".into(),
+            id: "a".repeat(32),
+            offset: 0,
+            watch_req: 1,
+        },
+    ];
+    for frame in &up {
+        let encoded = proto::encode(frame);
+        assert_eq!(proto::decode_up(&encoded).as_ref(), Ok(frame));
+    }
+    assert!(!format!("{:?}", up[2]).contains("aaaaaaaa"));
+    // Unknown attachment states decode as Other, values stay forward-compatible.
+    let unknown = br#"{"v":1,"type":"attachment_failed","req":1,"why":"later"}"#;
+    assert_eq!(
+        proto::decode_hub(unknown),
+        Ok(HubFrontMsg::AttachmentFailed {
+            req: 1,
+            why: AttachmentFailure::Other
+        })
+    );
+}

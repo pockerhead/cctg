@@ -165,6 +165,71 @@ impl ItemCounters {
     }
 }
 
+/// Redacts private file paths from an items page projected to a frontend
+/// (TASK-128): `send_file` (and `mcp__…__send_file`) calls hide their raw
+/// arguments and raw title, including a cut one; a characteristic legacy
+/// multi-file result line is rewritten to safe basenames. The underlying
+/// transcript and Telegram projection are untouched.
+pub fn redact_page(page: &mut transcript::ItemPage) {
+    for item in &mut page.items {
+        match &mut item.body {
+            transcript::ItemBody::ToolCall {
+                name,
+                title,
+                input,
+                diffs,
+                cut,
+                ..
+            } if is_send_file(name) => {
+                *title = "send_file".to_owned();
+                *input = serde_json::Value::String("[аргументы скрыты]".to_owned());
+                diffs.clear();
+                *cut = false;
+            }
+            transcript::ItemBody::ToolUpdate { output, .. } => {
+                if let Some(redacted) = redact_legacy_send_file(output) {
+                    *output = redacted;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_send_file(name: &str) -> bool {
+    name == "send_file" || (name.starts_with("mcp__") && name.ends_with("__send_file"))
+}
+
+fn redact_legacy_send_file(output: &str) -> Option<String> {
+    let mut lines = output.lines();
+    let first = lines.next()?;
+    if !first.contains("files sent to the Telegram topic of this session") {
+        return None;
+    }
+    let mut out = first.to_owned();
+    for line in lines {
+        out.push('\n');
+        if let Some(rest) = line.strip_prefix("- ")
+            && let Some((path, result)) = rest.split_once(": ")
+        {
+            let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            let clean: String = base
+                .chars()
+                .map(|c| if c.is_control() { '_' } else { c })
+                .collect();
+            let shown = if clean.trim_matches('.').is_empty() {
+                "[файл]"
+            } else {
+                clean.as_str()
+            };
+            out.push_str(&format!("- {shown}: {result}"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    Some(out)
+}
+
 /// A session id as hooks name them, and as the agent accepts it: 1 to 64
 /// bytes of `[A-Za-z0-9-]`.
 pub fn plain_session_id(id: &str) -> bool {
@@ -363,5 +428,73 @@ mod tests {
         ItemCounters::hit(&counters.merged);
         ItemCounters::hit(&counters.merged);
         assert_eq!(counters.view(), [0, 0, 0, 1, 0, 2]);
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+    use transcript::{Item, ItemBody, ItemPage, ToolKind};
+
+    fn wrap(body: ItemBody) -> Item {
+        Item {
+            offset: 0,
+            index: 0,
+            at: None,
+            body,
+        }
+    }
+
+    #[test]
+    fn send_file_calls_lose_their_paths_and_title_but_other_calls_do_not() {
+        let mut page = ItemPage {
+            items: vec![
+                wrap(ItemBody::ToolCall {
+                    id: "t1".into(),
+                    name: "mcp__cctg__send_file".into(),
+                    kind: ToolKind::Other,
+                    title: "/home/secret/report.md".into(),
+                    input: serde_json::json!({"path": "/home/secret/report.md"}),
+                    diffs: vec![],
+                    cut: true,
+                }),
+                wrap(ItemBody::ToolCall {
+                    id: "t2".into(),
+                    name: "Read".into(),
+                    kind: ToolKind::Read,
+                    title: "Read: /tmp/x".into(),
+                    input: serde_json::json!({"file_path": "/tmp/x"}),
+                    diffs: vec![],
+                    cut: false,
+                }),
+                wrap(ItemBody::ToolUpdate {
+                    id: "t1".into(),
+                    failed: false,
+                    output: "2 of 3 files sent to the Telegram topic of this session:\n- /home/secret/a.md: sent\n- /home/secret/b.md: not sent: Busy".into(),
+                    child: None,
+                    cut: false,
+                }),
+            ],
+            ..ItemPage::default()
+        };
+        redact_page(&mut page);
+        let ItemBody::ToolCall {
+            title, input, cut, ..
+        } = &page.items[0].body
+        else {
+            panic!()
+        };
+        assert_eq!(title, "send_file");
+        assert!(!input.to_string().contains("/home/secret"));
+        assert!(!cut);
+        assert!(
+            matches!(&page.items[1].body, ItemBody::ToolCall { title, .. } if title == "Read: /tmp/x")
+        );
+        let ItemBody::ToolUpdate { output, .. } = &page.items[2].body else {
+            panic!()
+        };
+        assert!(!output.contains("/home/secret"), "{output}");
+        assert!(output.contains("- a.md: sent"), "{output}");
+        assert!(output.contains("- b.md: not sent: Busy"), "{output}");
     }
 }

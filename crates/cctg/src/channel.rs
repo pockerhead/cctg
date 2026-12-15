@@ -533,8 +533,8 @@ fn send_file_tool() -> Value {
             (a screenshot, a report, a build artifact), not for text: what you write reaches \
             the topic anyway. Give either `path` (one file) or `paths` (2 to 10 files, sent \
             together as one album: pictures as a photo album, the rest as a document album, \
-            pictures first). Answers once Telegram took the files, saying what went and what \
-            did not.",
+            pictures first). Answers with what Telegram confirmed for each file; a partial \
+            or unconfirmed answer does not mean nothing was sent.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1228,6 +1228,7 @@ mod tests {
                 transfer_id: 1,
                 outcome: crate::wire::FileOutcome::Sent,
                 parts: Vec::new(),
+                receipt: None,
             },
         ] {
             assert!(server.on_link(LinkEvent::Message(msg)).is_empty());

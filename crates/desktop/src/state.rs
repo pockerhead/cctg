@@ -4,8 +4,8 @@ use crate::{
     view_prefs::{Position, Restore, View, ViewPrefs},
 };
 use cctg_client_core::{
-    Client, ClientConfig, Command, Detail, FeedKey, Host, LinkError, LinkEvent, OpKind, OpView,
-    Phase, Row, RowId, SlotNode, Store, Transport, parse_link,
+    AttachmentOutcome, Client, ClientConfig, Command, Detail, FeedKey, Host, LinkError, LinkEvent,
+    OpKind, OpView, Phase, Row, RowId, SlotNode, Store, Transport, parse_link,
     proto::{CAP_ACTIONS, QuestionReply},
     protocol_fleet::{Answer, Behavior, InteractionKey, InteractionState, Question},
 };
@@ -123,6 +123,13 @@ pub struct Staged {
 
 mod reading;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PendingAttachmentSave {
+    pub session: String,
+    pub id: String,
+    pub bytes: Vec<u8>,
+}
+
 pub struct State {
     window_focused: bool,
     visit: reading::Visit,
@@ -149,6 +156,11 @@ pub struct State {
     pub collapsed_domains: HashSet<String>,
     /// The last local attach failure (TASK-112), shown in the composer.
     pub attach_notice: Option<String>,
+    /// The last attachment save result, shown with the cards (TASK-128).
+    pub(crate) attachment_notice: Option<String>,
+    /// Bytes waiting for the native save dialog's answer (TASK-128).
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_attachment_save: Option<PendingAttachmentSave>,
     /// The composer's staged image (TASK-113), sent as a file on the next
     /// submit; one at a time, a new paste replaces it.
     pub staged: Option<Staged>,
@@ -279,6 +291,9 @@ impl State {
             expanded: HashSet::new(),
             collapsed_domains: HashSet::new(),
             attach_notice: None,
+            attachment_notice: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_attachment_save: None,
             staged: None,
             #[cfg(not(target_arch = "wasm32"))]
             app_handle: None,
@@ -392,6 +407,7 @@ impl State {
             }
         }
         self.refresh_rows(tx);
+        self.sync_attachments(tx);
         self.wake(tx);
     }
 
@@ -419,6 +435,11 @@ impl State {
             self.sidebar_domain = None;
             self.staged = None;
             self.attach_notice = None;
+            self.attachment_notice = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.pending_attachment_save = None;
+            }
             self.cold_restore = None;
             self.selected_root = None;
             self.position = None;
@@ -637,6 +658,167 @@ impl State {
             },
             tx,
         );
+    }
+
+    /// The selected root session whose attachments are shown now: the
+    /// session route of a top-level root feed, never Fleet, a nested/child
+    /// feed or a historical preview.
+    pub(crate) fn attachment_root(&self) -> Option<String> {
+        if self.route != Route::Session || self.preview().is_some() {
+            return None;
+        }
+        let key = self.open.as_ref()?;
+        if key.agent.is_some() {
+            return None;
+        }
+        let slot = self.slot(self.selected?)?;
+        let root = self.root_key(slot)?;
+        (root.session == key.session).then_some(key.session.clone())
+    }
+
+    fn sync_attachments(&mut self, tx: &mut Tx) {
+        if self.join_screen() {
+            return;
+        }
+        let desired = self.attachment_root();
+        let current = self.client.selected_attachment_session().map(str::to_owned);
+        if desired == current {
+            return;
+        }
+        match desired {
+            Some(session) if self.client.attachments_capable() => {
+                self.command(Command::WatchAttachments { session }, tx);
+            }
+            Some(_) => {}
+            None if current.is_some() => {
+                self.command(Command::UnwatchAttachments, tx);
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn download_attachment(&mut self, session: String, id: String, tx: &mut Tx) {
+        if self.attachment_root().as_deref() != Some(session.as_str()) {
+            return;
+        }
+        let _ = self.client.take_attachment_result(&id);
+        self.attachment_notice = None;
+        self.command(Command::DownloadAttachment { session, id }, tx);
+    }
+
+    pub(crate) fn cancel_download(&mut self, tx: &mut Tx) {
+        self.command(Command::CancelAttachmentDownload, tx);
+    }
+
+    /// A save is an explicit user action on a finished download (TASK-128).
+    pub(crate) fn save_attachment(&mut self, session: String, id: String, tx: &mut Tx) {
+        if self.attachment_root().as_deref() != Some(session.as_str()) {
+            return;
+        }
+        let Some(outcome) = self.client.take_attachment_result(&id) else {
+            return;
+        };
+        match outcome {
+            AttachmentOutcome::Ready {
+                id: ready,
+                name,
+                bytes,
+            } if ready == id => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.attachment_notice =
+                        Some(match driver::download_attachment(&name, &bytes) {
+                            Ok(()) => "Передано браузеру.".to_owned(),
+                            Err(()) => "Не удалось передать файл браузеру.".to_owned(),
+                        });
+                    tx.wake_after(Duration::ZERO);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.pending_attachment_save = Some(PendingAttachmentSave {
+                        session: session.clone(),
+                        id: ready.clone(),
+                        bytes,
+                    });
+                    let dialog = rune::FileDialogOptions {
+                        title: "Сохранить файл".into(),
+                        file_name: Some(name),
+                        ..Default::default()
+                    };
+                    let session = session.clone();
+                    tx.save_file(dialog, move |s: &mut State, result, tx| {
+                        s.finish_save_dialog(&session, &ready, result, tx);
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_save_dialog(
+        &mut self,
+        session: &str,
+        id: &str,
+        result: rune::FileDialogResult,
+        tx: &mut Tx,
+    ) {
+        let Some(pending) = self.pending_attachment_save.take() else {
+            return;
+        };
+        if pending.session != session || pending.id != id {
+            return;
+        }
+        if self.attachment_root().as_deref() != Some(session) {
+            self.attachment_notice = Some("Сессия сменилась, файл не сохранён.".into());
+            self.wake(tx);
+            return;
+        }
+        match result {
+            Ok(Some(path)) => self.save_attachment_to(path, pending, tx),
+            Ok(None) => {}
+            Err(_) => {
+                self.attachment_notice = Some("Не удалось открыть выбор места.".into());
+                self.wake(tx);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_attachment_to(
+        &mut self,
+        path: std::path::PathBuf,
+        pending: PendingAttachmentSave,
+        tx: &mut Tx,
+    ) {
+        let Some(handle) = self.app_handle.clone() else {
+            let written = write_new_file(&path, &pending.bytes);
+            self.attachment_written(written, tx);
+            return;
+        };
+        let bytes = pending.bytes;
+        let posted = std::thread::Builder::new()
+            .name("cctg-attachment-save".into())
+            .spawn(move || {
+                let written = write_new_file(&path, &bytes);
+                handle.update(move |s: &mut State, tx| s.attachment_written(written, tx));
+            });
+        if posted.is_err() {
+            self.attachment_notice = Some("Не удалось сохранить файл.".into());
+            self.wake(tx);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn attachment_written(&mut self, result: std::io::Result<()>, tx: &mut Tx) {
+        self.attachment_notice = Some(match result {
+            Ok(()) => "Файл сохранён.".into(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                "Файл не сохранён: место уже занято.".into()
+            }
+            Err(_) => "Не удалось сохранить файл.".into(),
+        });
+        self.wake(tx);
     }
 
     /// A picked file goes to `session` (TASK-112, native only): the
@@ -908,6 +1090,7 @@ impl State {
         } else {
             self.refresh_rows(tx);
         }
+        self.sync_attachments(tx);
     }
 
     pub(crate) fn viewport_measured(&mut self, rect: [f32; 4]) {
@@ -945,6 +1128,7 @@ impl State {
         self.hubs_open = false;
         self.visit = Default::default();
         self.reset_sampler(self.position.or(Some(Position::Tail)));
+        self.sync_attachments(tx);
     }
 
     pub(crate) fn set_route(&mut self, route: Route, region: Region, tx: &mut Tx) {
@@ -965,6 +1149,7 @@ impl State {
         if route == Route::Session {
             self.sync_visit(tx);
         }
+        self.sync_attachments(tx);
     }
 
     fn reset_sampler(&mut self, position: Option<Position>) {
@@ -1064,6 +1249,7 @@ impl State {
                 self.diff = Some((id.clone(), diff));
             }
         }
+        self.sync_attachments(tx);
     }
 
     fn refresh_rows(&mut self, tx: &mut Tx) {
@@ -1261,6 +1447,20 @@ impl State {
 /// The picked file, at most one byte over the wire's limit (TASK-112): the
 /// caller tells "too big" from the rest; runs on the attach worker.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
+fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options.open(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
 fn read_capped(path: &std::path::Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let limit = cctg_client_core::proto::MAX_FRONT_FILE;
@@ -1364,4 +1564,30 @@ fn echo_token() -> String {
     #[cfg(target_arch = "wasm32")]
     hasher.write_u64((js_sys::Math::random() * f64::from(u32::MAX)) as u64);
     format!("{:016x}", hasher.finish())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod attachment_save_tests {
+    use super::write_new_file;
+
+    #[test]
+    fn saving_never_overwrites_and_cleans_a_partial_file() {
+        let dir =
+            std::env::temp_dir().join(format!("cctg-desktop-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.md");
+        write_new_file(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(
+            write_new_file(&path, b"second").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        // A missing parent is an error and leaves nothing behind.
+        let missing = dir.join("no").join("x");
+        assert!(write_new_file(&missing, b"x").is_err());
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

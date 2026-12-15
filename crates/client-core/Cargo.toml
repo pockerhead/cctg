@@ -7,6 +7,7 @@ edition.workspace = true
 cctg-front = { path = "../front" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 transcript = { path = "../transcript" }
 
 [features]

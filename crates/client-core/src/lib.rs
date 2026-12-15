@@ -9,6 +9,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod attachments;
 mod client;
 mod delivery;
 mod feeds;
@@ -18,6 +19,9 @@ mod link;
 mod tree;
 mod unread;
 
+pub use attachments::{
+    AttachmentFailureKind, AttachmentOutcome, AttachmentProgress, AttachmentView,
+};
 pub use unread::{ReadWindow, Unread};
 
 pub use cctg_front::{fleet as protocol_fleet, item, proto};

@@ -535,6 +535,8 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     let mut slots = Slots::new(registry, registry_store, outbox.clone(), options);
     let answer_pool = slots.stop_admission(answers);
     let permission_asks = slots.permission_asks();
+    // TASK-128: only a usable private state directory turns attachments on.
+    let attachment_asks = slots.attachment_asks(config.state_dir.clone());
     let question_asks = slots.question_asks();
     let transcript_asks = slots.transcript_asks();
     // TASK-101: the frontend links of both listeners. `links` counts the
@@ -557,6 +559,8 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         counters: slots.item_counters(),
         // TASK-107: prompts, permission decisions and question answers.
         actions: slots.action_asks(),
+        // TASK-128: private downloadable attachments of a selected session.
+        attachments: attachment_asks,
     };
     slots.fetch_files(api.clone());
     // TASK-085: voice messages to text, when the helper and its model are

@@ -378,6 +378,11 @@ pub enum AgentMsg {
         /// Empty for one file.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parts: Vec<FilePart>,
+        /// The agent reads structured receipts (TASK-128): `file_answer`
+        /// lines carry a [`FileReceipt`], with `other` as progress. Off by
+        /// default and skipped when off, so old peers see the same bytes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report: bool,
     },
     /// Bytes of an accepted offer ([`FileChunk`]).
     FileChunk(FileChunk),
@@ -576,6 +581,52 @@ pub const MAX_ALBUM: usize = 10;
 pub struct FilePart {
     pub name: String,
     pub size: u64,
+}
+
+/// A structured answer of the hub about a `file_offer` (TASK-128).
+///
+/// One entry per offered part, in the offer's order. True bits are independent:
+/// a part may have a confirmed copy and an unconfirmed one (a refused mirror,
+/// for one). No destination, route, count or Bot API reason is ever included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReceipt {
+    /// No further receipt for this transfer will follow.
+    #[serde(rename = "final")]
+    pub is_final: bool,
+    pub parts: Vec<FilePartReceipt>,
+}
+
+/// What is known about one original part of a `file_offer` (TASK-128).
+/// Every bit is false only if the hub knows nothing at all, which it never
+/// sends: a part with no known refusal or confirmation has `unknown` set.
+/// Independent storage state of one offered part (TASK-128).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileStorageState {
+    Pending,
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilePartReceipt {
+    /// Telegram took at least one copy of this part.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed: bool,
+    /// Telegram explicitly refused at least one copy of this part.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
+    /// At least one copy still waits for Telegram (including a 429 pause).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// At least one copy ended without a definite answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
+    /// The hub's temporary attachment store state of this part (TASK-128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<FileStorageState>,
 }
 
 /// What a Telegram message carried, as the agent names the file.
@@ -941,6 +992,10 @@ pub enum HubMsg {
         /// went. Empty otherwise.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parts: Vec<FileOutcome>,
+        /// Structured per-part state, sent only to an agent that offered
+        /// with `report` (TASK-128). Absent for legacy peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<FileReceipt>,
     },
     /// Sent only to an agent that registered with `session_reads`: read the
     /// files of session `session_id` for `ask` and answer with
@@ -1828,6 +1883,7 @@ mod tests {
                 size: 3,
                 caption: Some("see".into()),
                 parts: Vec::new(),
+                report: false,
             },
             AgentMsg::FileOffer {
                 transfer_id: 2,
@@ -1844,6 +1900,7 @@ mod tests {
                         size: 3,
                     },
                 ],
+                report: false,
             },
             AgentMsg::FrontFileDone {
                 transfer_id: 4,
@@ -2038,11 +2095,13 @@ mod tests {
                 transfer_id: 4,
                 outcome: FileOutcome::Accepted,
                 parts: Vec::new(),
+                receipt: None,
             },
             HubMsg::FileAnswer {
                 transfer_id: 4,
                 outcome: FileOutcome::Sent,
                 parts: vec![FileOutcome::Sent, FileOutcome::Failed],
+                receipt: None,
             },
             HubMsg::SessionRead {
                 read_id: 5,
@@ -2786,6 +2845,7 @@ mod tests {
                 transfer_id: 1,
                 outcome: FileOutcome::Other,
                 parts: Vec::new(),
+                receipt: None,
             })
         );
         // TASK-059: albums are additive. A hub before it says nothing of
@@ -2816,6 +2876,7 @@ mod tests {
             size: 1,
             caption: None,
             parts: Vec::new(),
+            report: false,
         });
         assert_eq!(
             single,
@@ -2826,6 +2887,7 @@ mod tests {
             transfer_id: 1,
             outcome: FileOutcome::Sent,
             parts: Vec::new(),
+            receipt: None,
         });
         assert!(!String::from_utf8_lossy(&sent).contains("parts"));
         // Both directions carry the same flat chunk line.
@@ -3364,6 +3426,95 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<StreamItem>(r#"{"kind":"channel","message_id":7}"#).unwrap(),
             group
+        );
+    }
+
+    #[test]
+    fn file_reports_and_receipts_stay_compatible_with_version_one_peers() {
+        // A legacy offer and answer keep exactly their old bytes.
+        let old_offer = encode(&AgentMsg::FileOffer {
+            transfer_id: 7,
+            name: "a".into(),
+            size: 3,
+            caption: None,
+            parts: Vec::new(),
+            report: false,
+        });
+        assert_eq!(
+            old_offer,
+            b"{\"v\":1,\"type\":\"file_offer\",\"transfer_id\":7,\"name\":\"a\",\"size\":3}\n"
+        );
+        assert_eq!(
+            decode::<AgentMsg>(old_offer.strip_suffix(b"\n").unwrap()),
+            Ok(AgentMsg::FileOffer {
+                transfer_id: 7,
+                name: "a".into(),
+                size: 3,
+                caption: None,
+                parts: Vec::new(),
+                report: false,
+            })
+        );
+        // Opt-in adds one field; an old hub ignores it as an unknown field.
+        let report = encode(&AgentMsg::FileOffer {
+            transfer_id: 7,
+            name: "a".into(),
+            size: 3,
+            caption: None,
+            parts: Vec::new(),
+            report: true,
+        });
+        assert!(String::from_utf8_lossy(&report).contains(r#""report":true"#));
+        let old_answer = encode(&HubMsg::FileAnswer {
+            transfer_id: 7,
+            outcome: FileOutcome::Sent,
+            parts: Vec::new(),
+            receipt: None,
+        });
+        assert!(!String::from_utf8_lossy(&old_answer).contains("receipt"));
+        // A new receipt round-trips and true bits are the only ones encoded.
+        let receipt = FileReceipt {
+            is_final: true,
+            parts: vec![
+                FilePartReceipt {
+                    confirmed: true,
+                    rejected: true,
+                    ..Default::default()
+                },
+                FilePartReceipt {
+                    unknown: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        let line = encode(&HubMsg::FileAnswer {
+            transfer_id: 9,
+            outcome: FileOutcome::Other,
+            parts: Vec::new(),
+            receipt: Some(receipt.clone()),
+        });
+        let text = String::from_utf8_lossy(&line);
+        assert!(text.contains(r#""final":true"#), "{text}");
+        assert!(text.contains(r#""confirmed":true"#), "{text}");
+        assert!(!text.contains(r#""pending":false"#), "{text}");
+        assert_eq!(
+            decode::<HubMsg>(line.strip_suffix(b"\n").unwrap()),
+            Ok(HubMsg::FileAnswer {
+                transfer_id: 9,
+                outcome: FileOutcome::Other,
+                parts: Vec::new(),
+                receipt: Some(receipt),
+            })
+        );
+        // An old hub's answer has no receipt field.
+        assert_eq!(
+            decode::<HubMsg>(br#"{"v":1,"type":"file_answer","transfer_id":1,"outcome":"sent"}"#),
+            Ok(HubMsg::FileAnswer {
+                transfer_id: 1,
+                outcome: FileOutcome::Sent,
+                parts: Vec::new(),
+                receipt: None,
+            })
         );
     }
 }

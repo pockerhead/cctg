@@ -78,9 +78,15 @@ async fn fake_telegram(files: BTreeMap<String, Vec<u8>>, seen: Seen) -> String {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let files = Arc::new(files);
     let topics = Arc::new(Mutex::new(100));
+    let messages = Arc::new(Mutex::new(500i64));
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (files, seen, topics) = (files.clone(), seen.clone(), topics.clone());
+            let (files, seen, topics, messages) = (
+                files.clone(),
+                seen.clone(),
+                topics.clone(),
+                messages.clone(),
+            );
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut read = BufReader::new(read);
@@ -110,7 +116,7 @@ async fn fake_telegram(files: BTreeMap<String, Vec<u8>>, seen: Seen) -> String {
                     if read.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    let (status, answer) = answer(&path, &body, &files, &seen, &topics);
+                    let (status, answer) = answer(&path, &body, &files, &seen, &topics, &messages);
                     let head = format!(
                         "HTTP/1.1 {status}\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\n\r\n",
                         answer.len()
@@ -133,6 +139,7 @@ fn answer(
     files: &BTreeMap<String, Vec<u8>>,
     seen: &Seen,
     topics: &Mutex<i64>,
+    messages: &Mutex<i64>,
 ) -> (&'static str, Vec<u8>) {
     let ok = |result: Value| {
         (
@@ -160,7 +167,13 @@ fn answer(
     let method = path.rsplit('/').next().unwrap_or_default().to_owned();
     let text = String::from_utf8_lossy(body).into_owned();
     seen.lock().unwrap().push((method.clone(), text.clone()));
-    let message = json!({ "message_id": 500, "chat": { "id": CHAT } });
+    let next_id = || {
+        let mut next = messages.lock().unwrap();
+        let id = *next;
+        *next += 1;
+        id
+    };
+    let message = json!({ "message_id": next_id(), "chat": { "id": CHAT } });
     match method.as_str() {
         "getFile" => {
             let id = serde_json::from_slice::<Value>(body).unwrap()["file_id"]
@@ -180,7 +193,17 @@ fn answer(
         "sendMediaGroup" if text.contains("REFUSE-PHOTO") && text.contains(r#""type":"photo""#) => {
             refused("Bad Request: PHOTO_INVALID_DIMENSIONS")
         }
-        "sendMediaGroup" => ok(json!([message, message])),
+        "sendMediaGroup" => {
+            let items = body
+                .windows(b"name=\"file".len())
+                .filter(|window| *window == b"name=\"file")
+                .count()
+                .max(1);
+            let album: Vec<Value> = (0..items)
+                .map(|_| json!({ "message_id": next_id(), "chat": { "id": CHAT } }))
+                .collect();
+            ok(json!(album))
+        }
         "createForumTopic" => {
             let mut next = topics.lock().unwrap();
             let topic = *next;

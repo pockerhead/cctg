@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use cctg::device::canonical_cwd;
 use cctg::fleet::{Cursor, Event, SessionView};
-use cctg::hub::api::{ApiError, ForumTopic, Message};
+use cctg::hub::api::{AlbumReceipt, ApiError, ForumTopic, Message};
 use cctg::hub::chat::{GroupChat, PrivateChat};
 use cctg::hub::config::Allowlist;
 use cctg::hub::devices::Devices;
@@ -139,9 +139,24 @@ impl Transport for Fake {
                 name: name.clone(),
                 icon_custom_emoji_id: None,
             })),
-            Op::Send { .. } | Op::SendDocument { .. } | Op::Stream { .. } => {
+            Op::Send { .. }
+            | Op::SendDocument { .. }
+            | Op::SendPhoto { .. }
+            | Op::Stream { .. } => Ok(Outcome::Sent(Message {
+                message_id: id,
+                ..Message::default()
+            })),
+            Op::SendAlbum { items, .. } => {
+                let expected = items.len();
+                let ids: Vec<i64> = (0..expected).map(|n| id + n as i64).collect();
+                self.next_id
+                    .fetch_add(expected.saturating_sub(1) as i64, Ordering::SeqCst);
                 Ok(Outcome::Sent(Message {
                     message_id: id,
+                    media: Box::new(cctg::hub::api::MessageMedia {
+                        album: Some(AlbumReceipt { expected, ids }),
+                        ..Default::default()
+                    }),
                     ..Message::default()
                 }))
             }
@@ -221,6 +236,7 @@ pub fn front_of(devices: &Devices, fleet: mpsc::Sender<FleetAsk>, allowlist: All
         unread: None,
         items: mpsc::channel(1).0,
         actions: mpsc::channel(1).0,
+        attachments: None,
         watches: Default::default(),
         live: tokio::sync::broadcast::channel(1).0,
         counters: Default::default(),
@@ -310,6 +326,7 @@ pub async fn slots_hub_in(devices: &Devices, state: Dir, allowlist: Allowlist) -
     let (items, watches) = (slots.item_asks(), slots.watches());
     let (live, counters) = (slots.live_pages(), slots.item_counters());
     let actions = slots.action_asks();
+    let attachments = slots.attachment_asks(state.0.clone());
     let unread = slots.unread_asks();
     let questions = slots.question_asks();
     let (agents_tx, agents_rx) = mpsc::channel(64);
@@ -324,6 +341,7 @@ pub async fn slots_hub_in(devices: &Devices, state: Dir, allowlist: Allowlist) -
     front.live = live;
     front.counters = counters;
     front.actions = actions;
+    front.attachments = attachments;
     let (agent, addr, pin, task) = listen(devices, front.clone(), agents_tx).await;
     let (_, agents) = mpsc::channel(1);
     Hub {
