@@ -15,6 +15,9 @@ use crate::proto::{
 const MAX_ENTRIES: usize = 256;
 /// Most finished results kept for one-block pickup.
 const MAX_RESULTS: usize = 32;
+/// Most total bytes held by finished results: one maximal download. Older
+/// results are evicted whole, so a result never sits over the byte cap.
+const MAX_RESULT_BYTES: usize = proto::MAX_FRONT_FILE as usize;
 /// Most disappeared ids remembered without metadata.
 const MAX_MISSING: usize = 64;
 /// One download may take at most this long without a block.
@@ -245,10 +248,7 @@ impl Attachments {
     }
 
     fn push_result(&mut self, result: AttachmentOutcome) {
-        while self.results.len() >= MAX_RESULTS {
-            self.results.remove(0);
-        }
-        self.results.push(result);
+        push_bounded(&mut self.results, result);
     }
 
     /// Selects `session` and returns the watch frame, or `None` when the
@@ -262,7 +262,16 @@ impl Attachments {
     ) -> Option<FrontMsg> {
         self.tick(now);
         if !self.capable || !is_root_current(fleet, session) {
-            return None;
+            let watch = self.sent_watch.take();
+            self.clear_private();
+            self.selected = None;
+            self.epoch = None;
+            self.revision = 0;
+            return if self.capable {
+                watch.map(|old| FrontMsg::UnwatchAttachments { req: old })
+            } else {
+                None
+            };
         }
         self.clear_private();
         self.selected = Some(session.to_owned());
@@ -676,6 +685,24 @@ impl Attachments {
             self.fail_download(AttachmentFailureKind::from_wire(why));
         }
     }
+}
+
+/// Keeps the newest finished results within both the count and total byte
+/// caps, evicting the oldest whole results first.
+pub(crate) fn push_bounded(results: &mut Vec<AttachmentOutcome>, result: AttachmentOutcome) {
+    let bytes = |result: &AttachmentOutcome| match result {
+        AttachmentOutcome::Ready { bytes, .. } => bytes.len(),
+        AttachmentOutcome::Failed { .. } => 0,
+    };
+    let incoming = bytes(&result);
+    let mut total: usize = results.iter().map(bytes).sum();
+    while !results.is_empty()
+        && (results.len() >= MAX_RESULTS || total.saturating_add(incoming) > MAX_RESULT_BYTES)
+    {
+        let old = results.remove(0);
+        total = total.saturating_sub(bytes(&old));
+    }
+    results.push(result);
 }
 
 fn is_root_current(fleet: &crate::Fleet, session: &str) -> bool {

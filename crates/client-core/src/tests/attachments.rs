@@ -551,3 +551,135 @@ fn unwatch_uses_the_active_watch_id_and_clears_the_selection_while_down() {
         FrontMsg::WatchAttachments { .. } | FrontMsg::UnwatchAttachments { .. }
     )));
 }
+
+#[test]
+fn selecting_a_non_root_clears_the_old_list_and_cancels_its_watch() {
+    let (mut core, wire) = online_attachments();
+    let req = watch(&mut core, &wire, ID);
+    push_entries(
+        &mut core,
+        req,
+        1,
+        7,
+        vec![entry("id1", "a.md", 5, b"hello")],
+    );
+    assert_eq!(core.attachment_views().len(), 1);
+    let _ = frames(&wire);
+    core.command(
+        Command::WatchAttachments {
+            session: "cccccccc-0000-4000-8000-000000000003".into(),
+        },
+        0,
+        1,
+    );
+    assert!(core.attachment_views().is_empty());
+    assert_eq!(core.selected_attachment_session(), None);
+    assert!(matches!(
+        frames(&wire).as_slice(),
+        [FrontMsg::UnwatchAttachments { req: old }] if *old == req
+    ));
+}
+
+#[test]
+fn finished_results_evict_oldest_by_total_bytes_and_count() {
+    use crate::attachments::{AttachmentOutcome, push_bounded};
+    use crate::proto::MAX_FRONT_FILE;
+
+    let half = (MAX_FRONT_FILE as usize) / 2 + 1;
+    let ready = |id: &str, size: usize| AttachmentOutcome::Ready {
+        id: id.into(),
+        name: format!("{id}.md"),
+        bytes: vec![0u8; size],
+    };
+    let mut results = Vec::new();
+    push_bounded(&mut results, ready("a", half));
+    push_bounded(
+        &mut results,
+        AttachmentOutcome::Failed {
+            id: "f".into(),
+            why: AttachmentFailureKind::Unavailable,
+        },
+    );
+    push_bounded(&mut results, ready("b", half));
+    // The incoming result plus the failed one fit; the old Ready went.
+    assert_eq!(results.len(), 2);
+    assert!(matches!(&results[0], AttachmentOutcome::Failed { id, .. } if id == "f"));
+    assert!(matches!(&results[1], AttachmentOutcome::Ready { id, .. } if id == "b"));
+    let max = crate::proto::MAX_FRONT_FILE as usize;
+    assert!(
+        results
+            .iter()
+            .map(|result| match result {
+                AttachmentOutcome::Ready { bytes, .. } => bytes.len(),
+                AttachmentOutcome::Failed { .. } => 0,
+            })
+            .sum::<usize>()
+            <= max
+    );
+    // The count cap still holds for small and failed results.
+    let mut many = Vec::new();
+    for n in 0..40 {
+        push_bounded(
+            &mut many,
+            AttachmentOutcome::Failed {
+                id: format!("{n}"),
+                why: AttachmentFailureKind::Busy,
+            },
+        );
+    }
+    assert_eq!(many.len(), 32);
+    assert!(matches!(&many[0], AttachmentOutcome::Failed { id, .. } if id == "8"));
+}
+
+#[test]
+fn a_block_before_the_deadline_extends_the_download_timeout() {
+    let (mut core, wire) = online_attachments();
+    let req = watch(&mut core, &wire, ID);
+    push_entries(
+        &mut core,
+        req,
+        1,
+        7,
+        vec![entry("id1", "report.md", 5, b"hello")],
+    );
+    let first = start_download(&mut core, &wire, "id1", 0);
+    frame_at(&mut core, format_chunk(first, "id1", 0, b"he"), 20_000);
+    assert_eq!(core.attachment_progress().map(|p| p.received), Some(2));
+    let sent = frames(&wire);
+    let [FrontMsg::ReadAttachment { req: next, .. }] = sent.as_slice() else {
+        panic!("next read expected: {sent:?}");
+    };
+    // Keep the link alive so only the download deadline is under test.
+    let tick = |core: &mut Core, t: u64| {
+        frame_at(core, HubFrontMsg::Pong, t);
+        core.on_tick(t, 0);
+    };
+    for t in (20_050..=40_000).step_by(50) {
+        tick(&mut core, t);
+    }
+    // Past the original deadline, but within 30 s of the block: still alive.
+    assert!(core.attachment_progress().is_some());
+    frame_at(&mut core, format_chunk(*next, "id1", 2, b"llo"), 40_000);
+    assert_eq!(
+        core.take_attachment_result("id1"),
+        Some(AttachmentOutcome::Ready {
+            id: "id1".into(),
+            name: "report.md".into(),
+            bytes: b"hello".to_vec()
+        })
+    );
+    // Without a block the extended deadline still expires.
+    let _ = start_download(&mut core, &wire, "id1", 0);
+    let mut t = 40_000;
+    for _ in 0..620 {
+        t += 50;
+        tick(&mut core, t);
+    }
+    assert!(matches!(
+        core.take_attachment_result("id1"),
+        Some(AttachmentOutcome::Failed {
+            why: AttachmentFailureKind::Timeout,
+            ..
+        })
+    ));
+}
