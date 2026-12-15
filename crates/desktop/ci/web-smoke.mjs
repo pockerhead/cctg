@@ -410,20 +410,26 @@ try {
                         } else if (msg.type === 'watch_attachments') {
                             assert.ok(scene.attachment, 'an unexpected attachment watch');
                             assert.equal(msg.session, session);
-                            attachmentWatchReq = msg.req;
-                            socket.send(attachmentFrame(msg.req, session));
+                            // req is a u64 from the client's random seed:
+                            // echo its raw digits, never the rounded Number.
+                            const rawReq = /"req":(\d+)/.exec(data)?.[1];
+                            assert.ok(rawReq, 'watch_attachments carries req');
+                            attachmentWatchReq = rawReq;
+                            socket.send(attachmentFrame(rawReq, session));
                         } else if (msg.type === 'read_attachment') {
                             assert.ok(scene.attachment, 'an unexpected attachment read');
                             assert.equal(msg.session, session);
                             assert.equal(msg.id, ATTACHMENT_ID);
                             assert.equal(msg.offset, 0);
-                            assert.equal(msg.watch_req, attachmentWatchReq);
-                            socket.send(JSON.stringify({ v: 1, type: 'attachment_chunk', req: msg.req,
-                                session, id: ATTACHMENT_ID, offset: 0,
-                                data: ATTACHMENT_BODY.toString('base64') }));
+                            const rawReq = /"req":(\d+)/.exec(data)?.[1];
+                            const rawWatch = /"watch_req":(\d+)/.exec(data)?.[1];
+                            assert.ok(rawReq && rawWatch, 'read_attachment carries req and watch_req');
+                            assert.equal(rawWatch, attachmentWatchReq);
+                            socket.send(`{"v":1,"type":"attachment_chunk","req":${rawReq},"session":${JSON.stringify(session)},"id":${JSON.stringify(ATTACHMENT_ID)},"offset":0,"data":${JSON.stringify(ATTACHMENT_BODY.toString('base64'))}}`);
                         } else if (msg.type === 'unwatch_attachments') {
                             assert.ok(scene.attachment, 'an unexpected attachment unwatch');
-                            assert.equal(msg.req, attachmentWatchReq);
+                            const rawReq = /"req":(\d+)/.exec(data)?.[1];
+                            assert.equal(rawReq, attachmentWatchReq);
                         } else if (msg.type === 'file_start') {
                             assert.ok(scene.paste, 'an unexpected upload');
                             assert.equal(msg.session, session);
