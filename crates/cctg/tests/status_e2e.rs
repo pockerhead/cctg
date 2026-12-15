@@ -884,6 +884,7 @@ async fn a_waiting_permission_prompt_hides_stop_and_a_press_writes_nothing() {
     // Armed before the prompt opened.
     hub.press(hub.status(100), "status:stop");
     hub.until("armed", |ops| answers(ops).len() == 1).await;
+    let before_prompt = hub.status(100);
     agent
         .send(AgentMsg::PermissionRequest(PermissionRequest {
             request_id: "qwert".into(),
@@ -899,8 +900,11 @@ async fn a_waiting_permission_prompt_hides_stop_and_a_press_writes_nothing() {
     let (prompt, request_id) = prompts(&ops).pop().expect("prompt shown");
     let ops = hub
         .until("a waiting prompt hides ⏹ below the prompt", |ops| {
-            current_status(ops, 100)
-                .is_some_and(|(id, now)| id > prompt && now == shown("❓ Ждёт разрешения", &[]))
+            current_status(ops, 100).is_some_and(|(id, now)| {
+                id > prompt
+                    && now == shown("❓ Ждёт разрешения", &[])
+                    && !topic(ops, 100).iter().any(|(at, ..)| *at == before_prompt)
+            })
         })
         .await;
     assert_status_last(&ops, 100);

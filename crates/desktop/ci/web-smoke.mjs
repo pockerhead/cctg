@@ -246,7 +246,11 @@ async function checkSearchIme(page, mirror, search, click, scene) {
 
 try {
     for (const run of runs) for (const scene of scenes) {
-        const firstFrames = scene.slot ? sessionFrames : attachedFrames;
+        // Selecting a session with attachments syncs the attachment watch
+        // right after the feed's read and before its live watch.
+        const firstFrames = scene.attachment
+            ? [...attachedFrames, '2:read_items', '2:watch_attachments', '2:watch']
+            : scene.slot ? sessionFrames : attachedFrames;
         const expectedFrames = [...firstFrames,
             ...(scene.reload || scene.denyStorage ? [...reattachFrames, '3:read_items', '3:watch'] : []),
             // The paste scene opens a second live root mid-scene (review A1);
@@ -254,7 +258,7 @@ try {
             // read_items + watch pair and the switch back is silent.
             ...(scene.unread ? ['2:viewed', '2:submit', '2:submit'] : []),
             ...(scene.paste ? ['2:read_items', '2:watch', '2:file_start', '2:file_chunk'] : []),
-            ...(scene.attachment ? ['2:watch_attachments', '2:read_attachment', '2:unwatch_attachments'] : []),
+            ...(scene.attachment ? ['2:read_attachment', '2:unwatch_attachments'] : []),
         ];
         const session = scene.slot ? slots[scene.slot - 1].current_session : null;
         // The sessions the scene's read_items/watch pairs belong to, in
