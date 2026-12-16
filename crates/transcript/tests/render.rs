@@ -10,6 +10,7 @@ const IN_PROGRESS_MARKER: &str = "в работе…";
 
 const FINAL_ANSWER: &str = include_str!("fixtures/final_answer.jsonl");
 const COMPACT_SUMMARY: &str = include_str!("fixtures/compact_summary.jsonl");
+const ARTIFACT_COMPACT_SUMMARY: &str = include_str!("fixtures/artifact_compact_summary.jsonl");
 const THINKING_AI_TITLE: &str = include_str!("fixtures/thinking_ai_title.jsonl");
 const TOOL_USE_RESULT: &str = include_str!("fixtures/tool_use_result.jsonl");
 const SIDECHAIN: &str = include_str!("fixtures/sidechain.jsonl");
@@ -55,6 +56,7 @@ fn turn(role: Role, stop: Option<&str>, blocks: Vec<Block>) -> Turn {
         blocks,
         is_meta: false,
         is_sidechain: false,
+        is_compact_summary: false,
         stop_reason: stop.map(str::to_owned),
     }
 }
@@ -261,6 +263,15 @@ fn compact_summary_is_hidden_in_brief_and_keeps_the_state() {
     let full = render_full(&turns);
     assert!(full.contains("This session is being continued from a previous conversation"));
     assert!(full.contains("Intermediate text before the compact summary."));
+}
+
+#[test]
+fn a_compact_summary_with_an_artifact_preamble_is_hidden_in_brief() {
+    let turns = parse(ARTIFACT_COMPACT_SUMMARY);
+    assert_eq!(render_brief(&turns), "");
+    let full = render_full(&turns);
+    assert!(full.contains("<artifact-content-authored-by-others/>"));
+    assert!(full.contains("This session is being continued from a previous conversation"));
 }
 
 #[test]

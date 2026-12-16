@@ -5,6 +5,7 @@ use transcript::{
 const FINAL_ANSWER: &str = include_str!("fixtures/final_answer.jsonl");
 const STREAM: &str = include_str!("fixtures/stream.jsonl");
 const STREAM_THINKING: &str = include_str!("fixtures/stream_thinking.jsonl");
+const ARTIFACT_COMPACT_SUMMARY: &str = include_str!("fixtures/artifact_compact_summary.jsonl");
 
 fn events(jsonl: &str) -> Vec<StreamEvent> {
     jsonl.lines().flat_map(stream_events).collect()
@@ -49,6 +50,11 @@ fn a_turn_streams_its_prompt_notes_and_calls_but_not_its_final_answer() {
             StreamEvent::TurnEnd,
         ]
     );
+}
+
+#[test]
+fn a_compact_summary_with_an_artifact_preamble_is_not_a_prompt() {
+    assert!(events(ARTIFACT_COMPACT_SUMMARY).is_empty());
 }
 
 #[test]

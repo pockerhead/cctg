@@ -10,6 +10,7 @@ const FINAL_ANSWER: &str = include_str!("fixtures/final_answer.jsonl");
 const TOOL_USE_RESULT: &str = include_str!("fixtures/tool_use_result.jsonl");
 const SLASH_COMMAND: &str = include_str!("fixtures/slash_command.jsonl");
 const COMPACT_SUMMARY: &str = include_str!("fixtures/compact_summary.jsonl");
+const ARTIFACT_COMPACT_SUMMARY: &str = include_str!("fixtures/artifact_compact_summary.jsonl");
 const CONSOLE_COMMANDS: &str = include_str!("fixtures/console_commands.jsonl");
 const LOCAL_COMMAND: &str = include_str!("fixtures/local_command.jsonl");
 const STREAM_THINKING: &str = include_str!("fixtures/stream_thinking.jsonl");
@@ -481,6 +482,15 @@ fn slash_commands_compaction_and_console_records() {
     assert!(!console.iter().any(|body| matches!(
         body,
         ItemBody::Notice { kind: NoticeKind::Output, text } if text.contains("```\n") && text.starts_with("```")
+    )));
+}
+
+#[test]
+fn a_compact_summary_with_an_artifact_preamble_is_a_compaction_notice() {
+    assert!(bodies(ARTIFACT_COMPACT_SUMMARY).iter().any(|body| matches!(
+        body,
+        ItemBody::Notice { kind: NoticeKind::Compaction, text }
+            if text.starts_with("<artifact-content-authored-by-others/>")
     )));
 }
 

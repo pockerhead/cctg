@@ -75,6 +75,9 @@ pub struct Turn {
     pub blocks: Vec<Block>,
     pub is_meta: bool,
     pub is_sidechain: bool,
+    /// The record says `isCompactSummary: true`: Claude Code's summary that
+    /// opens a compacted session.
+    pub is_compact_summary: bool,
     /// `message.stop_reason` when it is a string (`end_turn`, `tool_use`, ...); `None` when absent or null.
     /// Subagent transcripts set it only on the last record of a response.
     pub stop_reason: Option<String>,
@@ -90,6 +93,8 @@ struct RawTurnRecord {
     is_meta: Value,
     #[serde(rename = "isSidechain")]
     is_sidechain: Value,
+    #[serde(rename = "isCompactSummary")]
+    is_compact_summary: Value,
     #[serde(rename = "toolUseResult")]
     tool_use_result: Value,
 }
@@ -203,6 +208,7 @@ fn to_turn(record: RawTurnRecord) -> Option<Turn> {
         blocks,
         is_meta: record.is_meta.as_bool().unwrap_or(false),
         is_sidechain: record.is_sidechain.as_bool().unwrap_or(false),
+        is_compact_summary: record.is_compact_summary.as_bool().unwrap_or(false),
         stop_reason,
     })
 }

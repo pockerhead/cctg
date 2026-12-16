@@ -28,6 +28,7 @@ fn turn(role: Role, block: Block) -> Turn {
         blocks: vec![block],
         is_meta: false,
         is_sidechain: false,
+        is_compact_summary: false,
         stop_reason: None,
     }
 }
@@ -224,6 +225,7 @@ fn null_string_fields_fixture() {
             ],
             is_meta: false,
             is_sidechain: false,
+            is_compact_summary: false,
             stop_reason: None,
         }]
     );

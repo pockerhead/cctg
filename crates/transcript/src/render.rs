@@ -173,6 +173,9 @@ pub(crate) fn user_text<'a>(turn: &Turn, text: &'a str) -> Option<UserText<'a>> 
         return None;
     }
     if !turn.is_meta {
+        if turn.is_compact_summary {
+            return Some(UserText::Service(text));
+        }
         if let Some(command) = slash_command(text) {
             return Some(UserText::Prompt(Cow::Owned(command)));
         }

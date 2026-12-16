@@ -194,7 +194,9 @@ fn user_item(turn: &Turn, text: &str) -> Option<ItemBody> {
             Some(item)
         }
         UserText::Prompt(prompt) => Some(message(&prompt, Origin::Terminal)),
-        UserText::Service(service) if service.starts_with(COMPACTION_PREFIX) => {
+        UserText::Service(service)
+            if turn.is_compact_summary || service.starts_with(COMPACTION_PREFIX) =>
+        {
             Some(notice(NoticeKind::Compaction, service))
         }
         UserText::Service(service) => Some(notice(NoticeKind::Service, service)),
@@ -273,6 +275,7 @@ fn queued_command(attachment: &Value) -> Vec<ItemBody> {
                 blocks: vec![Block::Text(prompt.to_owned())],
                 is_meta,
                 is_sidechain: false,
+                is_compact_summary: false,
                 stop_reason: None,
             };
             user_item(&turn, prompt).into_iter().collect()
