@@ -2702,6 +2702,9 @@ pub struct Slots {
     /// Sessions whose topic got [`CHANNEL_OFF_NOTICE`]; told again only
     /// after one of their channel records showed up.
     channel_off_told: HashSet<String>,
+    /// Sessions with a `!` shell command running in the terminal: Claude
+    /// Code holds their channel messages until the command ends.
+    local_shell: HashSet<String>,
     /// Transfers to agents of this run.
     transfers: u64,
     /// Files coming from agents, one per connection.
@@ -2988,6 +2991,7 @@ impl Slots {
             handed_at: HashMap::new(),
             unseen: HashMap::new(),
             channel_off_told: HashSet::new(),
+            local_shell: HashSet::new(),
             transfers: 0,
             uploads: HashMap::new(),
             file_budget: Arc::new(Semaphore::new(MAX_FILE_BYTES as usize)),
@@ -4185,6 +4189,16 @@ impl Slots {
             // wait in Claude Code's queue behind it.
             self.unseen.remove(session);
         }
+        if matches!(
+            post.event,
+            HookEvent::SessionStart { .. }
+                | HookEvent::UserPromptSubmit { .. }
+                | HookEvent::Stop { .. }
+        ) {
+            // The main thread is live again; an empty-output `!` command
+            // leaves no transcript event to end its hold.
+            self.local_shell.remove(session);
+        }
         if let HookEvent::Stop {
             last_assistant_message: Some(answer),
             prompt_id,
@@ -4253,6 +4267,8 @@ impl Slots {
         self.unseen
             .retain(|session, _| registry.is_live_top_level(session));
         self.channel_off_told
+            .retain(|session| registry.is_live_top_level(session));
+        self.local_shell
             .retain(|session| registry.is_live_top_level(session));
         self.close_prompts(&followup.ended_sessions);
         self.end_blocks(&followup.ended_sessions);
@@ -9606,6 +9622,25 @@ impl Slots {
             if fresh {
                 stream.observed = Some(line.end);
                 self.registry.dirty = true;
+                // A `!` command blocks the terminal: Claude Code queues the
+                // channel's messages until the command's output appears.
+                for item in &line.items {
+                    match item {
+                        StreamItem::Prompt { text } if text.starts_with("! ") => {
+                            self.local_shell.insert(session.to_owned());
+                        }
+                        StreamItem::Prompt { .. }
+                        | StreamItem::Note { .. }
+                        | StreamItem::Thinking { .. }
+                        | StreamItem::Call { .. }
+                        | StreamItem::Result { .. }
+                        | StreamItem::TurnEnd
+                        | StreamItem::Channel { .. } => {
+                            self.local_shell.remove(session);
+                        }
+                        StreamItem::Other => {}
+                    }
+                }
                 if let Some(activity) = self.activity.get_mut(session) {
                     for item in &line.items {
                         match item {
@@ -12209,11 +12244,16 @@ impl Slots {
     /// texts handed to it `Options::channel_wait` ago and still without a
     /// sign that Claude took them mean Claude Code drops the channel's
     /// messages (started without the channel flag, or its dialog not
-    /// confirmed). The topic is told once.
+    /// confirmed). The topic is told once; a `!` shell command running in
+    /// the terminal delays the countdown, since the messages wait for it.
     fn check_channel(&mut self, session: &str) {
         let Some(&since) = self.unseen.get(session) else {
             return;
         };
+        if self.local_shell.contains(session) {
+            self.unseen.insert(session.to_owned(), Instant::now());
+            return;
+        }
         if Instant::now() < since + self.options.channel_wait {
             return;
         }
@@ -12223,13 +12263,24 @@ impl Slots {
         let Some(place) = self.registry.place(slot) else {
             return;
         };
-        if self.send_messages(vec![message_op(place, CHANNEL_OFF_NOTICE.to_owned())]) {
-            self.unseen.remove(session);
-            self.channel_off_told.insert(session.to_owned());
+        // Told once per session. A refused primary copy (the private queue
+        // stalled) can still leave a mirror copy on its way, and the stream
+        // reads every few milliseconds: retrying on its refusal would post
+        // the notice again and again.
+        let sent = self.send_messages(vec![message_op(place, CHANNEL_OFF_NOTICE.to_owned())]);
+        self.unseen.remove(session);
+        self.channel_off_told.insert(session.to_owned());
+        if sent {
             info!(
                 ordinal = self.ordinal(slot),
                 session = short(session),
                 "session took no forwarded message; the topic is told its channel seems off"
+            );
+        } else {
+            debug!(
+                ordinal = self.ordinal(slot),
+                session = short(session),
+                "channel-off notice refused by the dispatch queue"
             );
         }
     }
@@ -26647,6 +26698,18 @@ again"
         )
     }
 
+    fn bash_input(command: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"<bash-input>{command}</bash-input>\"}}}}\n"
+        )
+    }
+
+    fn bash_output(output: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"<bash-stdout>{output}</bash-stdout><bash-stderr></bash-stderr>\"}}}}\n"
+        )
+    }
+
     /// The record Claude Code writes for a frontend prompt (TASK-107).
     fn frontend_record(text: &str) -> String {
         format!(
@@ -27053,6 +27116,60 @@ again"
             .await;
         tokio::time::sleep(Duration::from_millis(900)).await;
         assert_eq!(channel_off_notices(&rig.fake.ops()), 0);
+    }
+
+    /// A `!` command in the terminal holds the channel's messages until its
+    /// output appears: the countdown waits for it instead of telling the
+    /// topic that the channel is off.
+    #[tokio::test]
+    async fn a_bash_command_holds_the_channel_off_countdown() {
+        let dir = TempDir::new("slots-channel-off-bash");
+        let path = transcript_file(&dir, A);
+        let mut rig = stream_rig(Fake::default(), channel_off_options(), dir);
+        rig.hook(start_with(A, 10, &path, "startup")).await;
+        rig.ops_after(1).await;
+        let mut kept = rig.reader(1, A, 10).await;
+        settled(&rig, |ops| last_icon(ops, 100) == Some(ICON_ALIVE)).await;
+
+        append(&path, &bash_input("sleep 60"));
+        assert_eq!(stream_texts(&rig, 100, 1).await, ["> ! sleep 60"]);
+        rig.control
+            .send(say(Some(100), 60, Some("during shell")))
+            .unwrap();
+        assert!(matches!(kept.recv().await, Some(HubMsg::Inbound { .. })));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(channel_off_notices(&rig.fake.ops()), 0);
+
+        // The command ended and Claude took the queued message.
+        append(&path, &bash_output("done"));
+        append(&path, &channel_record(60));
+        settled(&rig, |ops| {
+            reactions(ops).contains(&(60, stream::WORKING.to_owned()))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(channel_off_notices(&rig.fake.ops()), 0);
+    }
+
+    /// A channel-off notice the dispatch queue refuses is told once: the
+    /// stream must not post it again on every read.
+    #[tokio::test]
+    async fn a_refused_channel_off_notice_is_not_tried_on_every_read() {
+        let dir = TempDir::new("slots-channel-off-refused");
+        let mut slots = stalled_slots(&dir, channel_off_options());
+        slots.on_hook(&start(A, 10));
+        slots
+            .registry
+            .topic_created(SlotId(0), Chat::GROUP, 100, "a", None);
+        connect(&mut slots, 1, A, Some(10));
+        slots.queued_messages = MAX_QUEUED_MESSAGES;
+        let past = tokio::time::Instant::now()
+            - channel_off_options().channel_wait
+            - Duration::from_millis(10);
+        slots.unseen.insert(A.into(), past);
+        slots.check_channel(A);
+        assert!(!slots.unseen.contains_key(A));
+        assert!(slots.channel_off_told.contains(A));
     }
 
     /// TASK-107: a frontend prompt arms the same safety net as the topic's
