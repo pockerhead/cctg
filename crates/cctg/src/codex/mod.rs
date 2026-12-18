@@ -9,6 +9,9 @@ mod journal;
 mod rpc;
 mod session;
 mod transport;
+mod updates;
+
+pub(crate) use updates::stable;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -48,10 +51,11 @@ struct Device {
     hook: HubAddr,
     state: PathBuf,
     secret: Secret,
+    installation: updates::Installation,
 }
 
 impl Device {
-    fn load() -> Result<Self> {
+    fn load(program: Option<&Path>) -> Result<Self> {
         let config = DeviceConfig::load();
         let problem = |e| anyhow::anyhow!("{e}");
         Ok(Self {
@@ -62,6 +66,7 @@ impl Device {
                 .state_dir
                 .context("cctg state directory unavailable")?,
             secret: config.secret.map_err(problem)?,
+            installation: updates::Installation::detect(program),
         })
     }
 }
@@ -282,7 +287,7 @@ pub async fn run(mut args: Vec<String>) -> Result<i32> {
         .await?;
         return Ok(0);
     }
-    let device = Device::load()?;
+    let device = Device::load((first != Some("--attach")).then_some(&program))?;
     ensure!(
         !guarded(Path::new(&cwd)),
         "cctg folder sandbox requires the Claude launcher"

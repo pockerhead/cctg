@@ -97,6 +97,7 @@ impl Session {
                     version: client::VERSION.into(),
                     build,
                     self_update: false,
+                    codex_updates: Some(Box::new(device.installation.versions())),
                     permission_modes: true,
                 }),
                 files: true,
@@ -131,6 +132,7 @@ impl Session {
             .as_str()
             .map(|s| limit(items::tool_text(s), 256));
         let runtime = Runtime {
+            updates: super::updates::Updater::new(device.installation.clone()),
             _lock: lock,
             device,
             path,
@@ -217,6 +219,7 @@ impl Review {
 }
 
 struct Runtime {
+    updates: super::updates::Updater,
     _lock: File,
     device: Device,
     path: PathBuf,
@@ -279,11 +282,13 @@ impl Runtime {
                         Some(LinkEvent::Message(msg)) => self.hub_frame(msg).await,
                         Some(LinkEvent::Down) => {
                             self.online = false;
+                            self.updates.disconnected();
                             self.files.lost();
                         }
                         None => break,
                     }
                 }
+                Some(event) = self.updates.next() => self.send(event).await,
                 Some((id, result)) = self.files.next() => self.rpc.answer(id, result).await,
                 _ = poll.tick() => {
                     self.send_preview().await;
@@ -299,6 +304,7 @@ impl Runtime {
             }
         }
         drop(snapshots);
+        drop(self.updates);
         drop(self.stops);
         let _ = timeout(Duration::from_secs(5), worker).await;
         if self.online {
@@ -533,6 +539,9 @@ impl Runtime {
                 if let Err(message) = self.submit(content, meta, Submission::Prompt).await {
                     self.journal.notice(message, NoticeKind::Service);
                 }
+            }
+            HubMsg::CodexUpdate { request_id, action } => {
+                self.updates.request(request_id, action);
             }
             HubMsg::CodexInput {
                 command_id,

@@ -62,7 +62,7 @@ pub const ANSWER_UNCHANGED: &str = "Без изменений";
 pub const ANSWER_ZONE_FIRST: &str = "Сначала укажите часовой пояс";
 pub const ANSWER_NOT_YOURS: &str = "Это не ваша сессия";
 pub const ANSWER_PRIVATE_ONLY: &str = "Меню работает в личке с ботом";
-pub const ANSWER_ALL_CURRENT: &str = "Все клиенты уже обновлены";
+pub const ANSWER_ALL_CURRENT: &str = "Сейчас нет доступных обновлений cctg";
 pub const ANSWER_STALE_MENU: &str = "Это меню устарело: /menu";
 /// The answer to a member's press of an owner's tab (TASK-074).
 pub const ANSWER_OWNER_ONLY: &str = "Это может только владелец";
@@ -968,6 +968,25 @@ pub struct SessionRow {
     pub sandbox_confirm: bool,
     /// What the last switch led to, a line under the row.
     pub sandbox_note: Option<String>,
+    pub versions: Option<VersionControls>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionControls {
+    pub note: String,
+    pub buttons: Vec<(&'static str, String)>,
+}
+
+impl VersionControls {
+    pub fn buttons(&self, number: Option<usize>) -> Vec<Value> {
+        self.buttons
+            .iter()
+            .map(|(label, data)| {
+                let text = number.map_or_else(|| label.to_string(), |n| format!("{label} · {n}"));
+                json!({"text": text, "callback_data": data})
+            })
+            .collect()
+    }
 }
 
 /// The sandbox button of a session row (TASK-090).
@@ -1394,6 +1413,12 @@ fn render_sessions(
             }
             Some(RowSandbox::Inherited { .. }) | None => {}
         }
+        if let Some(controls) = &row.versions {
+            if !controls.note.is_empty() {
+                text.push_str(&format!("\n   {}", cut(&controls.note, 240)));
+            }
+            buttons.extend(controls.buttons(Some(n)));
+        }
         if !buttons.is_empty() {
             rows.push(buttons);
         }
@@ -1417,11 +1442,10 @@ fn render_sessions(
         ));
     }
     rows.push(paging);
-    let update = match view.outdated {
-        0 => "⬆️ Обновить все клиенты".to_owned(),
-        n => format!("⬆️ Обновить все клиенты ({n})"),
-    };
-    rows.push(vec![button(update, MenuPress::UpdateAll { page })]);
+    if view.outdated > 0 {
+        let update = format!("⬆️ Обновить все клиенты ({})", view.outdated);
+        rows.push(vec![button(update, MenuPress::UpdateAll { page })]);
+    }
     text
 }
 
@@ -1828,6 +1852,7 @@ mod tests {
             sandbox: None,
             sandbox_confirm: false,
             sandbox_note: None,
+            versions: None,
         }
     }
 
@@ -2757,7 +2782,7 @@ mod tests {
         assert!(labels.contains(&"‹".to_owned()));
         assert!(!labels.contains(&"›".to_owned()));
         assert!(labels.contains(&"🙈 1".to_owned()));
-        assert!(labels.contains(&"⬆️ Обновить все клиенты".to_owned()));
+        assert!(!labels.iter().any(|label| label.contains("Обновить все")));
         // None at all.
         let (text, _) = render(
             &Page::Sessions(0),

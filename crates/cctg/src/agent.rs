@@ -1062,6 +1062,7 @@ pub async fn run_stdio() -> i32 {
             version: client::VERSION.to_owned(),
             build: client::identity(client::SOURCE, || Some(hash))?,
             self_update: worker.self_update(),
+            codex_updates: None,
             permission_modes: true,
         })
     });

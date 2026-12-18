@@ -231,7 +231,9 @@ impl Slots {
                 };
                 let slot = match menu::parse_callback(data) {
                     Some(MenuPress::Slot { slot, .. }) => Some(slot),
-                    _ => groups::parse_pick(data).map(|p| p.0),
+                    _ => groups::parse_pick(data).map(|p| p.0).or_else(|| {
+                        codex_updates::parse(data).and_then(|(slot, _, _)| slot.0.try_into().ok())
+                    }),
                 };
                 let binding = slot.and_then(|n| self.panel_binding(who, n));
                 let key = format!("ctl:{:016x}", crate::wire::random_u64());
@@ -456,6 +458,12 @@ impl Slots {
             return "Панель обновляется. Повторите после обновления.".to_owned();
         }
         let valid = |id| binding.is_some() && binding == self.panel_binding(chat, id);
+        if let Some((slot, token, action)) = codex_updates::parse(&raw) {
+            if !valid(slot.0 as u32) {
+                return stale;
+            }
+            return self.version_press(input, slot, token, action).to_owned();
+        }
         if let Some((slot, group, action)) = groups::parse_pick(&raw) {
             let Some(&(selected, page)) = self.panel.as_ref().and_then(|p| p.picker.get(&chat))
             else {

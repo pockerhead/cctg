@@ -202,6 +202,10 @@ impl Slots {
             self.remember_codex_destinations(id, None);
             self.registry.dirty = true;
         }
+        let versions = register
+            .client
+            .as_ref()
+            .and_then(|c| c.codex_updates.clone());
         self.codex.clear(id);
         self.on_agent(AgentEvent::Registered {
             conn,
@@ -209,6 +213,11 @@ impl Slots {
             to_agent,
             cancelled_files,
         });
+        if let Some(versions) = versions
+            && let Some(bound) = self.conns.get_mut(&conn)
+        {
+            bound.versions = Some(Box::new(codex_updates::Link::new(*versions, &self.options)));
+        }
     }
 
     pub(super) fn first_codex_destination(&mut self, slot: SlotId) {
@@ -362,6 +371,9 @@ impl Slots {
             }
         }
         match event {
+            CodexEvent::UpdateResult { request_id, state } => {
+                self.version_answer(conn, request_id, state)
+            }
             CodexEvent::Input { turn, receipt } => {
                 if self.codex.turns.get(session) != Some(&turn) {
                     return;

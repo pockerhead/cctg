@@ -317,6 +317,7 @@ impl Server {
                 | HubMsg::Ping
                 | HubMsg::Bound { .. }
                 | HubMsg::CodexInput { .. }
+                | HubMsg::CodexUpdate { .. }
                 | HubMsg::CodexDecision { .. }
                 | HubMsg::Rejected { .. }
                 | HubMsg::TranscriptRead { .. }

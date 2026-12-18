@@ -146,9 +146,9 @@
 //!
 //! Client updates (TASK-040): an agent registers with its cctg build. A
 //! live current session whose agent runs another build than the hub (or is
-//! too old to say) is outdated: its topic gets one warning per hub build with
-//! ⬆️ Обновить, and its status message a line and the same button. Nothing
-//! updates without a press. A press (allowlisted, like every callback) asks
+//! too old to say) gets one warning per hub build. A Codex connection
+//! advertises independent file installs (see `codex_updates`). Only the
+//! device owner can request an update. For a Claude shim the hub asks
 //! the agent with `update` once no turn runs; an agent that hands over or
 //! restarts claude leaves (it is unbound at once and gets `released` behind
 //! what was queued for it, later messages wait in the slot), and the next
@@ -393,6 +393,7 @@
 
 mod attachments;
 mod codex;
+mod codex_updates;
 mod delivery;
 mod delivery_health;
 mod file_receipts;
@@ -2370,6 +2371,7 @@ struct Conn {
     line_chars: usize,
     /// Its build and update abilities ([`crate::wire::Register::client`]).
     client: Option<Client>,
+    versions: Option<Box<codex_updates::Link>>,
     /// It takes files ([`crate::wire::Register::files`]).
     files: bool,
     /// It takes a frontend's file and receipts it
@@ -2450,6 +2452,8 @@ struct SandboxAnswer {
 
 /// An update press of a session, until its last answer.
 struct UpdateAsk {
+    /// Revalidate delayed Telegram presses before sending them to a new link.
+    authorized: Option<(PrivateChat, Machine)>,
     /// TASK-090: a quiet restart for the sandbox mode after a switch of
     /// this folder on the session's device; nothing is downloaded and the
     /// topic is told nothing.
@@ -3575,6 +3579,12 @@ impl Slots {
         let deadline = self.attachments_deadline(deadline);
         let deadline = self.codex.deadline(deadline);
         let deadline = self
+            .conns
+            .values()
+            .filter_map(|conn| conn.versions.as_ref()?.deadline())
+            .filter(|at| *at > now)
+            .fold(deadline, Instant::min);
+        let deadline = self
             .uploads
             .values()
             .map(|upload| (upload.touched + UPLOAD_IDLE).min(upload.started + UPLOAD_FOR))
@@ -3767,6 +3777,7 @@ impl Slots {
                             0 => console::OLD_AGENT_LINE_CHARS,
                             chars => chars,
                         },
+                        versions: None,
                         client: register.client,
                         files: register.files,
                         front_files: register.front_files,
@@ -6320,7 +6331,7 @@ impl Slots {
             if let Ok(line) = &command
                 && crate::keys::permission_command(line)
                 && let Some((_, conn)) = self.live_agent(slot)
-                && !self.may_change_mode(input.sender, slot, conn)
+                && !self.may_manage_device(input.sender, slot, conn)
             {
                 self.answer_command(
                     place,
@@ -11224,7 +11235,10 @@ impl Slots {
             );
             return;
         }
-        if let Some(answer) = self.mode_press(&input) {
+        if let Some(answer) = self
+            .update_press(&input)
+            .or_else(|| self.mode_press(&input))
+        {
             self.hand_off(
                 Work::Query(source),
                 Op::AnswerCallback {
@@ -11418,10 +11432,6 @@ impl Slots {
         if let Some(press) = input.data.as_deref().and_then(status::parse_callback) {
             return Some(self.press_status(input.message(), press));
         }
-        if let Some(session) = input.data.as_deref().and_then(status::parse_update) {
-            let session = session.to_owned();
-            return Some(self.press_update(&session));
-        }
         if let Some((id, question, press)) =
             input.data.as_deref().and_then(questions::parse_callback)
         {
@@ -11562,7 +11572,8 @@ impl Slots {
             return status::ANSWER_OFFLINE;
         };
         if press == Press::Update {
-            return self.press_update(&session);
+            // Update buttons are checked against the physical topic and sender first.
+            return status::ANSWER_STALE;
         }
         if !self.conns.get(&conn).is_some_and(|bound| bound.keys) {
             return status::ANSWER_NO_KEYS;
@@ -11630,9 +11641,12 @@ impl Slots {
         })
     }
 
-    /// One loud warning per hub build in the topic of each live current
-    /// session whose agent is outdated, with ⬆️ Обновить.
+    /// With a control bot one update action in the owner's panel replaces
+    /// per-topic warnings, including on reconnect after a hub upgrade.
     fn warn_outdated(&mut self) {
+        if self.registry.groups_only() {
+            return;
+        }
         let Some(hub) = self.options.build.clone() else {
             return;
         };
@@ -11652,9 +11666,10 @@ impl Slots {
             if warned || !self.outdated(conn) {
                 continue;
             }
-            let Some(keyboard) = status::update_keyboard(&session) else {
-                continue;
-            };
+            let keyboard = self
+                .adapter_update(conn)
+                .then(|| status::update_keyboard(&session))
+                .flatten();
             let agent = self
                 .conns
                 .get(&conn)
@@ -11664,10 +11679,26 @@ impl Slots {
                 origin: None,
                 chat: place.chat,
                 thread_id: place.thread,
-                text: status::outdated_text(agent.as_deref(), &crate::client::short(&hub)),
+                text: if keyboard.is_some() {
+                    status::outdated_text(agent.as_deref(), &crate::client::short(&hub))
+                } else {
+                    let how = if self.conns[&conn].versions.is_some() {
+                        "У этой сборки нет доступного обновления cctg."
+                    } else {
+                        "Установите обновление вручную. Текущая сессия продолжит работу."
+                    };
+                    format!(
+                        "Сборка cctg в сессии {} отличается от хаба {}. {how}",
+                        agent.as_deref().unwrap_or("без номера"),
+                        self.options
+                            .release
+                            .as_deref()
+                            .unwrap_or(&crate::client::short(&hub))
+                    )
+                },
                 html: None,
                 rich: None,
-                reply_markup: Some(keyboard),
+                reply_markup: keyboard,
                 permission: false,
                 reply_to: None,
                 // Loud (decision 2026-09-24): the user asked to be told.
@@ -11700,6 +11731,15 @@ impl Slots {
         let Some((_, conn)) = self.live_agent(slot).filter(|(live, _)| live == session) else {
             return status::ANSWER_OFFLINE;
         };
+        if crate::wire::codex_thread(session).is_some() {
+            if self.conns[&conn].versions.is_none() {
+                return status::ANSWER_OLD_CLIENT;
+            }
+            if !self.adapter_update(conn) {
+                return status::ANSWER_STALE;
+            }
+            return self.request_versions(slot, conn, codex_updates::Action::Adapter);
+        }
         // A quiet restart of a sandbox switch that has not gone out yet is
         // replaced by this press (TASK-090): its `update` would not download.
         if self
@@ -11728,6 +11768,9 @@ impl Slots {
         self.updates.insert(
             session.to_owned(),
             UpdateAsk {
+                authorized: self
+                    .permission_owner(conn)
+                    .map(|who| (who, self.conns[&conn].machine())),
                 sandbox_folder: None,
                 sent: None,
                 left: None,
@@ -11829,6 +11872,15 @@ impl Slots {
             else {
                 continue;
             };
+            if let Some((who, machine)) = &ask.authorized
+                && (self.conns[&conn].machine() != *machine
+                    || !self
+                        .current_slot(&session)
+                        .is_some_and(|slot| self.may_manage_device(*who, slot, conn)))
+            {
+                self.updates.remove(&session);
+                continue;
+            }
             // A quiet restart only to an agent that takes `sandbox_folder`.
             let able = self.conns.get(&conn).is_some_and(|bound| {
                 bound
@@ -12298,6 +12350,7 @@ impl Slots {
                     self.updates.insert(
                         session,
                         UpdateAsk {
+                            authorized: None,
                             sandbox_folder: Some(folder.to_owned()),
                             sent: None,
                             left: None,
@@ -13887,10 +13940,13 @@ impl Slots {
                 .as_ref()
                 .is_some_and(|(armed, until)| armed == session && (now < *until || unseen))
         });
-        let update = !ended
-            && self
-                .live_agent(slot)
-                .is_some_and(|(_, conn)| self.outdated(conn));
+        let live = self
+            .live_agent(slot)
+            .filter(|(id, _)| !ended && id == session);
+        let update = !self.registry.groups_only()
+            && live
+                .as_ref()
+                .is_some_and(|(_, conn)| self.adapter_update(*conn));
         let buttons = Buttons {
             interrupt: keys && !waiting && self.busy(session),
             confirm,
@@ -13902,7 +13958,27 @@ impl Slots {
         } else {
             self.background_views(session, now)
         };
-        let (mut text, keyboard) = status::render_with_tasks(&phase, metrics, buttons, &tasks);
+        let (mut text, mut keyboard) = status::render_with_tasks(&phase, metrics, buttons, &tasks);
+        if !self.registry.groups_only()
+            && let Some((_, conn)) = live
+            && let Some(link) = &self.conns[&conn].versions
+        {
+            let controls = link.controls(slot, now);
+            if !controls.note.is_empty() {
+                text = cut(
+                    &text,
+                    transcript::TELEGRAM_TEXT_LIMIT
+                        .saturating_sub(telegram_len(&controls.note) + 1),
+                );
+                text.push('\n');
+                text.push_str(&controls.note);
+            }
+            if !controls.buttons.is_empty()
+                && let Some(rows) = keyboard["inline_keyboard"].as_array_mut()
+            {
+                rows.push(serde_json::Value::Array(controls.buttons(None)));
+            }
+        }
         if !ended && !waiting && !self.local_only(session) && self.busy(session) {
             self.codex.add_preview(session, &mut text);
         }
@@ -18097,7 +18173,7 @@ impl Slots {
             .iter()
             .filter(|slot| {
                 self.live_agent(**slot)
-                    .is_some_and(|(_, conn)| self.outdated(conn))
+                    .is_some_and(|(_, conn)| self.can_update_client(**slot, conn, chat))
             })
             .count();
         let slots: Vec<SlotId> = live
@@ -18178,7 +18254,11 @@ impl Slots {
         // (`shared` is `Some` exactly in the slot's own private view.)
         let sandbox = self
             .live_agent(slot)
-            .filter(|(_, conn)| shared.is_some() && self.device_owner(*conn) == Some(chat))
+            .filter(|(session, conn)| {
+                crate::wire::codex_thread(session).is_none()
+                    && shared.is_some()
+                    && self.device_owner(*conn) == Some(chat)
+            })
             .map(
                 |(_, conn)| match self.conns.get(&conn).and_then(|bound| bound.sandbox) {
                     None => RowSandbox::OldClient,
@@ -18201,7 +18281,13 @@ impl Slots {
             .and_then(|_| self.sandbox_notes.get(&slot))
             .filter(|(_, since)| now.saturating_duration_since(*since) < SANDBOX_NOTE_FOR)
             .map(|(note, _)| note.clone());
+        let versions = self
+            .live_agent(slot)
+            .filter(|(_, conn)| shared.is_some() && self.may_manage_device(chat, slot, *conn))
+            .and_then(|(_, conn)| self.conns[&conn].versions.as_ref())
+            .map(|link| link.controls(slot, now));
         menu::SessionRow {
+            versions,
             slot: u32::try_from(slot.0).unwrap_or(u32::MAX),
             title: self.registry.desired_title(slot),
             state,
@@ -18263,7 +18349,12 @@ impl Slots {
                     self.press_menu_slot(chat, action, slot, author, menu_at),
                 )
             }
-            MenuPress::UpdateAll { page } => (Page::Sessions(page as usize), self.update_all(chat)),
+            MenuPress::UpdateAll { page } => {
+                if !on_menu || input.sender != chat {
+                    return menu::ANSWER_STALE_MENU.to_owned();
+                }
+                (Page::Sessions(page as usize), self.update_all(chat))
+            }
             MenuPress::People => (Page::People, String::new()),
             people_press @ (MenuPress::Remove { .. }
             | MenuPress::RemoveConfirm { .. }
@@ -18457,8 +18548,9 @@ impl Slots {
             if !mine {
                 continue;
             }
-            if let Some((session, conn)) = self.live_agent(SlotId(index))
-                && self.outdated(conn)
+            let slot = SlotId(index);
+            if let Some((session, conn)) = self.live_agent(slot)
+                && self.can_update_client(slot, conn, chat)
             {
                 sessions.push(session);
             }
@@ -30683,6 +30775,7 @@ again"
             version: "0.1.0".into(),
             build: build.into(),
             self_update,
+            codex_updates: None,
             permission_modes: false,
         })
     }
@@ -41510,6 +41603,7 @@ again"
         let dir = TempDir::new("slots-menu-update");
         let options = Options {
             build: Some(HUB_BUILD.into()),
+            allowlist: [7, 8].into_iter().collect(),
             ..menu_options()
         };
         let (mut slots, mut work) = menu_slot(&dir, options);
@@ -41542,7 +41636,7 @@ again"
         let edits = menu_edits(&all_work(&mut work));
         assert!(
             button_texts(&edits.last().unwrap().2)
-                .contains(&"⬆️ Обновить все клиенты (3)".to_owned()),
+                .contains(&"⬆️ Обновить все клиенты (2)".to_owned()),
             "{edits:#?}"
         );
         slots.on_control(menu_press(MENU, "menu:up:0"));

@@ -16,7 +16,7 @@ pub(super) struct Offer {
 }
 
 impl Slots {
-    pub(super) fn may_change_mode(&self, sender: PrivateChat, slot: SlotId, conn: u64) -> bool {
+    pub(super) fn may_manage_device(&self, sender: PrivateChat, slot: SlotId, conn: u64) -> bool {
         self.permission_owner(conn) == Some(sender)
             && self.options.allowlist.allows(sender)
             && self.owner_of(slot).is_none_or(|owner| owner == sender)
@@ -87,7 +87,7 @@ impl Slots {
             || offer.place != place
             || !self.registry.usable(place.chat)
             || !self.interaction_sender(input.sender, place.chat)
-            || !self.may_change_mode(input.sender, slot, offer.conn)
+            || !self.may_manage_device(input.sender, slot, offer.conn)
             || self.live_agent(slot) != Some((offer.session.clone(), offer.conn))
         {
             return None;

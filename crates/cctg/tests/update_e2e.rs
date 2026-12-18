@@ -118,6 +118,24 @@ fn build_of(path: &Path) -> String {
     cctg::client::build_id_of(path).unwrap()
 }
 
+/// The Linux debug symbol table alone can push the fixture over the
+/// release limit even with debug info disabled. Only strip a test copy.
+fn release_fixture() -> Vec<u8> {
+    let program = Path::new(env!("CARGO_BIN_EXE_cctg"));
+    #[cfg(target_os = "linux")]
+    if program.metadata().unwrap().len() >= cctg::download::MAX_BINARY as u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("cctg");
+        assert!(
+            common::status(Command::new("strip").arg("-o").arg(&copy).arg(program))
+                .expect("Linux strip or CARGO_PROFILE_DEV_STRIP=symbols")
+                .success()
+        );
+        return std::fs::read(copy).unwrap();
+    }
+    std::fs::read(program).unwrap()
+}
+
 /// Writes to `path` a build other than `original` and returns the build its
 /// worker reports. Built from a clean commit, every copy reports that
 /// commit, so the copy gets it rewritten (same length, other characters);
@@ -190,7 +208,7 @@ async fn a_new_binary_is_taken_without_losing_a_line() {
         std::fs::create_dir_all(dir).unwrap();
     }
     let exe = bin.join(format!("cctg{EXE}"));
-    let original = std::fs::read(env!("CARGO_BIN_EXE_cctg")).unwrap();
+    let original = release_fixture();
     common::write_program(&exe, &original);
 
     let listener = ingress::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -701,7 +719,7 @@ async fn the_hubs_release_is_downloaded_checked_and_taken() {
         std::fs::create_dir_all(dir).unwrap();
     }
     let exe = bin.join(format!("cctg{EXE}"));
-    let original = std::fs::read(env!("CARGO_BIN_EXE_cctg")).unwrap();
+    let original = release_fixture();
     common::write_program(&exe, &original);
     // The release: a newer build under this platform's asset name.
     let published = release.join(asset(TAG));
@@ -777,7 +795,7 @@ async fn a_failed_download_leaves_the_old_binary_and_the_agent() {
     let bin = root.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let exe = bin.join(format!("cctg{EXE}"));
-    let original = std::fs::read(env!("CARGO_BIN_EXE_cctg")).unwrap();
+    let original = release_fixture();
     common::write_program(&exe, &original);
     let releases = root.0.join("release");
     // `bad`: the file does not match its line. `nosum`: no line for this

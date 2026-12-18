@@ -256,7 +256,8 @@ impl Telegram {
             .find(|shown| {
                 shown.chat == owner_chat()
                     && shown.thread.is_none()
-                    && shown.buttons.iter().any(|(_, data)| data == "menu:up:0")
+                    && shown.text.starts_with("Сессии (")
+                    && shown.buttons.iter().any(|(_, data)| data == "menu:s:0")
             })
             .cloned()
     }
@@ -553,6 +554,7 @@ impl Agent {
                 version: "0.1.36".into(),
                 build: "e2e".into(),
                 self_update: true,
+                codex_updates: None,
                 permission_modes: false,
             }),
             files: false,

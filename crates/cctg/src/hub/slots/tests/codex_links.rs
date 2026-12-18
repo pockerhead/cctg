@@ -19,6 +19,17 @@ fn rejoin(
     enrolled: Option<&str>,
     replay: Vec<crate::wire::EventId>,
 ) -> mpsc::Receiver<HubMsg> {
+    register_with_client(slots, conn, instance, enrolled, replay, None)
+}
+
+fn register_with_client(
+    slots: &mut Slots,
+    conn: u64,
+    instance: u64,
+    enrolled: Option<&str>,
+    replay: Vec<crate::wire::EventId>,
+    client: Option<Client>,
+) -> mpsc::Receiver<HubMsg> {
     let (to_agent, rx) = mpsc::channel(16);
     slots.on_agent(AgentEvent::CodexRegistered {
         conn,
@@ -31,7 +42,7 @@ fn rejoin(
             cwd: CWD.into(),
             claude_pid: None,
             enrolled: enrolled.map(str::to_owned),
-            client: None,
+            client,
             verdict_ack: false,
             reply_permits: false,
             transcript_reads: true,
@@ -195,6 +206,263 @@ async fn a_second_turn_in_a_replaced_topic_cannot_retarget_an_older_answer() {
     let mut allowed = slots.codex_stop_destinations(&first).unwrap();
     allowed.retain(|p| slots.registry.slot_by_topic(*p) == Some(SlotId(0)));
     assert!(allowed.is_empty(), "the old topic has no surviving target");
+}
+
+#[tokio::test]
+async fn legacy_codex_update_never_offers_a_dead_button() {
+    let dir = TempDir::new("codex-update-legacy");
+    let (fake, mut slots) = live_slots(
+        &dir,
+        Options {
+            build: Some(HUB_BUILD.into()),
+            release: Some("v0.2.15".into()),
+            allowlist: [7, 8].into_iter().collect(),
+            ..options()
+        },
+    );
+    let mut link = register(&mut slots, 1, 21, None);
+    slots.conns.get_mut(&1).unwrap().client = client(OLD_BUILD, false);
+    slots
+        .registry
+        .topic_created(SlotId(0), Chat::GROUP, 100, "test", None);
+    slots.warn_outdated();
+    let warnings = sent_texts(&fake).await;
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].1.is_none(), "unusable warning button");
+    assert!(warnings[0].0.contains("вручную"));
+    let (_, keyboard) = slots.status_view(SlotId(0), NATIVE, Instant::now());
+    assert!(!keyboard.to_string().contains("status:update"));
+    slots.on_control(press_in(Chat::GROUP, 100, 54, &format!("update:{NATIVE}")));
+    assert!(slots.updates.is_empty());
+    assert!(link.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn update_warning_needs_the_device_owner_and_the_live_topic() {
+    let dir = TempDir::new("update-owner");
+    let (_, mut slots) = updating_slots(&dir);
+    slots.options.allowlist = [7, 8].into_iter().collect();
+    let _link = register_client(&mut slots, 1, client(OLD_BUILD, true));
+    let data = format!("update:{A}");
+    let Control::Callback(mut input) = press_in(Chat::GROUP, 100, 54, &data) else {
+        panic!()
+    };
+    input.sender = PrivateChat::of_user(8);
+    slots.on_callback(input);
+    assert!(slots.updates.is_empty(), "another group member");
+    slots.on_control(press_in(Chat::GROUP, 101, 54, &data));
+    assert!(slots.updates.is_empty(), "another topic");
+    slots.on_control(press_in(Chat::GROUP, 100, 54, &data));
+    assert!(slots.updates.contains_key(A));
+}
+
+#[tokio::test]
+async fn a_delayed_update_is_cancelled_if_the_device_changes() {
+    let dir = TempDir::new("update-owner-rebind");
+    let (_, mut slots) = updating_slots(&dir);
+    slots.options.allowlist = [7, 8].into_iter().collect();
+    let mut link = register_client(&mut slots, 1, client(OLD_BUILD, true));
+    slots.on_control(press_in(Chat::GROUP, 100, 54, &format!("update:{A}")));
+    assert!(slots.updates.contains_key(A));
+    slots.conns.get_mut(&1).unwrap().enrolled = Some("different-device".into());
+    slots.pump_updates();
+    assert!(link.try_recv().is_err());
+    assert!(slots.updates.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_update_offers_are_scoped_to_the_owner_status_and_connection() {
+    use crate::wire::{CodexUpdate, InstallState};
+
+    let dir = TempDir::new("codex-update");
+    let (_, mut slots) = live_slots(
+        &dir,
+        Options {
+            build: Some(HUB_BUILD.into()),
+            release: Some("v0.2.15".into()),
+            allowlist: [7, 8].into_iter().collect(),
+            ..options()
+        },
+    );
+    let connect = |slots: &mut Slots, conn| {
+        register_with_client(slots, conn, 21, None, vec![], supported_client())
+    };
+    let mut link = connect(&mut slots, 1);
+    let slot = SlotId(0);
+    slots
+        .registry
+        .topic_created(slot, Chat::GROUP, 100, "test", None);
+    slots.registry.slots[0]
+        .view_mut(Chat::GROUP)
+        .unwrap()
+        .status = Some(StatusMessage {
+        message_id: 501,
+        pinned: false,
+    });
+    let button = |slots: &Slots, suffix: &str| {
+        let (_, markup) = slots.status_view(slot, NATIVE, Instant::now());
+        markup["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.as_array().unwrap())
+            .filter_map(|b| b["callback_data"].as_str())
+            .find(|s| s.ends_with(suffix))
+            .map(str::to_owned)
+    };
+    let click = |data: &str| {
+        let Control::Callback(input) = press_in(Chat::GROUP, 100, 501, data) else {
+            panic!()
+        };
+        input
+    };
+    let versions = |request_id| CodexEvent::UpdateResult {
+        request_id,
+        state: InstallState::Available("0.179.0".into()),
+    };
+    let check = button(&slots, ":check").unwrap();
+    assert!(check.len() <= 64 && button(&slots, ":cli").is_none());
+    slots.on_callback(click(&check));
+    slots.on_callback(click(&check));
+    let HubMsg::CodexUpdate {
+        request_id,
+        action: CodexUpdate::CheckCli,
+    } = link.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    slots.codex_event(1, NATIVE, versions(request_id ^ 1));
+    assert!(button(&slots, ":cli").is_none());
+    slots.codex_event(1, NATIVE, versions(request_id));
+    let cli = button(&slots, ":cli").unwrap();
+    assert!(button(&slots, ":check").is_none());
+    let mut other = click(&cli);
+    other.sender = PrivateChat::of_user(8);
+    slots.on_callback(other);
+    slots.on_control(press_in(Chat::GROUP, 100, 502, &cli));
+    slots.on_control(press_in(Chat::GROUP, 101, 501, &cli));
+    slots.on_callback(click(&check));
+    assert!(link.try_recv().is_err());
+    slots.on_callback(click(&cli));
+    slots.on_callback(click(&cli));
+    assert!(matches!(link.try_recv(), Ok(HubMsg::CodexUpdate {
+        action: CodexUpdate::Cli { offer }, ..
+    }) if offer == request_id));
+    assert!(link.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(13 * 60)).await;
+    assert!(
+        slots
+            .status_view(slot, NATIVE, Instant::now())
+            .0
+            .contains("Нет подтверждения")
+    );
+    let mut next = connect(&mut slots, 2);
+    slots.on_callback(click(&cli));
+    slots.codex_event(1, NATIVE, versions(request_id));
+    assert!(button(&slots, ":cli").is_none());
+    assert!(next.try_recv().is_err());
+}
+
+fn supported_client() -> Option<Client> {
+    let mut supported = client(OLD_BUILD, false)?;
+    supported.codex_updates = Some(Box::new(crate::wire::CodexVersions {
+        adapter: Some("v0.2.14".into()),
+        cli: Some("0.177.1".into()),
+    }));
+    Some(supported)
+}
+
+#[tokio::test(start_paused = true)]
+async fn bulk_update_reaches_both_adapters_without_a_cli_check_or_topic_buttons() {
+    use crate::wire::{CodexUpdate, InstallState};
+
+    let dir = TempDir::new("codex-bulk-update");
+    let (fake, mut slots) = live_slots(
+        &dir,
+        Options {
+            build: Some("b".repeat(40)),
+            release: Some("v0.2.15".into()),
+            allowlist: [7, 8].into_iter().collect(),
+            ..menu_options()
+        },
+    );
+    slots.registry.control_bot = Some(999);
+    slots.on_hook(&start(A, 10));
+    let mut claude = register_client(&mut slots, 1, client(OLD_BUILD, true));
+    let mut codex = register_with_client(&mut slots, 2, 21, None, vec![], supported_client());
+    let who = owner_chat();
+    for (ix, session) in [A, NATIVE].into_iter().enumerate() {
+        let slot = SlotId(ix);
+        slots
+            .registry
+            .topic_created(slot, Chat::GROUP, 100 + ix as i64, "test", None);
+        let (_, markup) = slots.status_view(slot, session, Instant::now());
+        assert!(!markup.to_string().contains("Обновить"));
+        assert!(!markup.to_string().contains("cu:"));
+    }
+    slots.warn_outdated();
+    assert!(sent_texts(&fake).await.is_empty());
+    assert_eq!(slots.sessions_view(who, 0).outdated, 2);
+    assert_eq!(
+        slots.update_all(PrivateChat::of_user(8)),
+        menu::ANSWER_ALL_CURRENT
+    );
+    assert!(codex.try_recv().is_err() && claude.try_recv().is_err());
+    assert_eq!(slots.update_all(who), menu::updates_asked(2));
+    assert_eq!(slots.update_all(who), menu::ANSWER_ALL_CURRENT);
+    let HubMsg::CodexUpdate {
+        request_id,
+        action: CodexUpdate::Adapter { release, build },
+    } = codex.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(release, "v0.2.15");
+    assert_eq!(build, "b".repeat(40));
+    slots.pump_updates();
+    assert!(
+        matches!(claude.try_recv(), Ok(HubMsg::Update { release: Some(tag), .. }) if tag==release)
+    );
+    slots.codex_event(
+        2,
+        NATIVE,
+        CodexEvent::UpdateResult {
+            request_id,
+            state: InstallState::Installed(release),
+        },
+    );
+    let view = slots.sessions_view(who, 0);
+    assert_eq!(view.outdated, 0);
+    let controls = view.rows.iter().find_map(|r| r.versions.as_ref()).unwrap();
+    assert!(controls.note.contains("со следующего запуска"));
+    assert!(
+        controls
+            .buttons
+            .iter()
+            .all(|(label, _)| *label == "Проверить Codex CLI")
+    );
+    assert!(codex.try_recv().is_err());
+    assert!(claude.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_hub_or_a_newer_adapter_is_never_a_bulk_downgrade() {
+    let dir = TempDir::new("codex-no-downgrade");
+    let (_, mut slots) = live_slots(
+        &dir,
+        Options {
+            build: Some("b".repeat(40)),
+            allowlist: [7].into_iter().collect(),
+            ..menu_options()
+        },
+    );
+    slots.registry.control_bot = Some(999);
+    for (conn, tag) in [(1, None), (2, Some("v0.2.12")), (3, Some("v0.2.14"))] {
+        slots.options.release = tag.map(str::to_owned);
+        let mut link = register_with_client(&mut slots, conn, 21, None, vec![], supported_client());
+        assert_eq!(slots.update_all(owner_chat()), menu::ANSWER_ALL_CURRENT);
+        assert!(link.try_recv().is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]

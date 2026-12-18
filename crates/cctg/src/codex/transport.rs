@@ -75,7 +75,7 @@ pub(super) fn program() -> Result<PathBuf> {
     bail!("Codex CLI not found. Install Codex or set CCTG_CODEX to its absolute path")
 }
 
-fn command(program: &Path) -> Command {
+pub(super) fn command(program: &Path) -> Command {
     let mut child = Command::new(program);
     child.kill_on_drop(true);
     for (name, _) in env::vars_os() {

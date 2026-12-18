@@ -19,7 +19,8 @@
 //! `transcript_read`, see [`Register::transcript_reads`]; `console_key`,
 //! see [`Register::console_keys`]; `console_command`, see
 //! [`Register::console_commands`]; `update` and `released`, see
-//! [`Client::self_update`]; `file_start` and the hub's `file_chunk`, see
+//! [`Client::self_update`]; `codex_update` and its result, see
+//! [`Client::codex_updates`]; `file_start` and the hub's `file_chunk`, see
 //! [`Register::files`]; `file_offer` and the agent's `file_chunk`, see
 //! [`HubMsg::Registered`]; `session_read` and `session_answer`, see
 //! [`Register::session_reads`], whose `items` ask an older agent answers
@@ -272,6 +273,10 @@ pub struct Client {
     /// Code noticing.
     #[serde(default)]
     pub self_update: bool,
+    /// Separate, non-restarting installs. A Codex adapter never speaks the
+    /// Claude shim's update/released handover, even with an older hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_updates: Option<Box<CodexVersions>>,
     /// The bridge handles /permissions itself, without typing the command.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub permission_modes: bool,
@@ -303,11 +308,47 @@ pub fn is_thread_id(id: &str) -> bool {
         })
 }
 
+/// The adapter takes the same hub release as Claude. The native CLI
+/// needs its own explicit npm check and a matching offer on this link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexUpdate {
+    Adapter { release: String, build: String },
+    CheckCli,
+    Cli { offer: u64 },
+}
+
+/// Only recognized installations advertise a running version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexVersions {
+    pub adapter: Option<String>,
+    pub cli: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallState {
+    Current,
+    Unmanaged,
+    Available(String),
+    Installed(String),
+    Changed,
+    Busy,
+    Checksum,
+    RollbackFailed,
+    #[serde(other)]
+    Failed,
+}
+
 /// The hub always takes the session, host and device from the link itself.
 /// Lifecycle, stream cursors and native runtime state belong to that link.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CodexEvent {
+    UpdateResult {
+        request_id: u64,
+        state: InstallState,
+    },
     /// The native thread consumed a userMessage. A local message has no
     /// Telegram receipt. A remote one must match a prior hub delivery.
     Input {
@@ -992,6 +1033,11 @@ pub enum HubMsg {
         content: String,
         meta: BTreeMap<String, String>,
     },
+    /// Only after Client::codex_updates. Does not end or rebind the session.
+    CodexUpdate {
+        request_id: u64,
+        action: CodexUpdate,
+    },
     /// A one-shot answer on the same Codex connection that asked. Both
     /// absent means no remote decision, never permission to proceed.
     CodexDecision {
@@ -1161,6 +1207,7 @@ impl Kinds for HubMsg {
         "permission_verdict",
         "codex_input",
         "codex_decision",
+        "codex_update",
         "transcript_read",
         "console_key",
         "console_command",
@@ -1935,6 +1982,12 @@ mod tests {
                 replay: vec![EventId::new()],
             },
             AgentMsg::Codex {
+                event: Box::new(CodexEvent::UpdateResult {
+                    request_id: 9,
+                    state: InstallState::Installed("v0.2.15".into()),
+                }),
+            },
+            AgentMsg::Codex {
                 event: Box::new(CodexEvent::Permission {
                     source_thread: None,
                     id: 8,
@@ -2143,6 +2196,13 @@ mod tests {
                 action: CodexAction::Steer,
                 content: "follow up".into(),
                 meta: BTreeMap::new(),
+            },
+            HubMsg::CodexUpdate {
+                request_id: 7,
+                action: CodexUpdate::Adapter {
+                    release: "v0.2.15".into(),
+                    build: "a".repeat(40),
+                },
             },
             HubMsg::CodexDecision {
                 id: 8,
@@ -2791,12 +2851,18 @@ mod tests {
                 version: "0.1.0".into(),
                 build: "ab".repeat(32),
                 self_update: true,
+                codex_updates: None,
                 permission_modes: true,
             }),
             sandbox: None,
         };
         let line = encode(&AgentMsg::Register(register.clone()));
         assert_eq!(decode::<AgentMsg>(&line), Ok(AgentMsg::Register(register)));
+        assert!(!String::from_utf8_lossy(&line).contains("codex_updates"));
+        let old: Client =
+            serde_json::from_str(r#"{"version":"0.1.0","build":"abc","self_update":false}"#)
+                .unwrap();
+        assert!(old.codex_updates.is_none());
         // Without a client the field stays out of the line: older hubs see
         // exactly what they saw before.
         let bare = encode(&AgentMsg::Register(Register {

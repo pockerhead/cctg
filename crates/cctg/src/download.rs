@@ -185,6 +185,38 @@ async fn download(
     exe: &Path,
 ) -> Result<Option<(Vec<u8>, String)>, Failure> {
     let base = base.trim_end_matches('/');
+    let http = release_client(base)?;
+    let asset = asset_name(tag, target);
+    let want = release_sum(&http, base, tag, &asset).await?;
+    if is_file_with(exe.to_owned(), want.clone()).await {
+        return Ok(None);
+    }
+    let binary = get(&http, &format!("{base}/{tag}/{asset}"), MAX_BINARY).await?;
+    if sha256_hex(&binary) != want {
+        return Err(Failure::Checksum);
+    }
+    Ok(Some((binary, want)))
+}
+
+/// Check that this exact asset exists before offering a Codex adapter install.
+pub(crate) async fn check_release(base: &str, tag: &str) -> Result<String, Failure> {
+    let target = target().filter(|_| is_tag(tag)).ok_or(Failure::Missing)?;
+    let base = base.trim_end_matches('/');
+    let http = release_client(base)?;
+    release_sum(&http, base, tag, &asset_name(tag, target)).await
+}
+
+async fn release_sum(
+    http: &reqwest::Client,
+    base: &str,
+    tag: &str,
+    asset: &str,
+) -> Result<String, Failure> {
+    let sums = get(http, &format!("{base}/{tag}/SHA256SUMS"), MAX_SUMS).await?;
+    expected_sum(&String::from_utf8_lossy(&sums), asset).ok_or(Failure::Missing)
+}
+
+fn release_client(base: &str) -> Result<reqwest::Client, Failure> {
     let local = local_http(base);
     if !base.starts_with("https://") && !local {
         return Err(Failure::Download);
@@ -203,19 +235,7 @@ async fn download(
     if local {
         builder = builder.no_proxy();
     }
-    let http = builder.build().map_err(|_| Failure::Download)?;
-    let asset = asset_name(tag, target);
-    let sums = get(&http, &format!("{base}/{tag}/SHA256SUMS"), MAX_SUMS).await?;
-    let sums = String::from_utf8_lossy(&sums);
-    let want = expected_sum(&sums, &asset).ok_or(Failure::Missing)?;
-    if is_file_with(exe.to_owned(), want.clone()).await {
-        return Ok(None);
-    }
-    let binary = get(&http, &format!("{base}/{tag}/{asset}"), MAX_BINARY).await?;
-    if sha256_hex(&binary) != want {
-        return Err(Failure::Checksum);
-    }
-    Ok(Some((binary, want)))
+    builder.build().map_err(|_| Failure::Download)
 }
 
 /// A redirect is followed: at most 10, and from an https base never down
@@ -237,7 +257,7 @@ fn local_http(base: &str) -> bool {
 }
 
 /// The body of `url`, at most `max` bytes. 404 is [`Failure::Missing`].
-async fn get(http: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>, Failure> {
+pub(crate) async fn get(http: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>, Failure> {
     // No reqwest error leaves here: its text carries the URL.
     let mut response = http.get(url).send().await.map_err(|_| Failure::Download)?;
     match response.status().as_u16() {
