@@ -340,6 +340,9 @@ pub enum InstallState {
     Failed,
 }
 
+/// Exact native file request label on the v1 link, including older adapters.
+pub const CODEX_FILE_TOOL: &str = "Codex · отправка файлов в тему";
+
 /// The hub always takes the session, host and device from the link itself.
 /// Lifecycle, stream cursors and native runtime state belong to that link.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

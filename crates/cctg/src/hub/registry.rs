@@ -1142,6 +1142,7 @@ impl Registry {
         if self.control_bot != next {
             self.control_bot = next;
             for person in &mut self.people {
+                person.settings.codex_files = false;
                 person.menu = None;
                 person.on_request = true;
             }
@@ -3884,6 +3885,7 @@ mod tests {
             group: Default::default(),
             rich: true,
             history: Default::default(),
+            codex_files: false,
         };
         assert!(registry.dirty, "a change of a known person too");
         registry.person_mut(boris);
@@ -3893,6 +3895,23 @@ mod tests {
         assert_eq!(loaded.people, registry.people);
         assert_eq!(loaded.person(anna).unwrap().menu, Some(41));
         assert_eq!(loaded.person(boris).unwrap().settings, Settings::default());
+    }
+
+    #[test]
+    fn codex_file_consent_survives_only_with_the_same_control_bot() {
+        let dir = TempDir::new("registry-file-consent");
+        let store = RegistryStore::open(dir.path()).unwrap();
+        let owner = PrivateChat::of_user(7);
+        let mut registry = store.load_for_bot(GroupChat::UNIT, Some(99)).unwrap();
+        registry.person_mut(owner).settings.codex_files = true;
+        store.save(&RegistryStore::encode(&registry)).unwrap();
+        for bot in [Some(99), None, Some(100)] {
+            let loaded = store.load_for_bot(GroupChat::UNIT, bot).unwrap();
+            assert_eq!(
+                loaded.person(owner).unwrap().settings.codex_files,
+                bot == Some(99)
+            );
+        }
     }
 
     /// TASK-081: the members survive `registry.json` in version 3; a file

@@ -344,6 +344,55 @@ impl Slots {
         ))
     }
 
+    // Only the native root adapter constructs this request. A permission
+    // hook, a child label or an MCP preview cannot use the owner's grant.
+    fn codex_file_consent(&self, conn: u64, session: &str, request: &CodexEvent) -> bool {
+        let CodexEvent::Permission {
+            source_thread: Some(source),
+            tool,
+            description,
+            preview,
+            ..
+        } = request
+        else {
+            return false;
+        };
+        if tool != crate::wire::CODEX_FILE_TOOL
+            || !description.is_empty()
+            || codex_thread(session) != Some(source.as_str())
+            || !self.registry.groups_only()
+            || !self.conns.get(&conn).is_some_and(|link| link.files)
+        {
+            return false;
+        }
+        let Some(slot) = self.current_slot(session) else {
+            return false;
+        };
+        let Some(owner) = self.permission_owner(conn) else {
+            return false;
+        };
+        if !self.options.allowlist.is_owner(owner.expose())
+            || !self.panel_owner(slot, owner)
+            || !self
+                .registry
+                .person(owner)
+                .is_some_and(|p| p.settings.codex_files)
+            || self.registry.place(slot).is_none()
+        {
+            return false;
+        }
+        // v1 carries the arguments as a JSON preview. The adapter still
+        // checks the actual file against its workspace before reading it.
+        let Ok(args) = serde_json::from_str::<serde_json::Value>(preview) else {
+            return false;
+        };
+        args.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "path" | "paths" | "caption"))
+        }) && crate::channel::FileCall::parse(&serde_json::Value::Null, Some(&args)).is_ok()
+    }
+
     pub(super) fn codex_event(&mut self, conn: u64, session: &str, event: CodexEvent) {
         let Some(entry) = self.registry.sessions.get(session) else {
             return;
@@ -370,6 +419,7 @@ impl Slots {
                 return;
             }
         }
+        let file_consent = self.codex_file_consent(conn, session, &event);
         match event {
             CodexEvent::UpdateResult { request_id, state } => {
                 self.version_answer(conn, request_id, state)
@@ -431,7 +481,11 @@ impl Slots {
                 };
                 let tx = link.to_agent.clone();
                 let (answer, rx) = tokio::sync::oneshot::channel();
-                self.on_permission_ask_at(PermissionAsk { post, answer }, origin);
+                if file_consent {
+                    let _ = answer.send(Some(Behavior::Allow));
+                } else {
+                    self.on_permission_ask_at(PermissionAsk { post, answer }, origin);
+                }
                 self.codex.asks.insert(
                     (conn, id),
                     tokio::spawn(async move {

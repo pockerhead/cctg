@@ -457,6 +457,20 @@ impl Slots {
         if self.panel_pending(chat) {
             return "Панель обновляется. Повторите после обновления.".to_owned();
         }
+        if matches!(
+            raw.as_str(),
+            menu::ALLOW_CODEX_FILES | menu::ASK_CODEX_FILES
+        ) {
+            if !self.registry.groups_only()
+                || !self.options.allowlist.is_owner(chat.expose())
+                || self.removed.contains(&chat)
+            {
+                return stale;
+            }
+            self.registry.person_mut(chat).settings.codex_files = raw == menu::ALLOW_CODEX_FILES;
+            self.edit_menu(chat, message, Page::Hub);
+            return menu::ANSWER_SAVED.to_owned();
+        }
         let valid = |id| binding.is_some() && binding == self.panel_binding(chat, id);
         if let Some((slot, token, action)) = codex_updates::parse(&raw) {
             if !valid(slot.0 as u32) {

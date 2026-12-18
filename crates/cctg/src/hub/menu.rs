@@ -57,6 +57,10 @@ pub const ZONE_MAX: i16 = 840;
 const FRACTION_ZONES: [i16; 12] = [-570, -210, 210, 270, 330, 345, 390, 525, 570, 630, 765, 825];
 const PREFIX: &str = "menu:";
 
+// Only the private control panel resolves these keys, never a raw menu callback.
+pub(super) const ALLOW_CODEX_FILES: &str = "codex-files:allow";
+pub(super) const ASK_CODEX_FILES: &str = "codex-files:ask";
+
 pub const ANSWER_SAVED: &str = "Сохранено";
 pub const ANSWER_UNCHANGED: &str = "Без изменений";
 pub const ANSWER_ZONE_FIRST: &str = "Сначала укажите часовой пояс";
@@ -187,6 +191,9 @@ pub struct Settings {
     /// default.
     #[serde(skip_serializing_if = "HistoryLimit::is_default")]
     pub history: HistoryLimit,
+    /// Standing consent for this owner's native Codex uploads.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub codex_files: bool,
 }
 
 impl Settings {
@@ -243,6 +250,7 @@ impl Default for Settings {
             group: Display::default(),
             rich: true,
             history: HistoryLimit::default(),
+            codex_files: false,
         }
     }
 }
@@ -1291,7 +1299,19 @@ pub(super) fn render_mode(
     let text = match (page, people, owner_page) {
         (Page::People, Some(view), _) => render_people(view, &mut rows),
         (Page::Devices, _, Some(OwnerPage::Devices(view))) => render_devices(view, &mut rows),
-        (Page::Hub, _, Some(OwnerPage::Hub(view))) => render_hub(view, &mut rows),
+        (Page::Hub, _, Some(OwnerPage::Hub(view))) => {
+            let mut text = render_hub(view, &mut rows);
+            if panel {
+                text.push_str("\n\nФайлы Codex\nРазрешение действует во всех ваших сессиях Codex. Файлы из рабочей папки видны участникам групп, в которых опубликована сессия.");
+                let (label, key) = if settings.codex_files {
+                    ("Снова спрашивать о файлах Codex", ASK_CODEX_FILES)
+                } else {
+                    ("Разрешить файлы Codex без запроса", ALLOW_CODEX_FILES)
+                };
+                rows.push(vec![json!({"text": label, "callback_data": key})]);
+            }
+            text
+        }
         (Page::Display, ..) => render_display(settings, &mut rows),
         (Page::GroupDisplay, ..) => render_group_display(settings, &mut rows, panel),
         (Page::Sound, ..) => render_sound(settings, &mut rows),
@@ -2686,6 +2706,7 @@ mod tests {
             group: Display::default(),
             rich: true,
             history: HistoryLimit::Long,
+            codex_files: false,
         })
         .unwrap();
         assert_eq!(

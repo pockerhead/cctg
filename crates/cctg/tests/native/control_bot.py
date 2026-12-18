@@ -133,6 +133,68 @@ def check(lab, panel, pending=False):
     print("PASS one private panel, no session mirrors, explicit forum and no old turn", flush=True)
 
 
+def check_files(lab, panel):
+    work = lab.api
+    ui = lab.terminals[-1]
+    (lab.work / "report.txt").write_text("first-payload")
+    (lab.work / "second.txt").write_text("second-payload")
+    (lab.base / "outside.txt").write_text("must-not-leave")
+
+    def answered(start):
+        lab.wait(lambda: any(
+            "after-tool" in (d.get("text") or d.get("rich_message", {}).get("markdown", ""))
+            for method, d, _ in work.ops[start:] if method in ("sendMessage", "sendRichMessage")
+        ), "tool response")
+
+    def screen(label, start=0):
+        return lab.wait(lambda: next((
+            op for op in reversed(panel.ops[start:])
+            if any(label in button["text"] for row in op[1].get("reply_markup", {}).get("inline_keyboard", [])
+                   for button in row)
+        ), None), label, 25)
+
+    def toggle(op, label, expected):
+        start = len(panel.ops)
+        panel.press_named(op, label)
+        return screen(expected, start)
+
+    allow = "Разрешить файлы Codex без запроса"
+    ask = "Снова спрашивать о файлах Codex"
+    sessions = toggle(screen("Убрать из local"), "К сессиям", "Hub")
+    initial = toggle(sessions, "Hub", allow)
+    buttons = [b for row in initial[1]["reply_markup"]["inline_keyboard"] for b in row]
+    index = next(i for i, button in enumerate(buttons) if allow in button["text"])
+    panel.press(initial, index, sender=OWNER + 1)
+    start = len(work.ops)
+    ui.enter("fixture-upload")
+    prompt = lab.shown("Запрос разрешения", start)
+    assert not work.media
+    work.press(prompt, 1)
+    answered(start)
+    assert not work.media
+
+    enabled = toggle(initial, allow, ask)
+    for case in ("upload", "album", "outside"):
+        start = len(work.ops)
+        ui.enter("fixture-" + case)
+        answered(start)
+        assert not work.find("Запрос разрешения", start)
+        assert len(work.media) == (1 if case == "upload" else 2)
+    assert b"first-payload" in work.media[0]
+    assert all(v in work.media[1] for v in (b"first-payload", b"second-payload"))
+    assert not any(b"must-not-leave" in payload for payload in work.media)
+
+    toggle(enabled, ask, allow)
+    panel.press_named(initial, allow)  # stale keyboard
+    start = len(work.ops)
+    ui.enter("fixture-upload")
+    prompt = lab.shown("Запрос разрешения", start)
+    assert len(work.media) == 2
+    work.press(prompt, 1)
+    answered(start)
+    print("PASS owner opt-in, document, album, outside, revocation and stale button", flush=True)
+
+
 def check_claude(lab, panel, program):
     work = lab.api
     work.server.desk = panel
@@ -162,6 +224,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cctg", required=True)
     parser.add_argument("--pending", action="store_true", help="reconnect with a terminal-only approval")
+    parser.add_argument("--files", action="store_true", help="exercise the owner file permission")
     parser.add_argument("--codex", default="codex.exe" if WINDOWS else "codex")
     parser.add_argument("--claude", help="exercise Claude local approvals instead of Codex")
     args = parser.parse_args()
@@ -173,6 +236,8 @@ def main():
                 check_claude(lab, panel, args.claude)
             else:
                 check(lab, panel, args.pending)
+                if args.files:
+                    check_files(lab, panel)
 
 
 if __name__ == "__main__":

@@ -514,6 +514,89 @@ async fn permission_selector_rejects_foreign_repeated_and_rebound_presses() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn codex_file_consent_is_only_for_new_root_uploads_of_the_owner() {
+    let dir = TempDir::new("codex-file-consent");
+    let (_, mut slots) = live_slots(
+        &dir,
+        Options {
+            allowlist: [7, 8].into_iter().collect(),
+            ..menu_options()
+        },
+    );
+    slots.registry.control_bot = Some(999);
+    let mut link = register(&mut slots, 1, 21, None);
+    let slot = SlotId(0);
+    let group = slots.registry.default_group;
+    assert!(matches!(
+        slots.share_slot(slot, group, Some("user")),
+        ShareOutcome::Shared
+    ));
+    slots
+        .registry
+        .topic_created(slot, Chat::Group(group), 100, "test", None);
+    slots.panel_turn(NATIVE, Some("public"));
+    assert!(!slots.local_only(NATIVE));
+    let owner = owner_chat();
+    assert!(slots.panel_owner(slot, owner));
+    let root = crate::wire::codex_thread(NATIVE);
+    let file = "Codex · отправка файлов в тему";
+    let args = r#"{"path":"report.txt","caption":"test"}"#;
+    let ask = |id, source: Option<&str>, tool: &str, preview: &str| CodexEvent::Permission {
+        id,
+        source_thread: source.map(str::to_owned),
+        tool: tool.into(),
+        description: String::new(),
+        preview: preview.into(),
+    };
+    let grant = || serde_json::from_str(r#"{"codex_files":true}"#).unwrap();
+    slots.registry.person_mut(PrivateChat::of_user(8)).settings = grant();
+    slots.codex_event(1, NATIVE, ask(1, root, file, args));
+    assert_eq!(slots.hook_asks.len(), 1);
+    slots.registry.person_mut(owner).settings = grant();
+    slots.codex_event(1, NATIVE, ask(1, root, file, args));
+    slots.codex_event(1, NATIVE, ask(2, root, file, args));
+    tokio::task::yield_now().await;
+    assert_eq!(slots.hook_asks.len(), 1, "only the original prompt remains");
+    assert!(matches!(
+        link.try_recv(),
+        Ok(HubMsg::CodexDecision {
+            id: 2,
+            behavior: Some(Behavior::Allow),
+            answers: None
+        })
+    ));
+
+    let child = "bbbbbbbb-0000-4000-8000-000000000022";
+    slots
+        .registry
+        .sessions
+        .get_mut(NATIVE)
+        .unwrap()
+        .codex_children
+        .insert(child.into(), None);
+    for event in [
+        ask(3, root, "Codex · команда", args),
+        ask(4, root, "Codex · MCP", args),
+        ask(5, Some(child), file, args),
+        ask(6, None, file, args),
+        ask(7, root, file, r#"{"command":"echo 1"}"#),
+        ask(8, root, file, r#"{"path":"a","command":"echo 1"}"#),
+    ] {
+        slots.codex_event(1, NATIVE, event);
+    }
+    slots
+        .registry
+        .sessions
+        .get_mut(NATIVE)
+        .unwrap()
+        .panel_device = Some("revoked".into());
+    slots.codex_event(1, NATIVE, ask(9, root, file, args));
+    tokio::task::yield_now().await;
+    assert!(link.try_recv().is_err());
+    assert_eq!(slots.hook_asks.len(), 8);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_child_uses_the_spawning_input_and_only_while_active() {
     let dir = TempDir::new("codex-child-source");
     let (_, mut slots) = live_slots(&dir, options());

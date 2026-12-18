@@ -194,11 +194,7 @@ impl Pending {
             "item/tool/call" if file_tools::ours(p) => {
                 let call = FileCall::parse(server_id, Some(&p["arguments"])).ok()?;
                 let preview = serde_json::to_string(&p["arguments"]).ok()?;
-                approve(
-                    "Codex · отправка файлов в тему",
-                    preview,
-                    Action::Send(call),
-                )?
+                approve(wire::CODEX_FILE_TOOL, preview, Action::Send(call))?
             }
             _ => return None,
         };
