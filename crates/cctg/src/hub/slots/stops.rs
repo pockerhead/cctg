@@ -142,6 +142,13 @@ impl Slots {
     }
 
     pub(super) fn accept_input(&mut self, input: HookInput) {
+        if !self.matches_slot_device(
+            &input.post.session_id,
+            &input.post.host,
+            input.post.enrolled.as_deref(),
+        ) {
+            return;
+        }
         self.offer_stop(input, false);
     }
 
@@ -164,6 +171,26 @@ impl Slots {
             return;
         };
         let session = &post.session_id;
+        if self.registry.groups_only()
+            && (self.local_only(session)
+                || destinations.as_ref().is_some_and(Vec::is_empty)
+                || self.local_stop(&post))
+        {
+            // Terminal-only turns are complete here. Refusing them would
+            // spool their answer for an unrelated future audience.
+            if let HookEvent::Stop {
+                last_assistant_message,
+                ..
+            } = &mut post.event
+            {
+                *last_assistant_message = None;
+            }
+            if current {
+                self.on_hook(&post);
+            }
+            ack.complete(true);
+            return;
+        }
         let Some(binding) = self.stop_binding(session) else {
             // Unknown/ended sessions have no turn publication. A nested run
             // still updates its parent's existing block, never its own topic.
@@ -180,7 +207,7 @@ impl Slots {
                 && let Some(view) = self.registry.slot(binding.slot).and_then(|slot| {
                     slot.views
                         .iter()
-                        .find(|view| self.registry.usable(view.chat))
+                        .find(|view| self.registry.usable_view(view))
                 })
             {
                 stops.topics.push((

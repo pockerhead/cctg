@@ -141,7 +141,7 @@ class Lab:
         assert "Codex" in self.api.topics[0]["name"]
         return ui
 
-    def claude(self, program, shell):
+    def claude(self, program, shell, *, wait_for_topics=True):
         self.api.shell = shell
         config = self.base / "claude"
         config.mkdir()
@@ -183,8 +183,10 @@ class Lab:
             args.extend(["--allowedTools", tools])
         args.extend(["--", "fixture-claude"])
         self.terminals.append(Terminal(args, self.work, env))
-        self.wait(lambda: len(self.api.topics) == 2, "separate Claude topic", 40)
-        assert "Codex" not in self.api.topics[1]["name"]
+        if wait_for_topics:
+            self.wait(lambda: len(self.api.topics) == 2, "separate Claude topic", 40)
+            assert "Codex" not in self.api.topics[1]["name"]
+        return self.terminals[-1]
 
     @contextlib.contextmanager
     def child(self, argv, cwd, env):

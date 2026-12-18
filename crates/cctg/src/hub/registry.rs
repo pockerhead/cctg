@@ -579,6 +579,19 @@ pub struct SessionEntry {
     /// permission alerts. Keep its exact view across a hub restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) alert_reply: Option<(Place, i64)>,
+    /// A newly linked group starts at the next input. In particular reconnect
+    /// must never replay a pending local approval into a newly linked topic.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) wait_for_public_turn: bool,
+    /// Generated names can contain words of an earlier local-only prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) private_prefix: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) panel_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) local_requests: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) local_turns: Vec<String>,
     #[serde(default)]
     pub claude_pid: Option<u32>,
     #[serde(default)]
@@ -894,6 +907,10 @@ pub struct Registry {
     /// Views in private chats count: the bot has topics there (TASK-063).
     #[serde(skip)]
     pub private: bool,
+    /// Scopes menu message IDs to their bot. Private slot views keep ownership
+    /// and historical bindings, but are never delivery destinations in this mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) control_bot: Option<u64>,
     /// Private chats the bot cannot write to now (403: the user never
     /// pressed Start, or blocked the bot); their views wait (TASK-063).
     #[serde(skip)]
@@ -1022,6 +1039,7 @@ impl Default for Registry {
             recent_starts: BTreeMap::new(),
             dirty: false,
             private: false,
+            control_bot: None,
             closed: HashSet::new(),
             twins: Vec::new(),
             unshared: Vec::new(),
@@ -1116,12 +1134,34 @@ impl Registry {
         self.slots.get_mut(id.0)
     }
 
+    pub(super) fn groups_only(&self) -> bool {
+        self.control_bot.is_some()
+    }
+
+    fn set_control_bot(&mut self, next: Option<u64>) {
+        if self.control_bot != next {
+            self.control_bot = next;
+            for person in &mut self.people {
+                person.menu = None;
+                person.on_request = true;
+            }
+            self.dirty = true;
+        }
+    }
+
     /// The slot of topic `place`; General (no topic) is no slot's.
     pub fn slot_by_topic(&self, place: Place) -> Option<SlotId> {
         place.thread?;
+        if self.groups_only() && place.chat.is_private() {
+            return None;
+        }
         self.slots
             .iter()
-            .position(|slot| slot.views.iter().any(|view| view.place() == Some(place)))
+            .position(|slot| {
+                slot.views.iter().any(|view| {
+                    (!self.groups_only() || !view.fallback) && view.place() == Some(place)
+                })
+            })
             .map(SlotId)
     }
 
@@ -1133,7 +1173,9 @@ impl Registry {
             Chat::Group(group) => self
                 .group(group)
                 .map_or(group == self.default_group, |known| !known.left),
-            Chat::Private(private) => self.private && !self.closed.contains(&private),
+            Chat::Private(private) => {
+                self.private && !self.groups_only() && !self.closed.contains(&private)
+            }
         }
     }
 
@@ -1254,7 +1296,7 @@ impl Registry {
     /// mirrors it). `None` while no usable view has its topic yet.
     pub fn primary_view(&self, id: SlotId) -> Option<&View> {
         let views = &self.slot(id)?.views;
-        let ready = |view: &&View| view.topic_id.is_some() && self.usable(view.chat);
+        let ready = |view: &&View| view.topic_id.is_some() && self.usable_view(view);
         views
             .iter()
             .filter(ready)
@@ -1305,10 +1347,16 @@ impl Registry {
         self.slot(id)
             .into_iter()
             .flat_map(|slot| &slot.views)
-            .filter(|view| self.usable(view.chat))
+            .filter(|view| self.usable_view(view))
             .filter_map(View::place)
             .filter(|place| *place != primary)
             .collect()
+    }
+
+    /// Old automatic fallback topics stay in the registry. Only an explicit
+    /// selection can grant a group access when management is separate.
+    pub(super) fn usable_view(&self, view: &View) -> bool {
+        self.usable(view.chat) && (!self.groups_only() || !view.fallback)
     }
 
     /// A slot just made shows in `chat` alone (TASK-063: its owner's private
@@ -1483,6 +1531,21 @@ impl Registry {
         )
     }
 
+    fn publication_title(&self, id: SlotId) -> String {
+        let slot = &self.slots[id.0];
+        if let Some(session) = slot.current_session.as_deref()
+            && self.sessions.get(session).is_some_and(|s| s.private_prefix)
+        {
+            return topic_title(
+                &slot.host,
+                &slot.folder_name,
+                slot.ordinal,
+                Some(short(session)),
+            );
+        }
+        self.desired_title(id)
+    }
+
     /// The slot for a top-level session, in this order: the slot it holds
     /// or held, if it is still its own or free, wherever its cwd is now
     /// (TASK-093); on `/clear` (`clear_pid`), the slot of the previous
@@ -1507,7 +1570,8 @@ impl Registry {
             .and_then(|entry| entry.slot)
             .filter(|id| self.slots.get(id.0).is_some_and(|slot| slot.host == host));
         if let Some(own) = own
-            && (self.slots[own.0].current_session.as_deref() == Some(session) || self.is_free(own))
+            && (self.slots[own.0].current_session.as_deref() == Some(session)
+                || (!self.groups_only() && self.is_free(own)))
         {
             return own;
         }
@@ -1531,7 +1595,8 @@ impl Registry {
             None => (folder_key(cwd), folder_name(cwd)),
         };
         let same_folder = |slot: &Slot| slot.host == host && slot.folder_key == key;
-        if let Some(id) = clear_slot
+        if !self.groups_only()
+            && let Some(id) = clear_slot
             && self.slots.get(id.0).is_some_and(|slot| slot.host == host)
             && self.is_free(id)
         {
@@ -1550,7 +1615,9 @@ impl Registry {
                 entry.ended = true;
                 entry.waiting = false;
             }
-            return id;
+            if !self.groups_only() {
+                return id;
+            }
         }
         let mut ordinals: Vec<(u32, SlotId)> = self
             .slots
@@ -1560,7 +1627,22 @@ impl Registry {
             .map(|(index, slot)| (slot.ordinal, SlotId(index)))
             .collect();
         ordinals.sort();
-        if let Some(&(_, id)) = ordinals.iter().find(|(_, id)| self.is_free(*id)) {
+        // A group grant is for a particular conversation. A fresh UUID,
+        // including /clear, cannot inherit the last occupant's audience.
+        if let Some(&(_, id)) = ordinals.iter().find(|(_, id)| {
+            let slot = &self.slots[id.0];
+            self.is_free(*id)
+                && (!self.groups_only()
+                    || slot.archived
+                    || (slot.buffer.is_idle()
+                        && matches!(slot.views.as_slice(), [view]
+                            if view.chat.is_private() && view.topic_id.is_none() && !view.busy)
+                        && slot
+                            .current_session
+                            .as_ref()
+                            .and_then(|s| self.sessions.get(s))
+                            .is_some_and(|s| s.panel_device.as_deref() == enrolled)))
+        }) {
             return id;
         }
         let ordinal = ordinals.last().map_or(1, |(ordinal, _)| ordinal + 1);
@@ -1628,6 +1710,9 @@ impl Registry {
         session: &str,
         missing_in_grace: impl Fn(&str, &SessionEntry) -> bool,
     ) -> Option<(SlotId, SlotId)> {
+        if self.groups_only() {
+            return None;
+        }
         let entry = self.sessions.get(session)?;
         let from = entry
             .slot
@@ -1881,6 +1966,8 @@ impl Registry {
         let new_file =
             matches!(source, Some("startup" | "clear")) && !self.sessions.contains_key(session);
         let seen = self.touch();
+        let groups_only = self.groups_only();
+        let hide_nested = groups_only && slot.is_some_and(|id| self.local_slot(id));
         let entry = self
             .sessions
             .entry(session.to_owned())
@@ -1895,6 +1982,11 @@ impl Registry {
                 codex_recovery: None,
                 codex_children: BTreeMap::new(),
                 alert_reply: None,
+                wait_for_public_turn: false,
+                private_prefix: false,
+                panel_device: None,
+                local_requests: Vec::new(),
+                local_turns: Vec::new(),
                 claude_pid: None,
                 title: None,
                 ended: false,
@@ -1920,6 +2012,9 @@ impl Registry {
         }
         entry.kind = kind.clone();
         entry.slot = slot;
+        if groups_only && post.enrolled.is_some() {
+            entry.panel_device.clone_from(&post.enrolled);
+        }
         entry.ended = false;
         entry.deferred_slot_heal = deferred_slot_heal;
         entry.waiting = false;
@@ -1941,6 +2036,7 @@ impl Registry {
         }
         if let SessionKind::Nested { parent: Some(_) } = &kind
             && slot.is_some()
+            && !hide_nested
         {
             // One block per nested run, however often it starts.
             match &mut entry.block {
@@ -2335,11 +2431,45 @@ impl Registry {
         }
     }
 
+    pub(super) fn local_slot(&self, slot: SlotId) -> bool {
+        self.groups_only()
+            && (self.place(slot).is_none()
+                || self
+                    .slot(slot)
+                    .and_then(|s| s.current_session.as_ref())
+                    .and_then(|id| self.sessions.get(id))
+                    .is_none_or(|s| s.wait_for_public_turn))
+    }
+
+    /// Invalidate private blocks as well as late body reads for those blocks.
+    pub(super) fn detach_blocks(&mut self, slot: SlotId) {
+        for agent in self.subagents.values_mut().filter(|a| a.slot == Some(slot)) {
+            agent.slot = None;
+            agent.block.pending = None;
+            agent.block.running = false;
+        }
+        for entry in self
+            .sessions
+            .values_mut()
+            .filter(|s| s.slot == Some(slot) && matches!(s.kind, SessionKind::Nested { .. }))
+        {
+            entry.block = None;
+        }
+        self.dirty = true;
+    }
+
     /// Records a subagent matched to an `Agent` call of `parent`, with a
     /// running block. `false`: it has a block already (a repeated hook, a
     /// restart), or the parent is not a top-level session with a slot.
     pub fn confirm_subagent(&mut self, agent_id: &str, parent: &str, header: String) -> bool {
-        if self.subagents.contains_key(agent_id) {
+        if self.subagents.contains_key(agent_id)
+            || self.groups_only()
+                && self
+                    .sessions
+                    .get(parent)
+                    .and_then(|e| e.slot)
+                    .is_none_or(|slot| self.local_slot(slot))
+        {
             return false;
         }
         let Some(slot) = self
@@ -2481,7 +2611,17 @@ impl Registry {
             if jobs.len() >= limit {
                 break;
             }
-            let topic = self.block_slot(&key).and_then(|slot| self.place(slot));
+            let slot = self.block_slot(&key);
+            if self.groups_only()
+                && (slot.is_none_or(|id| self.local_slot(id))
+                    || self
+                        .block(&key)
+                        .and_then(|b| b.place)
+                        .is_some_and(|p| self.slot_by_topic(p) != slot))
+            {
+                continue;
+            }
+            let topic = slot.and_then(|slot| self.place(slot));
             let Some(block) = self.block_mut(&key) else {
                 continue;
             };
@@ -2783,14 +2923,14 @@ impl Registry {
                 continue;
             }
             let id = SlotId(index);
-            let name = self.desired_title(id);
+            let name = self.publication_title(id);
             let icon = icons.for_state(self.state(id)).map(str::to_owned);
             let wanted = (name.clone(), icon.clone());
             // A closed private chat waits (TASK-063).
             let usable: Vec<bool> = self.slots[index]
                 .views
                 .iter()
-                .map(|view| self.usable(view.chat))
+                .map(|view| self.usable_view(view))
                 .collect();
             let unoccupied = self.slots[index].current_session.is_none()
                 && self.slots[index].buffer.messages.is_empty();
@@ -2947,7 +3087,7 @@ impl Registry {
     /// changes nothing.
     pub fn topic_failed(&mut self, id: SlotId, chat: Chat, thread: Option<i64>, icons: &Icons) {
         let wanted = (
-            self.desired_title(id),
+            self.publication_title(id),
             icons.for_state(self.state(id)).map(str::to_owned),
         );
         if let Some(view) = self.slots[id.0]
@@ -3169,10 +3309,19 @@ impl RegistryStore {
     /// (docs/remote-hub.md). `default` is the registry's default group; its
     /// record is made when missing.
     pub fn load(&self, default: GroupChat) -> Result<Registry, LoadError> {
+        self.load_for_bot(default, None)
+    }
+
+    pub(super) fn load_for_bot(
+        &self,
+        default: GroupChat,
+        control_bot: Option<u64>,
+    ) -> Result<Registry, LoadError> {
         let bytes = match std::fs::read(self.dir.join(FILE_NAME)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let mut registry = Registry::default();
+                registry.set_control_bot(control_bot);
                 registry.adopt_default_group(default);
                 return Ok(registry);
             }
@@ -3247,6 +3396,7 @@ impl RegistryStore {
                 .map_err(|error| LoadError::KeepV2(error.kind()))?,
             None => {}
         }
+        registry.set_control_bot(control_bot);
         let released = registry.heal_split_sessions();
         if released > 0 {
             tracing::info!(

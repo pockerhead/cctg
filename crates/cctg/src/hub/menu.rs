@@ -1203,6 +1203,20 @@ pub fn render(
     owner_page: Option<&OwnerPage>,
     unix_secs: i64,
 ) -> (String, Value) {
+    render_mode(
+        page, settings, sessions, people, owner_page, unix_secs, false,
+    )
+}
+
+pub(super) fn render_mode(
+    page: &Page,
+    settings: &Settings,
+    sessions: Option<&SessionsView>,
+    people: Option<&PeopleView>,
+    owner_page: Option<&OwnerPage>,
+    unix_secs: i64,
+    panel: bool,
+) -> (String, Value) {
     let owner_page = owner_page.filter(|_| people.is_some());
     let page = match (page, people, owner_page) {
         (Page::People, None, _)
@@ -1235,6 +1249,14 @@ pub fn render(
             MenuPress::Sound,
         ),
     ]];
+    if panel {
+        rows[0].truncate(1);
+        rows[0].push(tab(
+            "Вид в группах",
+            matches!(page, Page::GroupDisplay),
+            MenuPress::GroupDisplay,
+        ));
+    }
     // The owner's tabs, a row of their own (TASK-074).
     if people.is_some() {
         rows.push(vec![
@@ -1252,11 +1274,11 @@ pub fn render(
         (Page::Devices, _, Some(OwnerPage::Devices(view))) => render_devices(view, &mut rows),
         (Page::Hub, _, Some(OwnerPage::Hub(view))) => render_hub(view, &mut rows),
         (Page::Display, ..) => render_display(settings, &mut rows),
-        (Page::GroupDisplay, ..) => render_group_display(settings, &mut rows),
+        (Page::GroupDisplay, ..) => render_group_display(settings, &mut rows, panel),
         (Page::Sound, ..) => render_sound(settings, &mut rows),
         (Page::Zone { fractions }, ..) => render_zone(*fractions, unix_secs, &mut rows),
         (Page::Sessions(_) | Page::People | Page::Devices | Page::Hub, ..) => {
-            render_sessions(sessions, &mut rows)
+            render_sessions(sessions, &mut rows, panel)
         }
     };
     (
@@ -1265,7 +1287,11 @@ pub fn render(
     )
 }
 
-fn render_sessions(sessions: Option<&SessionsView>, rows: &mut Vec<Vec<Value>>) -> String {
+fn render_sessions(
+    sessions: Option<&SessionsView>,
+    rows: &mut Vec<Vec<Value>>,
+    panel: bool,
+) -> String {
     let empty = SessionsView {
         rows: Vec::new(),
         page: 0,
@@ -1274,8 +1300,13 @@ fn render_sessions(sessions: Option<&SessionsView>, rows: &mut Vec<Vec<Value>>) 
     };
     let view = sessions.unwrap_or(&empty);
     let page = page_number(view.page);
+    let help = if panel {
+        "Выберите группы для каждой сессии. Пока группа не выбрана, разрешения остаются в терминале."
+    } else {
+        "Сессии ваших устройств приходят сюда, каждая в своей теме; пишите в тему сессии."
+    };
     let mut text = format!(
-        "Сессии (стр. {}/{})\nСессии ваших устройств приходят сюда, каждая в своей теме; пишите в тему сессии.\n",
+        "Сессии (стр. {}/{})\n{help}\n",
         view.page + 1,
         view.pages.max(1)
     );
@@ -1289,6 +1320,7 @@ fn render_sessions(sessions: Option<&SessionsView>, rows: &mut Vec<Vec<Value>>) 
             (Some(true), Some(true)) => format!("{}, по упоминанию", groups_text(row)),
             (Some(true), Some(false)) => format!("{}, все сообщения", groups_text(row)),
             (Some(true), None) => groups_text(row),
+            (Some(false), _) if panel => ", без группы".to_owned(),
             _ => String::new(),
         };
         let sandbox = match row.sandbox {
@@ -1313,8 +1345,14 @@ fn render_sessions(sessions: Option<&SessionsView>, rows: &mut Vec<Vec<Value>>) 
             page,
             slot: row.slot,
         };
-        let mut buttons = vec![button(format!("↗ {n}"), press(SlotAction::Open))];
+        let mut buttons = Vec::new();
+        if !panel {
+            buttons.push(button(format!("↗ {n}"), press(SlotAction::Open)));
+        }
         match (row.shared, row.share_confirm) {
+            (Some(_), _) if panel => {
+                buttons.push(button(format!("Группы {n}"), press(SlotAction::Groups)));
+            }
             (Some(_), _) if row.pick => {
                 buttons.push(button(format!("👥 {n}…"), press(SlotAction::Groups)));
             }
@@ -1356,7 +1394,9 @@ fn render_sessions(sessions: Option<&SessionsView>, rows: &mut Vec<Vec<Value>>) 
             }
             Some(RowSandbox::Inherited { .. }) | None => {}
         }
-        rows.push(buttons);
+        if !buttons.is_empty() {
+            rows.push(buttons);
+        }
     }
     let mut paging = Vec::new();
     if view.page > 0 {
@@ -1400,13 +1440,16 @@ type DisplayPresses = (
 fn display_rows(
     display: &Display,
     group: bool,
+    panel: bool,
     (detail_press, thinking_press, turn_press, rich_press): DisplayPresses,
     rows: &mut Vec<Vec<Value>>,
 ) {
-    rows.push(vec![
-        button(radio("👤 Личка", !group), MenuPress::Display),
-        button(radio("👥 Группа", group), MenuPress::GroupDisplay),
-    ]);
+    if !panel {
+        rows.push(vec![
+            button(radio("👤 Личка", !group), MenuPress::Display),
+            button(radio("👥 Группа", group), MenuPress::GroupDisplay),
+        ]);
+    }
     let detail = |label: &str, detail: Detail| {
         button(radio(label, display.detail == detail), detail_press(detail))
     };
@@ -1450,6 +1493,7 @@ fn render_display(settings: &Settings, rows: &mut Vec<Vec<Value>>) -> String {
     display_rows(
         &settings.display(),
         false,
+        false,
         (
             MenuPress::Detail,
             MenuPress::Thinking,
@@ -1464,10 +1508,11 @@ fn render_display(settings: &Settings, rows: &mut Vec<Vec<Value>>) -> String {
     )
 }
 
-fn render_group_display(settings: &Settings, rows: &mut Vec<Vec<Value>>) -> String {
+fn render_group_display(settings: &Settings, rows: &mut Vec<Vec<Value>>, panel: bool) -> String {
     display_rows(
         &settings.group,
         true,
+        panel,
         (
             MenuPress::GroupDetail,
             MenuPress::GroupThinking,

@@ -281,14 +281,23 @@ impl Asks {
 /// there, in its topic, and without a prefix.
 pub fn resolve(registry: &Registry, place: Place, prefix: Option<&str>) -> Result<String, String> {
     if let Chat::Group(group) = place.chat
-        && group != registry.default_group
+        && (group != registry.default_group || registry.groups_only())
     {
-        return registry
+        let session = registry
             .slot_by_topic(place)
             .filter(|slot| prefix.is_none() && registry.shared(*slot, place.chat))
             .and_then(|slot| registry.slot(slot))
             .and_then(|slot| slot.current_session.clone())
-            .ok_or_else(|| OTHER_GROUP_NOTICE.to_owned());
+            .ok_or_else(|| OTHER_GROUP_NOTICE.to_owned())?;
+        if registry
+            .sessions
+            .get(&session)
+            .is_some_and(|s| s.private_prefix)
+        {
+            // The renderer takes a prompt count, not a lower history bound.
+            return Err("В этой сессии есть закрытая история до подключения группы. Полный диалог доступен в терминале.".to_owned());
+        }
+        return Ok(session);
     }
     if let Some(prefix) = prefix {
         let mut found: Vec<_> = registry

@@ -161,6 +161,7 @@ const SECRET_VARS: &[&str] = &[
     "CCTG_HUB_SECRET",
     "CCTG_JOIN_CODE",
     "CCTG_BOT_TOKEN",
+    "CCTG_CONTROL_BOT_TOKEN",
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "SSH_AUTH_SOCK",
@@ -855,6 +856,7 @@ mod tests {
         let secrets = sandbox["credentials"]["envVars"].as_array().unwrap();
         assert_eq!(secrets.len(), SECRET_VARS.len());
         assert!(secrets.contains(&json!({ "name": "CCTG_HUB_SECRET", "mode": "deny" })));
+        assert!(secrets.contains(&json!({ "name": "CCTG_CONTROL_BOT_TOKEN", "mode": "deny" })));
         let permissions = &profile["permissions"];
         assert_eq!(permissions["blockReadsOutsideWorkingDirectories"], true);
         assert_eq!(permissions["disableBypassPermissionsMode"], "disable");

@@ -183,6 +183,7 @@ impl Slots {
             entry.codex_recovery = recovery.filter(|old| entry.slot == Some(old.slot));
             if !same_instance {
                 entry.codex_audience = None;
+                entry.local_requests.clear();
             }
             entry.codex_children.clear();
             entry.alert_reply = None;
@@ -229,10 +230,12 @@ impl Slots {
         let Some(slot) = self.current_slot(session) else {
             return;
         };
-        let Some(place) = self.registry.place(slot) else {
+        let primary = self.registry.place(slot);
+        if primary.is_none() && !self.registry.groups_only() {
             return;
-        };
-        let places: Vec<_> = std::iter::once(place)
+        }
+        let places: Vec<_> = primary
+            .into_iter()
             .chain(self.registry.mirrors(slot))
             .collect();
         if let Some(entry) = self.registry.sessions.get_mut(session) {
@@ -338,6 +341,25 @@ impl Slots {
         };
         if entry.ended || entry.codex.is_none() || entry.agent != Some(conn) {
             return;
+        }
+        if self.registry.groups_only()
+            && let CodexEvent::Permission { id, .. } | CodexEvent::Questions { id, .. } = &event
+        {
+            if entry.local_requests.contains(id) {
+                return;
+            }
+            if self.local_only(session) {
+                let entry = self
+                    .registry
+                    .sessions
+                    .get_mut(session)
+                    .expect("checked above");
+                if entry.local_requests.len() < 64 {
+                    entry.local_requests.push(*id);
+                    self.registry.dirty = true;
+                }
+                return;
+            }
         }
         match event {
             CodexEvent::Input { turn, receipt } => {
@@ -460,6 +482,12 @@ impl Slots {
                 );
             }
             CodexEvent::Resolved { id } => {
+                if let Some(entry) = self.registry.sessions.get_mut(session)
+                    && entry.local_requests.contains(&id)
+                {
+                    entry.local_requests.retain(|key| *key != id);
+                    self.registry.dirty = true;
+                }
                 if let Some(task) = self.codex.asks.remove(&(conn, id)) {
                     task.abort();
                 }

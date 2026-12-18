@@ -10,6 +10,7 @@ pub mod chat;
 pub mod commands;
 pub mod config;
 pub mod console;
+mod control;
 pub mod devices;
 pub mod fetch;
 pub mod fleet;
@@ -372,8 +373,12 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         .with_context(|| format!("cannot create the hub state directory; check {STATE_VAR}"))?;
     // The group of CCTG_CHAT_ID is the default one (TASK-069).
     let default_group = GroupChat::of(config.chat_id);
+    let group_limits = Limits::for_group(config.group_rate);
+    let private_limits = Limits::for_private(config.private_rate);
+    let panel = control::Bot::open(&config, group_limits, private_limits).await?;
+    let separated = panel.is_some();
     let mut registry = registry_store
-        .load(default_group)
+        .load_for_bot(default_group, panel.as_ref().map(control::Bot::id))
         .with_context(|| format!("cannot load the slot registry from {STATE_VAR}"))?;
     let shared = if config.shared_secret {
         Some(config.hub_secret.clone().with_context(|| {
@@ -433,16 +438,19 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         // Never the URL: it is the base of every request URL.
         warn!("{API_URL_VAR} is set: the hub talks to another Bot API server (test only)");
     }
-    let group_limits = Limits::for_group(config.group_rate);
-    let private_limits = Limits::for_private(config.private_rate);
-    let api = Arc::new(BotApi::configured(
+    let api = BotApi::configured(
         &config.api_url,
         &config.token,
         config.proxy.as_ref(),
         config.flood_scope,
         group_limits,
         private_limits,
-    )?);
+    )?;
+    let api = Arc::new(if separated {
+        api.restrict(flood::Class::Group)
+    } else {
+        api
+    });
 
     // Restore before the first probe. Distinguish a deferred check from a
     // real startup error (notably a missing Manage Topics right).
@@ -483,7 +491,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     let running_build = build.clone();
     // While verification is pending keep the persisted private views
     // usable locally. No new fallback or topic until the actor has getMe.
-    let private = identity.as_ref().is_none_or(|id| id.me.has_topics_enabled);
+    let private = separated || identity.as_ref().is_none_or(|id| id.me.has_topics_enabled);
     let state_dir = config.state_dir.clone();
     let bot = api.gate.bot_key();
     let answers = tokio::task::spawn_blocking(move || answers::Store::open(&state_dir, bot))
@@ -498,7 +506,7 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         .filter(|_| private)
         .map(|first| slots::Owners {
             first: PrivateChat::of_user(first),
-            devices: (config.allowlist.owners_len() > 1).then(|| devices.clone()),
+            devices: (separated || config.allowlist.owners_len() > 1).then(|| devices.clone()),
             share_new: false,
         });
     // A shared slot's group topic answers mentions of the bot (TASK-077).
@@ -606,6 +614,15 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
     if let Some(ws) = &config.front_ws {
         serve_front_ws(ws, &config.state_dir, front, web).await?;
     }
+    let panel = panel.map(|bot| {
+        bot.start(
+            &mut slots,
+            control_tx.clone(),
+            config.allowlist.clone(),
+            devices.clone(),
+            join.clone(),
+        )
+    });
     let actor = tokio::spawn(slots.run_admitted(agents_rx, hooks_rx, control_rx));
 
     let mut stop = std::pin::pin!(stop_requested(stop_on_stdin));
@@ -627,8 +644,10 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
 
         // Topics in private chats (TASK-063): Threaded Mode of the bot in
         // @BotFather. Each chat is paced on its own, each group too (TASK-069).
-        let private = me.has_topics_enabled;
-        if private {
+        let private = !separated && me.has_topics_enabled;
+        if separated {
+            info!("work bot is group-only, no private session topics");
+        } else if private {
             info!(
                 "the bot has topics in private chats: sessions show in their owner's private chat too"
             );
@@ -665,6 +684,15 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         let mut route = route_inbound(&commands_tx, &roster_tx, &control_tx, me.id, default_group);
         let allowlist = config.allowlist.clone();
         let handle = move |routed: Routed| {
+            if separated && match &routed {
+                Routed::Input(input) => roster::is_command(input),
+                Routed::Callback(input) => roster::is_callback(input),
+                _ => false,
+            } {
+                // In panel mode enrollment codes only belong in the owner's
+                // management chat. Never forward a /join token to a session.
+                return;
+            }
             front::note_name(&names, &allowlist, &routed);
             route(routed)
         };
@@ -685,6 +713,9 @@ pub async fn run(env_file: Option<&Path>, stop_on_stdin: bool) -> anyhow::Result
         }
         Ok::<_,anyhow::Error>(())
     }.await;
+    if let Some(panel) = panel {
+        panel.stop().await;
+    }
     // Behind every message the poll already handed over.
     let _ = control_tx.send(Control::Stop);
     match tokio::time::timeout(STOP_TIMEOUT, actor).await {

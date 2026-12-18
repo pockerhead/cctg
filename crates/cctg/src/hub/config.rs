@@ -14,6 +14,7 @@ use crate::tls::{CERT_VAR, KEY_VAR};
 use crate::wire::{Secret, SecretError};
 
 pub const TOKEN_VAR: &str = "CCTG_BOT_TOKEN";
+pub const CONTROL_TOKEN_VAR: &str = "CCTG_CONTROL_BOT_TOKEN";
 pub const CHAT_VAR: &str = "CCTG_CHAT_ID";
 pub const PRIVATE_RATE_VAR: &str = "CCTG_PRIVATE_REQUESTS_PER_MINUTE";
 pub const FLOOD_SCOPE_VAR: &str = "CCTG_TELEGRAM_429_SCOPE";
@@ -92,6 +93,8 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("{TOKEN_VAR} does not look like a bot token (expected <bot id>:<secret>)")]
     Token,
+    #[error("{CONTROL_TOKEN_VAR} must be a token of a different Telegram bot")]
+    ControlToken,
     #[error(
         "{CHAT_VAR} must be the Bot API supergroup id in the -100<id> form \
          (the web client shows it without the 100 prefix)"
@@ -289,6 +292,8 @@ impl fmt::Debug for Allowlist {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub token: BotToken,
+    /// When present, only this bot receives private updates. Sessions go to groups only.
+    pub control_token: Option<BotToken>,
     /// Supergroup id in the Bot API `-100...` form.
     pub chat_id: i64,
     pub group_rate: GroupRate,
@@ -405,12 +410,29 @@ impl Config {
         let required = |name: &'static str| optional(name).ok_or(ConfigError::Missing(name));
 
         let token = required(TOKEN_VAR)?;
-        let valid_token = token
-            .split_once(':')
-            .is_some_and(|(id, secret)| id.parse::<u64>().is_ok() && !secret.is_empty());
-        if !valid_token {
-            return Err(ConfigError::Token);
-        }
+        let bot_id = |token: &str| {
+            let (id, secret) = token.split_once(':')?;
+            (!secret.is_empty())
+                .then(|| id.parse::<u64>().ok())
+                .flatten()
+        };
+        let primary = bot_id(&token).ok_or(ConfigError::Token)?;
+        let control_token = optional(CONTROL_TOKEN_VAR)
+            .map(|value| {
+                // Rotated credentials for the same bot still share its update stream.
+                let id = bot_id(&value).ok_or(ConfigError::ControlToken)?;
+                if id == 0
+                    || id == primary
+                    || !value
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'-'))
+                    || value.matches(':').count() != 1
+                {
+                    return Err(ConfigError::ControlToken);
+                }
+                Ok(BotToken(value))
+            })
+            .transpose()?;
 
         let chat = required(CHAT_VAR)?;
         let chat_id = chat
@@ -499,6 +521,7 @@ impl Config {
 
         Ok(Self {
             token: BotToken(token),
+            control_token,
             chat_id,
             group_rate,
             private_rate,
@@ -705,6 +728,37 @@ mod tests {
     }
 
     const TOKEN: &str = "123:test-secret";
+
+    #[test]
+    fn management_requires_a_different_bot_id_and_redacts_credentials() {
+        let config = |second: &str| {
+            Config::from_vars(vars(&[
+                (TOKEN_VAR, TOKEN),
+                (CHAT_VAR, "-1001234"),
+                (ALLOWLIST_VAR, "11"),
+                (CONTROL_TOKEN_VAR, second),
+            ]))
+        };
+        for value in [
+            TOKEN,
+            "0123:rotated",
+            "124:",
+            "0:invalid",
+            "123",
+            "124:secret/file",
+        ] {
+            let error = config(value).unwrap_err();
+            assert_eq!(error, ConfigError::ControlToken);
+            assert!(!error.to_string().contains(value));
+        }
+        let other = config("124:private-desk").unwrap();
+        assert_eq!(
+            other.control_token.as_ref().unwrap().expose(),
+            "124:private-desk"
+        );
+        assert!(!format!("{other:?}").contains("private-desk"));
+        assert!(config("").unwrap().control_token.is_none());
+    }
 
     #[test]
     fn reads_a_complete_config() {

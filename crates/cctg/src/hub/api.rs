@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::chat::{Chat, Place};
 use super::config::{BotToken, FloodScope, ProxyUrl};
-use super::flood::{Attempt, BotKey, Gate, Method, PausePhase, Queue, WaitSource};
+use super::flood::{Attempt, BotKey, Class, Gate, Method, PausePhase, Queue, WaitSource};
 use super::scheduler::Limits;
 
 pub const TELEGRAM_API: &str = "https://api.telegram.org";
@@ -483,6 +483,7 @@ pub struct BotApi {
     pub(super) gate: Gate,
     queue: Queue,
     bootstrap: bool,
+    destination: Option<Class>,
     http: reqwest::Client,
     /// `<api>/bot<token>`; never logged, see the manual `Debug`.
     base: Arc<str>,
@@ -575,10 +576,17 @@ impl BotApi {
             gate: Gate::new(BotKey(id), scope, group, private),
             queue: Queue::default(),
             bootstrap: false,
+            destination: None,
             base: format!("{api_url}/bot{}", token.expose()).into(),
             file_base: format!("{api_url}/file/bot{}", token.expose()).into(),
             floods: Floods::default(),
         })
+    }
+
+    /// Also covers queued replies and cleanup work restored from before a mode switch.
+    pub(super) fn restrict(mut self, class: Class) -> Self {
+        self.destination = Some(class);
+        self
     }
 
     /// The count of this client's 429 answers (TASK-074).
@@ -674,6 +682,14 @@ impl BotApi {
         chat: Option<Chat>,
         request: reqwest::RequestBuilder,
     ) -> Result<(Attempt, reqwest::Response, Duration, Option<Pending429<'_>>), ApiError> {
+        if let (Some(allowed), Some(_)) = (self.destination, chat)
+            && Class::from(chat) != allowed
+        {
+            return Err(ApiError::Telegram {
+                code: 400,
+                description: "chat disabled for this bot".into(),
+            });
+        }
         let request = request.build().map_err(ApiError::http)?;
         let attempt = self
             .gate

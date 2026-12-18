@@ -400,6 +400,7 @@ pub use attachments::{AttachmentAsk, AttachmentChunk, AttachmentsFeed};
 pub use delivery_health::DeliveryFeed;
 mod interactions;
 mod modes;
+mod panel;
 mod stops;
 mod stream_views;
 mod unread;
@@ -1091,6 +1092,8 @@ impl Default for Options {
 /// From the update poll.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
+    /// The separately authenticated management bot is ready for its own chat.
+    PanelReady(Option<String>),
     /// A `forum_topic_edited` service message.
     TopicEdited {
         chat: Chat,
@@ -2507,6 +2510,7 @@ pub struct Slots {
     startup_gate: Option<super::flood::Gate>,
     registry: Registry,
     dispatch: delivery::Dispatch,
+    panel: Option<panel::Panel>,
     options: Options,
     saver: watch::Sender<Option<Arc<Vec<u8>>>>,
     /// The save task; awaited on [`Control::Stop`].
@@ -2910,6 +2914,7 @@ impl Slots {
             codex: codex::Sessions::restoring(&registry, now),
             registry,
             dispatch,
+            panel: None,
             saver,
             save_task: Some(save_task),
             conns: HashMap::new(),
@@ -3102,7 +3107,7 @@ impl Slots {
             Verified::Bot(identity, api) => {
                 self.options.icons = identity.icons;
                 self.options.mentions = super::bootstrap::mentions(&identity.me);
-                if !identity.me.has_topics_enabled {
+                if !identity.me.has_topics_enabled && !self.registry.groups_only() {
                     self.options.owners = None;
                     self.registry.private = false;
                 }
@@ -3657,6 +3662,11 @@ impl Slots {
             .fold(deadline, Instant::min);
         let deadline = self.reply_deadline(self.unread.deadline(deadline));
         let deadline = self.delivery_health.deadline(deadline);
+        let deadline = self
+            .panel
+            .as_ref()
+            .and_then(|panel| panel.refresh)
+            .map_or(deadline, |at| deadline.min(at));
         // The next pulse read while a frontend is attached (TASK-101): it
         // must not wait for Telegram or a hook.
         let deadline = self
@@ -3709,6 +3719,11 @@ impl Slots {
                 cancelled_files,
             } => {
                 let session = self.agent_session(&register);
+                if !self.matches_slot_device(&session, &register.host, register.enrolled.as_deref())
+                {
+                    warn!("session registration conflicts with its authenticated device");
+                    return;
+                }
                 if let Some(hub) = self.options.build.as_deref() {
                     let agent = register.client.as_ref().map(|client| client.build.as_str());
                     if agent != Some(hub) {
@@ -4203,6 +4218,9 @@ impl Slots {
         }
         let followup = self.registry.apply_hook(post);
         let session = post.session_id.as_str();
+        if let HookEvent::UserPromptSubmit { prompt_id } = &post.event {
+            self.panel_turn(session, prompt_id.as_deref());
+        }
         if start {
             self.origins.remove(session);
             self.home_new_slot(post, made);
@@ -4795,7 +4813,10 @@ impl Slots {
         agent_type: &str,
         stop: Option<Stopped>,
     ) {
-        if agent_type.trim().is_empty() || !subagents::is_agent_id(agent_id) {
+        if self.local_only(session)
+            || agent_type.trim().is_empty()
+            || !subagents::is_agent_id(agent_id)
+        {
             return;
         }
         if let Some(entry) = self.registry.subagents.get(agent_id) {
@@ -5077,6 +5098,15 @@ impl Slots {
     /// Shows the final `text` in the block; a text too long for one
     /// message is cut there and sent whole as a file after it.
     fn finish_block(&mut self, key: BlockKey, text: String) {
+        if self.registry.groups_only()
+            && (self.registry.block(&key).is_none()
+                || self
+                    .registry
+                    .block_slot(&key)
+                    .is_none_or(|id| self.registry.local_slot(id)))
+        {
+            return;
+        }
         let (shown, whole) = subagents::fit(text);
         if let Some(whole) = whole {
             let place = self
@@ -5934,6 +5964,7 @@ impl Slots {
 
     fn on_control(&mut self, control: Control) {
         let (chat, thread_id, message_id) = match control {
+            Control::PanelReady(username) => return self.panel_ready(username),
             Control::TopicEdited {
                 chat,
                 thread_id,
@@ -6023,9 +6054,10 @@ impl Slots {
             .slots
             .iter()
             .position(|slot| {
-                slot.views
-                    .iter()
-                    .any(|view| view.status_message() == Some(message))
+                slot.views.iter().any(|view| {
+                    view.status_message() == Some(message)
+                        && (!self.registry.groups_only() || self.registry.usable_view(view))
+                })
             })
             .map(SlotId)
             .or_else(|| {
@@ -6715,10 +6747,11 @@ impl Slots {
                 .control_text()
                 .is_some_and(|text| console::classify(text).is_some());
         matches!(place.chat, Chat::Group(_))
-            && self
+            && (self
                 .registry
                 .place(slot)
                 .is_some_and(|primary| primary.chat.is_private())
+                || (self.registry.groups_only() && self.owner_of(slot).is_some()))
             && self.registry.shared(slot, place.chat)
             && group_view.is_some_and(|view| !view.every_message)
             && !mentioned(bot, input, &self.heard_posts)
@@ -7187,6 +7220,11 @@ impl Slots {
             self.gathers.remove(&slot);
             return;
         };
+        // A message queued during a local turn must not make its remaining
+        // tools and answer visible to a newly selected group.
+        if self.local_only(&session) && self.busy(&session) {
+            return;
+        }
         let ordinal = self.ordinal(slot);
         let mut handed = 0;
         while let Some(parked) = self
@@ -8613,6 +8651,9 @@ impl Slots {
     /// The running top-level session currently represented by `conn` and
     /// its slot. This is the reply-side counterpart of [`Self::live_agent`].
     fn live_reply_slot(&self, conn: u64, session: &str) -> Option<(String, SlotId)> {
+        if self.local_only(session) {
+            return None;
+        }
         self.conns.get(&conn)?;
         self.registry
             .sessions
@@ -8638,6 +8679,9 @@ impl Slots {
     }
 
     fn handed_origin(&mut self, session: &str, place: Place, id: i64) {
+        if crate::wire::codex_thread(session).is_none() && !self.busy(session) {
+            self.panel_turn(session, None);
+        }
         self.origins
             .entry(session.to_owned())
             .or_default()
@@ -9029,10 +9073,13 @@ impl Slots {
     /// top-level current session of a slot whose topic exists and whose
     /// session separator is out, with a bound agent that reads transcripts.
     fn stream_target(&self, session: &str) -> Option<(u64, String)> {
+        if self.local_only(session) {
+            return None;
+        }
         let slot = self.current_slot(session)?;
         self.registry.place(slot)?;
         if !self.registry.slot(slot)?.views.iter().any(|v| {
-            v.topic_id.is_some() && v.pending_separator.is_none() && self.registry.usable(v.chat)
+            v.topic_id.is_some() && v.pending_separator.is_none() && self.registry.usable_view(v)
         }) {
             return None;
         }
@@ -9612,11 +9659,18 @@ impl Slots {
                 live.reset_warned = true;
                 warn!(
                     session = short(session),
-                    "session transcript was cut or replaced; the stream reads it again from its start"
+                    "session transcript was cut or replaced; resetting the stream cursor"
                 );
             }
             self.origins.remove(session);
+            let start = (!self
+                .registry
+                .sessions
+                .get(session)
+                .is_some_and(|s| s.private_prefix))
+            .then_some(0);
             live.reset();
+            live.read_at = start;
             live.next_read = Some(now);
             if let Some(stream) = self
                 .registry
@@ -9625,10 +9679,10 @@ impl Slots {
                 .and_then(|e| e.stream.as_mut())
             {
                 stream.observed = None;
-                stream.offset = Some(0);
+                stream.offset = start;
                 stream.calls.clear();
                 for cursor in &mut stream.mirrors {
-                    cursor.offset = Some(0);
+                    cursor.offset = start;
                     cursor.calls.clear();
                     self.mirror_turns.remove(&cursor.place);
                 }
@@ -10411,6 +10465,9 @@ impl Slots {
         frame_session: &str,
         request: PermissionRequest,
     ) {
+        if self.local_only(frame_session) {
+            return;
+        }
         let Some(bound) = self.conns.get(&conn) else {
             return;
         };
@@ -10516,6 +10573,9 @@ impl Slots {
     }
 
     fn on_permission_ask_at(&mut self, ask: PermissionAsk, origin: Option<AnswerOrigin>) {
+        if self.local_only(&ask.post.session_id) {
+            return;
+        }
         let session = ask.post.session_id.clone();
         if ask.post.tool_name == QUESTION_TOOL {
             debug!(
@@ -10745,6 +10805,9 @@ impl Slots {
     }
 
     fn on_question_ask_at(&mut self, ask: QuestionAsk, origin: Option<AnswerOrigin>) {
+        if self.local_only(&ask.post.session_id) {
+            return;
+        }
         let QuestionAsk { post, answer } = ask;
         let session = post.session_id.clone();
         let now = Instant::now();
@@ -11081,7 +11144,7 @@ impl Slots {
                 entry
                     .views
                     .iter()
-                    .any(|view| view.topic_id.is_none() && self.registry.usable(view.chat))
+                    .any(|view| view.topic_id.is_none() && self.registry.usable_view(view))
             });
         if !making {
             return false;
@@ -11150,6 +11213,17 @@ impl Slots {
     /// prompt ends.
     fn on_callback(&mut self, input: CallbackInput) {
         let source = input.chat.into();
+        if self.panel.is_some() && input.chat.is_some_and(Chat::is_private) {
+            let answer = self.press_panel(&input);
+            self.hand_off(
+                Work::Query(source),
+                Op::AnswerCallback {
+                    query_id: input.query_id,
+                    text: (!answer.is_empty()).then_some(answer),
+                },
+            );
+            return;
+        }
         if let Some(answer) = self.mode_press(&input) {
             self.hand_off(
                 Work::Query(source),
@@ -12024,12 +12098,7 @@ impl Slots {
         action: SlotAction,
         menu_at: Option<i64>,
     ) -> String {
-        let private = Chat::Private(chat);
-        if !self
-            .registry
-            .place(slot)
-            .is_some_and(|place| place.chat == private)
-        {
+        if !self.panel_owner(slot, chat) {
             return menu::ANSWER_NOT_YOURS.to_owned();
         }
         let Some((session, conn)) = self.live_agent(slot) else {
@@ -13389,6 +13458,11 @@ impl Slots {
     /// link. Scoped to the replaced conn — the session lives on, and files
     /// booked on the new link are not touched.
     fn bind_agent(&mut self, session: &str, conn: u64) -> bool {
+        if let Some(link) = self.conns.get(&conn)
+            && !self.matches_slot_device(session, &link.host, link.enrolled.as_deref())
+        {
+            return false;
+        }
         let replaced = self
             .registry
             .sessions
@@ -13774,7 +13848,10 @@ impl Slots {
     ) -> (String, serde_json::Value) {
         let ended = self.registry.state(slot) == SlotState::Dead;
         let waiting = self.waiting(session);
-        let activity = self.activity.get(session);
+        let activity = self
+            .activity
+            .get(session)
+            .filter(|_| !self.local_only(session));
         let metrics = self
             .registry
             .sessions
@@ -13820,13 +13897,13 @@ impl Slots {
             update,
             share: self.share_button(slot, now),
         };
-        let tasks = if ended {
+        let tasks = if ended || self.local_only(session) {
             Vec::new()
         } else {
             self.background_views(session, now)
         };
         let (mut text, keyboard) = status::render_with_tasks(&phase, metrics, buttons, &tasks);
-        if !ended && !waiting && self.busy(session) {
+        if !ended && !waiting && !self.local_only(session) && self.busy(session) {
             self.codex.add_preview(session, &mut text);
         }
         (text, keyboard)
@@ -14844,6 +14921,14 @@ impl Slots {
     /// about a message there, goes to its mirrors too (TASK-063). Its
     /// dispatch number, when the dispatch task took it.
     fn hand_off(&mut self, work: Work, op: Op) -> Option<u64> {
+        if self.panel.is_some()
+            && matches!(
+                work,
+                Work::Menu(_) | Work::Query(super::flood::Class::Private)
+            )
+        {
+            return self.hand_panel(work, op);
+        }
         self.dispatch_primary(work, op, None)
     }
 
@@ -15870,7 +15955,7 @@ impl Slots {
         if share || self.registry.slots.len() <= made {
             return;
         }
-        if !self.registry.usable(Chat::Private(owner)) {
+        if !self.registry.groups_only() && !self.registry.usable(Chat::Private(owner)) {
             // In the group until the private chat opens (TASK-063).
             self.mark_fallback(slot);
             return;
@@ -15878,7 +15963,7 @@ impl Slots {
         if self.registry.make_private(slot, Chat::Private(owner)) {
             info!(
                 ordinal = self.ordinal(slot),
-                "new slot shows in its owner's private chat only"
+                "new slot belongs to its owner"
             );
         }
     }
@@ -15892,6 +15977,9 @@ impl Slots {
         self.hook_owners
             .retain(|session, _| sessions.contains_key(session));
         self.add_private_views();
+        if self.registry.groups_only() {
+            return;
+        }
         for index in 0..self.registry.slots.len() {
             let slot = SlotId(index);
             let live = self.registry.slots[index]
@@ -15949,6 +16037,9 @@ impl Slots {
     /// over. A prompt or question still open in its group topic goes again
     /// into the private topic (TASK-072).
     fn drop_fallback_views(&mut self) {
+        if self.registry.groups_only() {
+            return;
+        }
         let now = Instant::now();
         let over: Vec<SlotId> = self
             .choosing
@@ -16463,9 +16554,10 @@ impl Slots {
             .registry
             .place(slot)
             .is_some_and(|place| place.chat.is_private());
-        if !self.registry.private || !private {
+        if !self.registry.private || (!private && !self.registry.groups_only()) {
             return ShareOutcome::Later;
         }
+        self.panel_boundary(slot);
         self.before_stream_share(slot);
         let line = share_line(author.unwrap_or(ECHO_NO_NAME));
         match self.registry.share(slot, Chat::Group(group), line) {
@@ -16493,13 +16585,10 @@ impl Slots {
     /// Takes `slot` out of `group` (TASK-064, TASK-069), from its private
     /// view: its topic there is deleted ([`Self::delete_unshared`]).
     fn unshare_slot(&mut self, slot: SlotId, group: GroupChat) -> ShareOutcome {
-        let Some(place) = self
-            .registry
-            .place(slot)
-            .filter(|place| place.chat.is_private())
-        else {
+        let current = self.registry.place(slot);
+        if !self.registry.groups_only() && !current.is_some_and(|p| p.chat.is_private()) {
             return ShareOutcome::Later;
-        };
+        }
         let chat = Chat::Group(group);
         let topic = self
             .registry
@@ -16512,7 +16601,10 @@ impl Slots {
             Unshared::Removed => {
                 info!(ordinal = self.ordinal(slot), "slot unshared from a group");
                 self.leave_group(slot, GroupEnd::Unshare { topic });
-                self.close_turn_message(place);
+                self.panel_boundary(slot);
+                if let Some(place) = current {
+                    self.close_turn_message(place);
+                }
                 let shown = self.shown.entry(slot).or_default();
                 shown.unshare_confirm = None;
                 shown.next_at = Some(Instant::now());
@@ -16638,7 +16730,7 @@ impl Slots {
         let Some(chat @ Chat::Private(_)) = input.chat else {
             return status::ANSWER_OWNER_ONLY;
         };
-        if self.registry.place(slot).map(|place| place.chat) != Some(chat) {
+        if Chat::Private(input.sender) != chat || !self.panel_owner(slot, input.sender) {
             return status::ANSWER_OWNER_ONLY;
         }
         let Some(&(_, shared)) = self
@@ -16649,6 +16741,15 @@ impl Slots {
         else {
             return status::ANSWER_STALE;
         };
+        if self.registry.groups_only()
+            && action == PickAction::Share
+            && !self
+                .registry
+                .group(group)
+                .is_some_and(|g| g.ready && !g.left)
+        {
+            return status::ANSWER_SHARE_LATER;
+        }
         let now = Instant::now();
         let armed = self
             .picks
@@ -16661,7 +16762,8 @@ impl Slots {
             }
             PickAction::Share => {
                 // Before `reopen`, which would drop a fallback group view.
-                let adopted = (group == self.registry.default_group)
+                let adopted = (!self.registry.groups_only()
+                    && group == self.registry.default_group)
                     .then(|| self.adopt_fallback(slot, input.display_name.as_deref()))
                     .flatten();
                 // Chosen: a fallback view held for the choice ends now.
@@ -16687,7 +16789,9 @@ impl Slots {
                 status::ANSWER_UNSHARE_CONFIRM
             }
         };
-        if let Some(message) = input.message() {
+        if self.panel.is_none()
+            && let Some(message) = input.message()
+        {
             let (text, keyboard) = self.picker_content(slot);
             self.hand_off(
                 Work::Picker,
@@ -16926,6 +17030,9 @@ impl Slots {
     /// (TASK-073): `/start` and `/menu` send the menu again and go; anything
     /// else is told where to write.
     fn on_private_general(&mut self, chat: PrivateChat, input: &Inbound) {
+        if self.panel.is_some() {
+            return self.panel_start(chat, input);
+        }
         let text = input.control_text();
         if !is_start(text) && !is_menu(text) {
             self.tell_foreign(input.place(), PRIVATE_GENERAL_MENU_NOTICE);
@@ -17187,10 +17294,15 @@ impl Slots {
     /// of its own.
     fn press_invite(&mut self, owner: PrivateChat) -> String {
         let Some(bot) = self
-            .options
-            .mentions
+            .panel
             .as_ref()
-            .map(|bot| bot.username.clone())
+            .map(|p| p.username.clone())
+            .unwrap_or_else(|| {
+                self.options
+                    .mentions
+                    .as_ref()
+                    .map(|bot| bot.username.clone())
+            })
         else {
             return people::ANSWER_NO_USERNAME.to_owned();
         };
@@ -17282,7 +17394,7 @@ impl Slots {
         self.remove_confirm.retain(|_, (armed, _)| *armed != key);
         self.drop_proposals(gone, people::STALE);
         if let Some(menu) = self.registry.person(gone).and_then(|person| person.menu) {
-            self.retire(MessageKey::new(Chat::Private(gone), menu), true);
+            self.retire_menu(gone, menu, true);
         }
         if self.registry.person(gone).is_some() {
             let person = self.registry.person_mut(gone);
@@ -17292,6 +17404,7 @@ impl Slots {
         self.menus.remove(&gone);
         self.pending_menus.remove(&gone);
         self.menu_later.remove(&gone);
+        self.remove_panel(gone);
         let devices = match &self.options.devices {
             Some(devices) => {
                 let ids = devices.owned_by(gone);
@@ -17848,7 +17961,7 @@ impl Slots {
     fn show_menu(&mut self, chat: PrivateChat, page: Page) {
         if !self.options.menu
             || !self.registry.private
-            || !self.registry.usable(Chat::Private(chat))
+            || (self.panel.is_none() && !self.registry.usable(Chat::Private(chat)))
         {
             return;
         }
@@ -17880,7 +17993,7 @@ impl Slots {
     /// hub crash before Telegram's answer. A menu the person deleted, or one
     /// Telegram refused, is not sent again by itself: `/menu` does.
     fn offer_menus(&mut self) {
-        if !self.options.menu || !self.registry.private {
+        if self.registry.groups_only() || !self.options.menu || !self.registry.private {
             return;
         }
         let mut chats = Vec::new();
@@ -17906,6 +18019,9 @@ impl Slots {
 
     /// The text and keyboard of `page` of the menu of `chat` now.
     fn menu_content(&self, chat: PrivateChat, page: Page) -> (String, serde_json::Value) {
+        if let Some(content) = self.panel_picker(chat) {
+            return content;
+        }
         let settings = self
             .registry
             .person(chat)
@@ -17926,13 +18042,14 @@ impl Slots {
             Page::Hub if owner => Some(OwnerPage::Hub(self.hub_view(chat))),
             _ => None,
         };
-        menu::render(
+        menu::render_mode(
             &page,
             &settings,
             sessions.as_ref(),
             people.as_ref(),
             owner_page.as_ref(),
             unix_now(),
+            self.registry.groups_only(),
         )
     }
 
@@ -17952,11 +18069,15 @@ impl Slots {
             let Some(session) = entry.current_session.as_deref() else {
                 continue;
             };
-            if !entry
-                .views
-                .iter()
-                .any(|view| view.chat == Chat::Private(chat))
-            {
+            let visible = if self.registry.groups_only() {
+                self.panel_owner(slot, chat)
+            } else {
+                entry
+                    .views
+                    .iter()
+                    .any(|view| view.chat == Chat::Private(chat))
+            };
+            if !visible {
                 continue;
             }
             if self.registry.state(slot) == SlotState::Dead {
@@ -18022,9 +18143,7 @@ impl Slots {
         // The share buttons act from the private view only.
         let targets = self.registry.share_targets(slot);
         let shared = self
-            .registry
-            .place(slot)
-            .is_some_and(|place| place.chat == Chat::Private(chat))
+            .panel_owner(slot, chat)
             .then(|| targets.iter().any(|(_, shared)| *shared));
         let share_confirm = shown
             .and_then(|shown| shown.unshare_confirm)
@@ -18038,7 +18157,7 @@ impl Slots {
             })
         });
         // TASK-069: several groups to choose from, and where it shows.
-        let pick = targets.len() > 1;
+        let pick = self.registry.groups_only() || targets.len() > 1;
         let groups = targets
             .iter()
             .filter(|(_, shared)| pick && *shared)
@@ -18198,6 +18317,9 @@ impl Slots {
     /// something else.
     fn edit_menu(&mut self, chat: PrivateChat, message: i64, page: Page) {
         self.menu_pages.insert(chat, page);
+        if self.panel_pending(chat) {
+            return;
+        }
         let content = self.menu_content(chat, page);
         if self.menus.get(&chat) == Some(&content) {
             return;
@@ -18281,10 +18403,7 @@ impl Slots {
     /// (its private view is the primary one), and each group topic that
     /// changed is told. Every group of the slot at once (TASK-069).
     fn set_every_message(&mut self, slot: SlotId, private: Chat, every: bool) -> &'static str {
-        let owner = self
-            .registry
-            .place(slot)
-            .is_some_and(|place| place.chat == private);
+        let owner = matches!(private, Chat::Private(chat) if self.panel_owner(slot, chat));
         if !owner {
             return menu::ANSWER_UNCHANGED;
         }
@@ -18327,11 +18446,15 @@ impl Slots {
     fn update_all(&mut self, chat: PrivateChat) -> String {
         let mut sessions = Vec::new();
         for (index, entry) in self.registry.slots.iter().enumerate() {
-            if !entry
-                .views
-                .iter()
-                .any(|view| view.chat == Chat::Private(chat))
-            {
+            let mine = if self.registry.groups_only() {
+                self.panel_owner(SlotId(index), chat)
+            } else {
+                entry
+                    .views
+                    .iter()
+                    .any(|view| view.chat == Chat::Private(chat))
+            };
+            if !mine {
                 continue;
             }
             if let Some((session, conn)) = self.live_agent(SlotId(index))
@@ -18358,6 +18481,7 @@ impl Slots {
 
     /// Telegram answered a call about a menu (TASK-073).
     fn on_menu_done(&mut self, job: MenuJob, delivery: Option<Delivery>) {
+        let recreate = self.panel_delivery(job, delivery.as_ref());
         match job {
             // TASK-081: the menu of a person removed while it was on its
             // way goes at once.
@@ -18366,10 +18490,7 @@ impl Slots {
                 if let Some(Ok(Outcome::Sent(message))) = &delivery
                     && message.message_id != 0
                 {
-                    self.retire(
-                        MessageKey::new(Chat::Private(chat), message.message_id),
-                        false,
-                    );
+                    self.retire_menu(chat, message.message_id, false);
                 }
             }
             MenuJob::Show { chat } => {
@@ -18411,7 +18532,7 @@ impl Slots {
                     },
                 );
                 if let Some(old) = old.filter(|old| *old != message) {
-                    self.retire(MessageKey::new(Chat::Private(chat), old), true);
+                    self.retire_menu(chat, old, true);
                 }
             }
             MenuJob::Edit { chat, message } => match &delivery {
@@ -18424,6 +18545,9 @@ impl Slots {
                         person.menu = None;
                         person.on_request = true;
                         self.menus.remove(&chat);
+                        if recreate {
+                            self.show_menu(chat, Page::Sessions(0));
+                        }
                     }
                 }
                 _ => {
@@ -18633,7 +18757,7 @@ impl Slots {
             if self.registry.add_view(slot, Chat::Private(owner)) {
                 info!(
                     ordinal = self.ordinal(slot),
-                    "slot shows in its owner's private chat too"
+                    "owner bound to the session slot"
                 );
             }
         }
@@ -18745,7 +18869,7 @@ impl Slots {
                 .iter()
                 .filter(|v| {
                     v.chat != primary_chat
-                        && self.registry.usable(v.chat)
+                        && self.registry.usable_view(v)
                         && v.pending_separator.is_none()
                         && v.status.is_none()
                         && v.place()
@@ -19425,10 +19549,11 @@ impl Slots {
         self.flush_all();
         self.offer_resume();
         let edits = Instant::now() >= self.grace_until;
-        if !self.verifying_bot {
+        if !self.verifying_bot || self.registry.groups_only() {
             self.ensure_private_views();
             self.offer_menus();
         }
+        self.refresh_panels();
         self.delete_unshared();
         self.delete_cleaned();
         self.pump_drains();
@@ -20224,6 +20349,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 mod tests {
     mod attachments;
     mod codex_links;
+    mod control_panel;
     mod delivery_isolation;
     mod health;
     mod reply_admission;
