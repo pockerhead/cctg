@@ -141,6 +141,7 @@ pub enum State {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
+    pub(super) origin: Option<super::scheduler::AnswerOrigin>,
     pub(super) copies: Vec<permissions::DisplayCopy>,
     pub(super) typing_at: Option<Place>,
     pub session: String,
@@ -178,6 +179,7 @@ impl Ask {
             session,
             id,
             questions,
+            origin: None,
             copies: Vec::new(),
             typing_at: None,
             step: 0,
@@ -388,6 +390,9 @@ impl Ask {
         let mut text = String::new();
         let title = match self.state {
             State::Open => return cut(&self.open_text(), TELEGRAM_TEXT_LIMIT),
+            State::Answered if crate::wire::codex_thread(&self.session).is_some() => {
+                "Ответ отправлен в Codex"
+            }
             State::Answered => ANSWERED_TITLE,
             State::Terminal => TERMINAL_TITLE,
             State::Expired => EXPIRED_TITLE,
@@ -408,7 +413,11 @@ impl Ask {
 
     fn open_text(&self) -> String {
         let total = self.questions.len();
-        let mut text = String::from("❓ Вопрос от Claude");
+        let mut text = if crate::wire::codex_thread(&self.session).is_some() {
+            String::from("Вопрос от Codex")
+        } else {
+            String::from("❓ Вопрос от Claude")
+        };
         if total > 1 {
             text.push_str(&format!(" ({} из {total})", self.step + 1));
         }

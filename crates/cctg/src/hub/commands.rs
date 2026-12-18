@@ -372,6 +372,10 @@ pub enum Unavailable {
 pub fn unavailable(why: Unavailable, session_id: &str) -> Prepared {
     let short = short_id(session_id);
     Prepared::Notice(match why {
+        Unavailable::Ended if crate::wire::codex_thread(session_id).is_some() => format!(
+            "Сессия Codex {short} завершена. Продолжить в папке проекта можно командой codex-cctg resume {}.",
+            session_id.trim_end_matches("-codex")
+        ),
         Unavailable::Ended => format!(
             "Сессия {short} завершена, и в её папке на машине сессии сейчас нет запущенной сессии с агентом cctg, который отдал бы транскрипт; ответы сессии есть в теме. Запустите claude в этой папке или продолжите её: claude --resume {session_id}"
         ),
@@ -389,6 +393,9 @@ pub fn unavailable(why: Unavailable, session_id: &str) -> Prepared {
         }
         Unavailable::Missing => {
             format!("Транскрипт сессии {short} не найден: файла нет или он ещё не записан.")
+        }
+        Unavailable::Refused if crate::wire::codex_thread(session_id).is_some() => {
+            format!("Codex не вернул историю сессии {short} из текущей папки проекта.")
         }
         Unavailable::Refused => format!(
             "Агент сессии {short} не знает, где Claude Code хранит её транскрипты (нет id сессии или папки CLAUDE_CONFIG_DIR / ~/.claude на машине сессии), и транскрипты не отдаёт."

@@ -146,6 +146,18 @@ impl Slots {
     }
 
     fn offer_stop(&mut self, input: HookInput, new_topic: bool) {
+        let current = self.current_codex_stop(&input.post);
+        let destinations = if crate::wire::codex_thread(&input.post.session_id).is_some() {
+            let Some(places) = self.codex_stop_destinations(&input.post) else {
+                return;
+            };
+            if input.stop.is_none() {
+                return;
+            }
+            Some(places)
+        } else {
+            None
+        };
         let HookInput { mut post, stop } = input;
         let Some(ack) = stop else {
             self.on_hook(&post);
@@ -203,8 +215,12 @@ impl Slots {
         };
         let origin = prompt_id
             .as_deref()
+            .filter(|_| current)
             .and_then(|id| self.origins.get(session)?.peek(id));
-        let targets = self.answer_targets(place, text, origin, new_topic);
+        let mut targets = self.answer_targets(place, text, origin, new_topic);
+        if let Some(places) = destinations {
+            targets.retain(|t| places.contains(&t.place));
+        }
         let text = std::mem::take(text);
         post.event = HookEvent::Stop {
             prompt_id: prompt_id.take(),
@@ -443,7 +459,9 @@ impl Slots {
         }
         match source {
             Source::Stop(post, ack) => {
-                if self.stop_binding(&post.session_id) == Some(binding) {
+                if self.stop_binding(&post.session_id) == Some(binding)
+                    && self.current_codex_stop(&post)
+                {
                     self.on_hook(&post);
                     if let HookEvent::Stop { prompt_id, .. } = &post.event {
                         // Only the key traverses the origin/turn/separator holds.

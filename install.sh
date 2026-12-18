@@ -17,7 +17,8 @@
 #   <home>/.cctg/device.env             hub addresses, secret, certificate pin
 #   <home>/.cctg/claude/mcp.json        the cctg channel server for claude
 #   <home>/.cctg/claude/settings.json   cctg hooks and status line
-#   <home>/.local/bin/claude-cctg       the wrapper (and claude-cctg.cmd on Windows)
+#   <home>/.local/bin/claude-cctg       the wrappers (and .cmd files on Windows)
+#   <home>/.local/bin/codex-cctg
 #   one PATH line (marked "# cctg") in the shell's start file when
 #   <home>/.local/bin is not in PATH: ~/.zshrc, ~/.bashrc or ~/.profile
 # It never writes ~/.claude/settings.json or ~/.claude.json and never prints
@@ -77,6 +78,7 @@ secret_file=
 join_code=${CCTG_JOIN_CODE:-}
 host=
 from_source=0
+skip_claude=0
 yes=0
 uninstall=0
 while [ $# -gt 0 ]; do
@@ -96,6 +98,7 @@ while [ $# -gt 0 ]; do
         --join) need_value "$@"; join_code=$2; shift 2 ;;
         --host) need_value "$@"; host=$2; shift 2 ;;
         --from-source) from_source=1; shift ;;
+        --skip-claude) skip_claude=1; shift ;;
         -y|--yes) yes=1; shift ;;
         --uninstall) uninstall=1; shift ;;
         -h|--help) usage; return 0 ;;
@@ -139,6 +142,7 @@ conf_dir=$root/claude
 env_file=$root/device.env
 wrap_dir=$home/.local/bin
 wrapper=$wrap_dir/claude-cctg
+codex_wrapper=$wrap_dir/codex-cctg
 
 tmp=$(mktemp -d)
 stty_saved=
@@ -152,6 +156,7 @@ if [ "$hub_mode" = 1 ]; then
     elif [ "$uninstall" = 1 ]; then
         uninstall_hub
     else
+        [ "$from_source" = 0 ] || die "--from-source requires --hub --local --from-source for a hub. Docker installs the published release."
         setup_hub
     fi
     return 0
@@ -163,7 +168,7 @@ fi
 
 check_paths
 read_settings
-offer_claude
+[ "$skip_claude" = 1 ] || offer_claude
 install_binary
 write_device_env
 [ -z "$join_code" ] || join_hub
@@ -176,13 +181,14 @@ fi
 say "checking the hub (cctg doctor):"
 "$exe" doctor </dev/null || say "the hub check failed; fix device.env and run $exe doctor again"
 offer_path
-say "done: run claude-cctg in a project folder"
+say "done: run claude-cctg or codex-cctg in a project folder"
 }
 
 usage() {
     cat <<'EOF'
-cctg installer. A device with Claude Code (Linux, macOS, Windows in Git
-Bash): the cctg binary, device.env, Claude Code files and claude-cctg.
+cctg installer for Linux, macOS and Windows in Git Bash.
+Installs cctg, device.env, Claude Code files, claude-cctg and codex-cctg.
+Install and sign in to the native Codex CLI separately.
 
   --hub-host HOST       the hub's host name or IP (ports 47291 and 47292)
   --agent-addr H:P      the hub's agent address (instead of --hub-host)
@@ -198,7 +204,8 @@ Bash): the cctg binary, device.env, Claude Code files and claude-cctg.
   --host NAME           this machine's name in the topic titles (CCTG_HOST);
                         in a container it is asked for, with --yes taken
                         from CCTG_HOST
-  --from-source         build with cargo from the clone this script is in
+  --from-source         build the client or --hub --local from this clone
+  --skip-claude         skip the Claude Code installer on a Codex-only device
   -y, --yes             ask nothing (also: install Claude Code when missing,
                         add ~/.local/bin to PATH in the shell's start file)
   --uninstall           remove what this script wrote
@@ -692,7 +699,7 @@ EOF
       { "hooks": [{ "type": "command", "command": "\"$c\" hook ToolStatus", "async": true }] }
     ],
     "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "\"$c\" hook ToolStatus", "async": true }] }],
-    "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "\"$c\" hook PermissionRequest", "timeout": 100 }] }],
+    "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "\"$c\" hook PermissionRequest", "timeout": 1830 }] }],
     "PreCompact": [{ "hooks": [{ "type": "command", "command": "\"$c\" hook PreCompact", "timeout": 5 }] }]
   }
 }
@@ -721,6 +728,12 @@ write_wrappers() {
     # closed). The flags of branch 0) are sandbox::profile::FLAGS.
     # Probe P2p (WSL): the profile's CLAUDE_CODE_SUBPROCESS_ENV_SCRUB acts,
     # branch 0) needs nothing more.
+    make_room "$codex_wrapper"
+    put "$codex_wrapper" 755 <<EOF
+#!/bin/sh
+# Native Codex with the local cctg adapter ($MARK).
+exec "$c" codex -- "\$@"
+EOF
     make_room "$wrapper"
     put "$wrapper" 755 <<EOF
 #!/bin/sh
@@ -755,6 +768,13 @@ EOF
         # The .cmd wrapper (used from cmd/PowerShell) is fail closed: it asks
         # sandbox-check --cmd and starts claude only for a profile or unmarked
         # folder. The :sandboxed flags are sandbox::profile::FLAGS.
+        make_room "$codex_wrapper.cmd"
+        printf '%s\r\n' \
+            '@echo off' \
+            "rem Native Codex with the local cctg adapter ($MARK)." \
+            "\"$cw\" codex -- %*" \
+            'exit /b %errorlevel%' \
+            | put "$codex_wrapper.cmd" 644
         make_room "$wrapper.cmd"
         printf '%s\r\n' \
             '@echo off' \
@@ -862,7 +882,7 @@ uninstall_all() {
         && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' reg query 'HKLM\SOFTWARE\cctg\sandbox' >/dev/null 2>&1; then
         die "the Windows sandbox is installed: first run \"$exe\" sandbox-uninstall (one UAC), then run this again"
     fi
-    for w in "$wrapper" "$wrapper.cmd"; do
+    for w in "$wrapper" "$wrapper.cmd" "$codex_wrapper" "$codex_wrapper.cmd"; do
         if [ -e "$w" ]; then
             if grep -q "$MARK" "$w" 2>/dev/null; then remove "$w"; else say "left $w (not written by this script)"; fi
         fi
@@ -1323,6 +1343,16 @@ check_autostart() {
     esac
 }
 
+client_installer() {
+    if [ "$from_source" = 1 ]; then
+        line="sh install.sh --from-source"
+    else
+        line="curl -fsSL https://raw.githubusercontent.com/$REPO/$RELEASE/install.sh | sh -s --"
+    fi
+    [ "$skip_claude" = 0 ] || line="$line --skip-claude"
+    printf '%s\n' "$line"
+}
+
 setup_local_hub() {
     local_hub_paths
     check_autostart
@@ -1368,7 +1398,7 @@ $listen_lines"
     # logon environment, not the installer's).
     code=$(unset CCTG_STATE_DIR; "$exe" hub --env-file "$(native "$hub_env")" code </dev/null) \
         || die "the hub is up but gave no join code; ask it: $exe hub --env-file $(native "$hub_env") code"
-    raw_line="curl -fsSL https://raw.githubusercontent.com/$REPO/$RELEASE/install.sh | sh -s --"
+    raw_line=$(client_installer)
     where=$(local_where)
     [ -z "$pin" ] || where="$where --pin $pin"
     say "the hub runs on this machine and starts at logon; its log: $(native "$hub_log")"

@@ -425,6 +425,12 @@ fn short(session: &str) -> &str {
 
 /// The text of the Resume message for `session`.
 pub fn resume_text(session: &str) -> String {
+    if let Some(id) = crate::wire::codex_thread(session) {
+        return format!(
+            "Сессия Codex завершена. В теме сохраняется до {MAX_BUFFERED} сообщений. \
+             Продолжить в терминале можно командой codex-cctg resume {id}"
+        );
+    }
     let text = format!(
         "Сессия {} завершилась. Сообщения из темы сохраняются (не больше {MAX_BUFFERED}) \
          и дойдут до первой сессии, которая оживёт в этой теме.\n\

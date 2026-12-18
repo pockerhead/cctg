@@ -531,7 +531,7 @@ const SECTIONS: [(BackgroundKind, &str, &str); 3] = [
 
 /// Appends one section per non-empty kind while the whole text stays within
 /// Telegram's limit; a section that does not fit shows as many tasks as fit
-/// and `└ … ещё N`.
+/// and a count. Shell always shows at most three rows.
 fn append_background(text: &mut String, tasks: &[TaskView]) {
     if tasks.is_empty() {
         return;
@@ -543,8 +543,10 @@ fn append_background(text: &mut String, tasks: &[TaskView]) {
             continue;
         }
         let header = format!("{header_name} · {}", group.len());
+        let shell = kind == BackgroundKind::Shell;
         let lines: Vec<String> = group
             .iter()
+            .take(if shell { 3 } else { group.len() })
             .map(|task| {
                 let label = crate::background::clean_label(&task.label)
                     .unwrap_or_else(|| fallback.to_owned());
@@ -556,7 +558,7 @@ fn append_background(text: &mut String, tasks: &[TaskView]) {
         if used >= limit {
             break;
         }
-        let section = section_text(&header, &lines, limit - used);
+        let section = section_text(&header, &lines, group.len(), shell, limit - used);
         if !section.is_empty() {
             text.push_str("\n\n");
             text.push_str(&section);
@@ -565,13 +567,25 @@ fn append_background(text: &mut String, tasks: &[TaskView]) {
 }
 
 /// One section: its header and as many task lines as fit in `budget` UTF-16
-/// units, with a `└ … ещё N` line when some were left out.
-fn section_text(header: &str, lines: &[String], budget: usize) -> String {
+/// units, reserving room for the exact number of hidden tasks.
+fn section_text(
+    header: &str,
+    lines: &[String],
+    total: usize,
+    shell: bool,
+    budget: usize,
+) -> String {
     if telegram_len(header) >= budget {
         return String::new();
     }
     let mut out = header.to_owned();
-    let total = lines.len();
+    let overflow = |n| {
+        if shell {
+            format!("\n└ +{n}")
+        } else {
+            format!("\n└ … ещё {n}")
+        }
+    };
     let mut shown = 0usize;
     for (index, line) in lines.iter().enumerate() {
         let remaining = total - index - 1;
@@ -579,7 +593,7 @@ fn section_text(header: &str, lines: &[String], budget: usize) -> String {
         let content = format!("{branch}{line}");
         let need = 1 + telegram_len(&content);
         let reserve = if remaining > 0 {
-            telegram_len(&format!("\n└ … ещё {remaining}"))
+            telegram_len(&overflow(remaining))
         } else {
             0
         };
@@ -592,7 +606,7 @@ fn section_text(header: &str, lines: &[String], budget: usize) -> String {
         }
     }
     if shown < total {
-        let more = format!("\n└ … ещё {}", total - shown);
+        let more = overflow(total - shown);
         if telegram_len(&out) + telegram_len(&more) <= budget {
             out.push_str(&more);
         } else {
@@ -1140,6 +1154,26 @@ mod tests {
     }
 
     #[test]
+    fn only_shells_fold_and_their_count_does_not_hide_other_sections() {
+        let mut tasks: Vec<_> = (0..5)
+            .map(|n| task(BackgroundKind::Shell, &format!("job-{n}"), n))
+            .collect();
+        tasks.extend((0..4).map(|_| task(BackgroundKind::Monitor, "watch", 0)));
+        tasks.push(task(BackgroundKind::Agent, "review", 0));
+        let (text, _) = render_with_tasks(&Phase::Thinking, None, Buttons::default(), &tasks);
+        assert!(text.contains("Shell · 5"), "{text}");
+        assert_eq!(text.matches("job-").count(), 3);
+        assert!(text.contains("└ +2\n\n"), "{text}");
+        assert_eq!(text.matches("watch ·").count(), 4);
+        assert!(text.contains("review ·"));
+        tasks.drain(0..2);
+        let (text, _) = render_with_tasks(&Phase::Thinking, None, Buttons::default(), &tasks);
+        assert!(text.contains("Shell · 3"));
+        assert!(!text.contains("└ +"));
+        assert!(text.contains("└ job-4 ·"));
+    }
+
+    #[test]
     fn without_tasks_the_status_is_exactly_as_before() {
         let cases = [
             (Phase::Idle, Some(metrics()), Buttons::default()),
@@ -1224,13 +1258,14 @@ mod tests {
             "{} units",
             telegram_len(&text)
         );
-        assert!(text.ends_with("└ … ещё 10"), "{text}");
+        assert!(text.ends_with("└ +57"), "{text}");
+        assert_eq!(text.matches("task number ").count(), 3);
         assert!(text.contains("🖥 Shell · 60"), "{text}");
         // Every finished section ends with the bottom branch.
         let lines: Vec<&str> = text.lines().collect();
         let more = lines
             .iter()
-            .position(|line| line.starts_with("└ … ещё"))
+            .position(|line| line.starts_with("└ +"))
             .unwrap();
         assert!(lines[more - 1].starts_with("├ "), "{text}");
     }

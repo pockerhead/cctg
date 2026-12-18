@@ -6,6 +6,7 @@ pub mod agent;
 pub mod background;
 pub mod channel;
 pub mod client;
+pub mod codex;
 pub mod compress;
 pub mod deploy;
 pub mod device;

@@ -48,7 +48,7 @@ pub const MAX_PER_SESSION: usize = 16;
 /// Turn files one session may keep; the rest of [`MAX_PER_SESSION`] stays
 /// for its start and end. A new turn event evicts the oldest: the newest
 /// answer matters most.
-pub const MAX_TURN_FILES: usize = MAX_PER_SESSION / 2;
+pub const MAX_TURN_FILES: usize = wire::MAX_REPLAY_TURNS;
 /// Files of all sessions together.
 pub const MAX_FILES: usize = 256;
 /// Bytes of one file. A `Stop` carries up to `hook::MAX_TEXT` (128 KiB) of
@@ -60,7 +60,7 @@ pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Older turn files are deleted unsent. Must stay below
 /// `hub::ingress::DEDUP_TTL`, so a copy of an event the hub took (only its
 /// answer was late) is still in the hub's dedup when it is sent again.
-pub const TURN_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+pub const TURN_MAX_AGE: Duration = wire::TURN_REPLAY_WINDOW;
 /// A `.tmp` this old belongs to a writer that died; a live one renames it
 /// within milliseconds.
 pub const TMP_GRACE: Duration = Duration::from_secs(60);

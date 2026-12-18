@@ -144,6 +144,47 @@ pub struct FileCall {
     pub caption: Option<String>,
 }
 
+impl FileCall {
+    pub(crate) fn parse(id: &Value, arguments: Option<&Value>) -> Result<Self, &'static str> {
+        let named = |value: &Value| {
+            value
+                .as_str()
+                .filter(|path| !path.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let field = |name: &str| {
+            arguments
+                .and_then(|arguments| arguments.get(name))
+                .filter(|value| !value.is_null())
+        };
+        let paths = match (field("path"), field("paths")) {
+            (Some(_), Some(_)) => return Err("send_file takes `path` or `paths`, not both"),
+            (None, Some(list)) => match list
+                .as_array()
+                .map(|list| list.iter().map(named).collect::<Option<Vec<String>>>())
+            {
+                Some(Some(paths)) if (2..=MAX_ALBUM).contains(&paths.len()) => paths,
+                _ => return Err(BAD_PATHS),
+            },
+            (path, None) => match path.and_then(named) {
+                Some(path) => vec![path],
+                None => return Err("send_file needs a non-empty `path` string"),
+            },
+        };
+        let caption = match arguments.and_then(|arguments| arguments.get("caption")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(caption)) if caption.trim().is_empty() => None,
+            Some(Value::String(caption)) => Some(cap(caption.clone(), MAX_CAPTION)),
+            Some(_) => return Err("`caption` must be a string"),
+        };
+        Ok(Self {
+            id: id.clone(),
+            paths,
+            caption,
+        })
+    }
+}
+
 mod replies;
 
 impl Server {
@@ -275,6 +316,8 @@ impl Server {
                 HubMsg::Registered { .. }
                 | HubMsg::Ping
                 | HubMsg::Bound { .. }
+                | HubMsg::CodexInput { .. }
+                | HubMsg::CodexDecision { .. }
                 | HubMsg::Rejected { .. }
                 | HubMsg::TranscriptRead { .. }
                 | HubMsg::SessionRead { .. }
@@ -431,45 +474,14 @@ impl Server {
     /// answered at once as tool errors.
     fn send_file(&mut self, id: &Value, arguments: Option<&Value>) -> Option<Vec<u8>> {
         let answer = |text: &str| Some(tool_answer(id, text, true));
-        let named = |value: &Value| {
-            value
-                .as_str()
-                .filter(|path| !path.trim().is_empty())
-                .map(str::to_owned)
-        };
-        let field = |name: &str| {
-            arguments
-                .and_then(|arguments| arguments.get(name))
-                .filter(|value| !value.is_null())
-        };
-        let paths = match (field("path"), field("paths")) {
-            (Some(_), Some(_)) => return answer("send_file takes `path` or `paths`, not both"),
-            (None, Some(list)) => match list
-                .as_array()
-                .map(|list| list.iter().map(named).collect::<Option<Vec<String>>>())
-            {
-                Some(Some(paths)) if (2..=MAX_ALBUM).contains(&paths.len()) => paths,
-                _ => return answer(BAD_PATHS),
-            },
-            (path, None) => match path.and_then(named) {
-                Some(path) => vec![path],
-                None => return answer("send_file needs a non-empty `path` string"),
-            },
-        };
-        let caption = match arguments.and_then(|arguments| arguments.get("caption")) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(caption)) if caption.trim().is_empty() => None,
-            Some(Value::String(caption)) => Some(cap(caption.clone(), MAX_CAPTION)),
-            Some(_) => return answer("`caption` must be a string"),
+        let call = match FileCall::parse(id, arguments) {
+            Ok(call) => call,
+            Err(error) => return answer(error),
         };
         if let Hub::Off(reason) = &self.hub {
             return answer(reason.text());
         }
-        self.file_calls.push(FileCall {
-            id: id.clone(),
-            paths,
-            caption,
-        });
+        self.file_calls.push(call);
         None
     }
 
@@ -524,7 +536,7 @@ const BAD_PATHS: &str =
 
 /// Exactly one of `path` and `paths` is checked by [`Server::send_file`]:
 /// the Messages API takes no `oneOf` at the top of a tool's input schema.
-fn send_file_tool() -> Value {
+pub(crate) fn send_file_tool() -> Value {
     json!({
         "name": SEND_FILE_TOOL,
         "description": "Sends a file of this machine to the user's Telegram topic of this \

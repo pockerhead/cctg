@@ -43,47 +43,51 @@ impl Origins {
         }
         self.through = end;
         for item in items {
-            let StreamItem::Channel {
-                private,
-                message_id,
-                thread_id,
-                prompt_id,
-            } = item
-            else {
-                continue;
-            };
-            let Some(prompt) = prompt_id
-                .as_ref()
-                .filter(|id| !id.is_empty() && id.len() <= crate::wire::MAX_PROMPT_ID)
-            else {
-                continue;
-            };
-            if *message_id <= self.evicted_through[usize::from(*private)] {
-                continue;
-            }
-            let mut candidates = self.handed.iter_mut().filter(|(o, _)| {
-                o.id == *message_id
-                    && o.place.chat.is_private() == *private
-                    && thread_id.is_none_or(|t| o.place.thread == Some(t))
+            self.channel(item);
+        }
+    }
+
+    /// Bind an authenticated native input before a request can overtake
+    /// transcript polling. The ordinary stream can confirm it again.
+    pub fn channel(&mut self, item: &StreamItem) -> Option<AnswerOrigin> {
+        let StreamItem::Channel {
+            private,
+            message_id,
+            thread_id,
+            prompt_id,
+        } = item
+        else {
+            return None;
+        };
+        let prompt = prompt_id
+            .as_ref()
+            .filter(|id| !id.is_empty() && id.len() <= crate::wire::MAX_PROMPT_ID)?;
+        if *message_id <= self.evicted_through[usize::from(*private)] {
+            return None;
+        }
+        let mut candidates = self.handed.iter_mut().filter(|(o, _)| {
+            o.id == *message_id
+                && o.place.chat.is_private() == *private
+                && thread_id.is_none_or(|t| o.place.thread == Some(t))
+        });
+        let target = candidates
+            .next()
+            .filter(|_| candidates.next().is_none())
+            .map(|(origin, pending)| {
+                *pending = false;
+                *origin
             });
-            let target = candidates
-                .next()
-                .filter(|_| candidates.next().is_none())
-                .map(|(origin, pending)| {
-                    *pending = false;
-                    *origin
-                });
-            if let Some((_, known)) = self.bound.iter_mut().find(|(id, _)| id == prompt) {
-                if *known != target {
-                    *known = None;
-                }
-            } else {
-                self.bound.push_back((prompt.clone(), target));
-                if self.bound.len() > KEEP {
-                    self.bound.pop_front();
-                }
+        if let Some((_, known)) = self.bound.iter_mut().find(|(id, _)| id == prompt) {
+            if *known != target {
+                *known = None;
+            }
+        } else {
+            self.bound.push_back((prompt.clone(), target));
+            if self.bound.len() > KEEP {
+                self.bound.pop_front();
             }
         }
+        target
     }
 
     /// Admission may fail; only the accepted turn consumes this evidence.

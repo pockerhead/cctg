@@ -1,7 +1,7 @@
 //! Active background tasks of a session: background shell commands
 //! (`Bash`, `PowerShell`), `Monitor` watches and subagents.
 //!
-//! The hub learns them from structured hook data only: `PostToolUse` of the
+//! The hub combines correlated shell exits from the agent with `PostToolUse` of the
 //! call that launches or stops one ([`BackgroundUpdate`]), and the
 //! `background_tasks` snapshot Claude Code puts into `Stop` and
 //! `SubagentStop` ([`BackgroundReport`]). The snapshot is authoritative for
@@ -25,8 +25,17 @@ use crate::wire::{BackgroundKind, BackgroundTask, BackgroundUpdate};
 
 /// Longest cleaned description kept from a hook or snapshot, in characters.
 pub const MAX_LABEL_CHARS: usize = 160;
-/// Active tasks kept per session; further launches are ignored.
+/// Active agents or monitors per kind. Shell bursts have a separate budget.
 pub const MAX_ACTIVE: usize = 64;
+pub const MAX_SHELLS: usize = 256;
+
+pub(crate) fn active_limit(kind: BackgroundKind) -> usize {
+    if kind == BackgroundKind::Shell {
+        MAX_SHELLS
+    } else {
+        MAX_ACTIVE
+    }
+}
 /// Ended task ids remembered per session, so late starts stay dead.
 const MAX_ENDED: usize = 256;
 /// Longest task id accepted (Claude Code shell/monitor ids and agent ids).
@@ -93,6 +102,9 @@ pub struct Task {
     kind: BackgroundKind,
     description: Option<String>,
     agent_type: Option<String>,
+    /// A shell notification is for one tool invocation, even if a task id
+    /// was subsequently reused. Snapshot-only tasks have no call id.
+    call: Option<String>,
     /// When the hub first saw the task: the elapsed time shown.
     started: Instant,
     /// The hook's clock of the event that first showed the task; fences stale
@@ -186,22 +198,210 @@ struct Ended {
     at_ms: u64,
 }
 
+/// The minimal proof of a launch kept over hub restarts. A saved launch
+/// alone is not evidence that a command still runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ShellRun {
+    id: String,
+    call: String,
+    description: Option<String>,
+    at_ms: u64,
+}
+
+fn valid_call(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// The background tasks of one session, in arrival order of their starts.
 #[derive(Debug, Default)]
 pub struct Tasks {
     active: Vec<Task>,
     ended: VecDeque<Ended>,
+    // Keep the first observation time. A replay must not make an old exit
+    // look newer than a later snapshot reusing the task id.
+    finished_shells: VecDeque<(String, String, u64)>,
+    /// Persisted launches being matched to their transcript after restart.
+    /// They are not shown until confirmed.
+    unconfirmed: Vec<ShellRun>,
     seen_snapshot: Option<u64>,
     next_order: u64,
 }
 
 impl Tasks {
+    pub(crate) fn restoring(saved: &[ShellRun]) -> Self {
+        Self {
+            unconfirmed: saved
+                .iter()
+                .take(MAX_SHELLS)
+                .filter(|s| is_task_id(&s.id) && valid_call(&s.call))
+                .cloned()
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     pub fn active(&self) -> &[Task] {
         &self.active
     }
 
     pub fn is_empty(&self) -> bool {
         self.active.is_empty()
+    }
+
+    /// A fast process can exit before the async launch hook even starts.
+    /// The pair, unlike two observations of the clock, orders that race.
+    pub(crate) fn tool_result(
+        &mut self,
+        call: &str,
+        change: &BackgroundUpdate,
+        at_ms: u64,
+        now: Instant,
+    ) {
+        let BackgroundUpdate::Start { task } = change else {
+            self.update(change, at_ms, now);
+            return;
+        };
+        if task.kind != BackgroundKind::Shell || !valid_call(call) {
+            self.update(change, at_ms, now);
+            return;
+        }
+        if let Some((_, _, finished_at)) = self
+            .finished_shells
+            .iter()
+            .find(|(id, c, _)| id == &task.id && c == call)
+        {
+            // The snapshot may have reached us before the launch hook.
+            // Only a snapshot between this launch and its first observed
+            // exit can be reconciled here. A later one is a different run.
+            if self
+                .seen_snapshot
+                .is_some_and(|at| at >= at_ms && at <= *finished_at)
+                && self.active.iter().any(|a| {
+                    a.id == task.id
+                        && a.kind == BackgroundKind::Shell
+                        && a.call.is_none()
+                        && a.started_ms >= at_ms
+                })
+            {
+                self.end(&task.id, *finished_at);
+            }
+            return;
+        }
+        if self.seen_snapshot.is_some_and(|at| at > at_ms)
+            && !self.active.iter().any(|a| a.id == task.id)
+        {
+            return;
+        }
+        if self
+            .unconfirmed
+            .iter()
+            .any(|s| s.id == task.id && s.call != call && s.at_ms >= at_ms)
+        {
+            return;
+        }
+        self.unconfirmed.retain(|s| s.id != task.id);
+        if let Some(pos) = self.active.iter().position(|a| a.id == task.id) {
+            let old = &self.active[pos];
+            if old.kind != BackgroundKind::Shell {
+                return;
+            }
+            if old.call.as_deref().is_some_and(|c| c != call) {
+                if old.started_ms >= at_ms {
+                    return;
+                }
+                self.active.remove(pos);
+            }
+        }
+        self.start_task(task, at_ms, now);
+        if let Some(active) = self.active.iter_mut().find(|a| a.id == task.id) {
+            active.call = Some(call.to_owned());
+        }
+    }
+
+    pub(crate) fn saved_shells(&self) -> Vec<ShellRun> {
+        self.unconfirmed
+            .iter()
+            .cloned()
+            .chain(self.active.iter().filter_map(|task| {
+                let call = task.call.clone()?;
+                Some(ShellRun {
+                    id: task.id.clone(),
+                    call,
+                    description: task.description.clone(),
+                    at_ms: task.started_ms,
+                })
+            }))
+            .take(MAX_SHELLS)
+            .collect()
+    }
+
+    /// The agent sends only confirmed terminal pairs. It also reports
+    /// unmatched launches, used solely to recover known runs after a restart.
+    /// A missing record (compaction, rotation or a partial read) ends nothing.
+    pub(crate) fn observe_shells(
+        &mut self,
+        live: &[(String, String)],
+        finished: Vec<(String, String)>,
+        at_ms: u64,
+        now: Instant,
+    ) {
+        for (id, call) in finished.into_iter().take(MAX_ENDED) {
+            if !is_task_id(&id) || !valid_call(&call) {
+                continue;
+            }
+            let matches = |run: &ShellRun| run.id == id && run.call == call;
+            let pending = self.unconfirmed.iter().any(matches);
+            self.unconfirmed.retain(|run| !matches(run));
+            let count = self.active.len();
+            self.active.retain(|task| {
+                task.id != id
+                    || task.kind != BackgroundKind::Shell
+                    || task.call.as_deref() != Some(call.as_str())
+            });
+            if pending || count != self.active.len() {
+                self.remember_ended(&id, at_ms);
+            }
+            if !self
+                .finished_shells
+                .iter()
+                .any(|(task, tool, _)| task == &id && tool == &call)
+            {
+                if self.finished_shells.len() == MAX_ENDED {
+                    self.finished_shells.pop_front();
+                }
+                self.finished_shells.push_back((id, call, at_ms));
+            }
+        }
+        for (id, call) in live.iter().take(MAX_SHELLS) {
+            if !is_task_id(id) || !valid_call(call) {
+                continue;
+            }
+            if let Some(pos) = self
+                .unconfirmed
+                .iter()
+                .position(|s| &s.id == id && &s.call == call)
+            {
+                let run = self.unconfirmed.remove(pos);
+                let task = BackgroundTask {
+                    id: run.id,
+                    kind: BackgroundKind::Shell,
+                    description: run.description,
+                    agent_type: None,
+                };
+                self.tool_result(call, &BackgroundUpdate::Start { task }, run.at_ms, now);
+            }
+            if let Some(task) = self
+                .active
+                .iter_mut()
+                .find(|t| t.kind == BackgroundKind::Shell && &t.id == id && t.call.is_none())
+            {
+                task.call = Some(call.clone());
+            }
+        }
     }
 
     /// A `PostToolUse` change. `at_ms` is the hook's wall clock.
@@ -320,6 +520,7 @@ impl Tasks {
         if !is_task_id(id) {
             return;
         }
+        self.unconfirmed.retain(|s| s.id != id || s.at_ms > at_ms);
         if let Some(position) = self.active.iter().position(|task| task.id == id) {
             // A stop older than the start it raced is from an earlier life
             // of the id and must not end the newer task.
@@ -364,6 +565,26 @@ impl Tasks {
                 listed.push(task);
             }
         }
+        self.unconfirmed.retain(|run| {
+            run.at_ms > at_ms
+                || listed
+                    .iter()
+                    .any(|t| t.kind == BackgroundKind::Shell && t.id == run.id)
+        });
+        let gone: Vec<String> = self
+            .active
+            .iter()
+            .filter(|task| {
+                task.started_ms <= at_ms
+                    && stopping != Some(task.id.as_str())
+                    && !listed.iter().any(|other| other.id == task.id)
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        for id in gone {
+            self.active.retain(|task| task.id != id);
+            self.remember_ended(&id, at_ms);
+        }
         for task in &listed {
             // A snapshot older than a task's own start cannot describe that
             // newer instance of the id.
@@ -391,20 +612,18 @@ impl Tasks {
                 at_ms,
                 now,
             );
-        }
-        let gone: Vec<String> = self
-            .active
-            .iter()
-            .filter(|task| {
-                task.started_ms <= at_ms
-                    && stopping != Some(task.id.as_str())
-                    && !listed.iter().any(|other| other.id == task.id)
-            })
-            .map(|task| task.id.clone())
-            .collect();
-        for id in gone {
-            self.active.retain(|task| task.id != id);
-            self.remember_ended(&id, at_ms);
+            if task.kind == BackgroundKind::Shell
+                && let Some(index) = self
+                    .unconfirmed
+                    .iter()
+                    .position(|s| s.id == task.id && s.at_ms <= at_ms)
+                && let Some(active) = self
+                    .active
+                    .iter_mut()
+                    .find(|t| t.id == task.id && t.kind == task.kind)
+            {
+                active.call = Some(self.unconfirmed.remove(index).call);
+            }
         }
     }
 
@@ -447,7 +666,7 @@ impl Tasks {
             return;
         }
         self.forget_ended(id, at_ms);
-        if self.active.len() >= MAX_ACTIVE {
+        if self.active.iter().filter(|task| task.kind == kind).count() >= active_limit(kind) {
             return;
         }
         self.next_order = self.next_order.wrapping_add(1);
@@ -456,6 +675,7 @@ impl Tasks {
             kind,
             description,
             agent_type,
+            call: None,
             started: now,
             started_ms: at_ms,
             meta_ms: at_ms,
@@ -482,6 +702,24 @@ impl Tasks {
     fn forget_ended(&mut self, id: &str, at_ms: u64) {
         self.ended
             .retain(|ended| ended.id != id || ended.at_ms >= at_ms);
+    }
+
+    /// A complete app-server backgroundTerminals/list (all pages).
+    /// It says nothing about agents, monitors or ordinary foreground tools.
+    pub(crate) fn shell_snapshot(&mut self, tasks: &[BackgroundTask], now: Instant) {
+        let shell = |t: &BackgroundTask| t.kind == BackgroundKind::Shell && is_task_id(&t.id);
+        self.active.retain(|a| {
+            a.kind != BackgroundKind::Shell || tasks.iter().any(|t| shell(t) && t.id == a.id)
+        });
+        for task in tasks.iter().filter(|t| shell(t)).take(MAX_SHELLS) {
+            if !self
+                .active
+                .iter()
+                .any(|a| a.id == task.id && a.kind != BackgroundKind::Shell)
+            {
+                self.start_task(task, crate::wire::wall_ms(), now);
+            }
+        }
     }
 
     /// The next instant the displayed seconds of any active task change.
@@ -743,16 +981,77 @@ mod tests {
     }
 
     #[test]
+    fn a_full_shell_section_cannot_starve_other_kinds_or_its_replacement() {
+        let mut tasks = Tasks::default();
+        let at = now();
+        for n in 0..MAX_SHELLS {
+            tasks.start(&task(&format!("t{n}"), Shell, "one"), 1, at);
+        }
+        tasks.agent_start("agent", "Test", 2, at);
+        tasks.start(&task("monitor", Monitor, "watch"), 2, at);
+        assert_eq!(tasks.active().len(), MAX_SHELLS + 2);
+        tasks.snapshot(&[task("new", Shell, "replacement")], 3, at, None);
+        assert_eq!(tasks.active()[0].id(), "new");
+    }
+
+    #[test]
+    fn a_delayed_launch_can_prove_the_exit_of_a_snapshot_only_shell() {
+        let now = now();
+        let launch = BackgroundUpdate::Start {
+            task: task("s", Shell, "one"),
+        };
+        let exit = || vec![("s".to_owned(), "c".to_owned())];
+        let mut tasks = Tasks::default();
+        tasks.snapshot(&[task("s", Shell, "one")], 20, now, None);
+        tasks.observe_shells(&[], exit(), 30, now);
+        assert_eq!(
+            tasks.active().len(),
+            1,
+            "id alone cannot identify the launch"
+        );
+        tasks.tool_result("c", &launch, 10, now);
+        assert!(tasks.is_empty());
+        tasks.snapshot(&[task("s", Shell, "new")], 40, now, None);
+        tasks.observe_shells(&[], exit(), 50, now);
+        tasks.tool_result("c", &launch, 10, now);
+        assert_eq!(
+            tasks.views(now)[0].label,
+            "new",
+            "a repeated exit cannot advance its clock"
+        );
+    }
+
+    #[test]
+    fn old_shell_completion_does_not_remove_a_new_snapshot_generation() {
+        let mut tasks = Tasks::default();
+        let now = now();
+        let run = |call: &str| ("s".to_owned(), call.to_owned());
+        let change = BackgroundUpdate::Start {
+            task: task("s", Shell, "one"),
+        };
+        tasks.tool_result("old", &change, 1, now);
+        tasks.observe_shells(&[], vec![run("old")], 2, now);
+        tasks.snapshot(&[task("s", Shell, "late")], 1, now, None);
+        assert!(tasks.is_empty());
+        tasks.snapshot(&[task("s", Shell, "two")], 3, now, None);
+        tasks.observe_shells(&[], vec![run("old")], 4, now);
+        assert_eq!(tasks.views(now)[0].label, "two");
+        tasks.observe_shells(&[run("new")], vec![], 5, now);
+        tasks.observe_shells(&[], vec![run("new")], 6, now);
+        assert!(tasks.is_empty());
+    }
+
+    #[test]
     fn active_tasks_are_bounded() {
         let mut tasks = Tasks::default();
         let at = now();
-        for index in 0..MAX_ACTIVE + 5 {
+        for index in 0..MAX_SHELLS + 5 {
             tasks.start(
                 &task(&format!("t{index}"), Shell, "x"),
                 index as u64 + 1,
                 at,
             );
         }
-        assert_eq!(tasks.active().len(), MAX_ACTIVE);
+        assert_eq!(tasks.active().len(), MAX_SHELLS);
     }
 }

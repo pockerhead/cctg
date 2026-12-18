@@ -512,6 +512,46 @@ pub enum SessionKind {
     },
 }
 
+/// The audience when each native turn began. A turn entirely offline
+/// may use only the intersection of the audiences known since attach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CodexAudience {
+    pub offline: Vec<Place>,
+    pub turns: Vec<(String, Vec<Place>)>,
+}
+
+impl CodexAudience {
+    pub(crate) fn remember(&mut self, turn: &str, places: Vec<Place>) {
+        self.offline.retain(|place| places.contains(place));
+        if self.turns.iter().any(|(id, _)| id == turn) {
+            return;
+        }
+        // One active turn plus the device's undelivered answers.
+        if self.turns.len() > crate::wire::MAX_REPLAY_TURNS {
+            self.turns.remove(0);
+        }
+        self.turns.push((turn.to_owned(), places));
+    }
+
+    pub(crate) fn for_turn(&self, turn: &str) -> Vec<Place> {
+        self.turns
+            .iter()
+            .find(|(id, _)| id == turn)
+            .map_or_else(|| self.offline.clone(), |(_, places)| places.clone())
+    }
+}
+
+/// An adapter replacement may carry already spooled turn answers across
+/// one generation, only to the same physical topics. No answer text on disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CodexRecovery {
+    pub instance: u64,
+    pub slot: SlotId,
+    pub audience: CodexAudience,
+    pub events: Vec<crate::wire::EventId>,
+    pub until_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub host: String,
@@ -521,6 +561,24 @@ pub struct SessionEntry {
     pub slot: Option<SlotId>,
     #[serde(default)]
     pub transcript_path: String,
+    /// Recovered only after the agent confirms the same tool invocations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shell_runs: Vec<crate::background::ShellRun>,
+    /// The authenticated device and adapter generation of a native thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex: Option<(Option<String>, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_audience: Option<CodexAudience>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_recovery: Option<CodexRecovery>,
+    /// Each active child keeps its spawning input's address even if the
+    /// parent's turn finishes or a different Telegram topic sends a prompt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) codex_children: BTreeMap<String, Option<(Place, i64)>>,
+    /// Last user message actually handed to this run, for an open turn's
+    /// permission alerts. Keep its exact view across a hub restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) alert_reply: Option<(Place, i64)>,
     #[serde(default)]
     pub claude_pid: Option<u32>,
     #[serde(default)]
@@ -1437,6 +1495,7 @@ impl Registry {
         session: &str,
         host: &str,
         cwd: &str,
+        enrolled: Option<&str>,
         clear_pid: Option<u32>,
         clear_slot: Option<SlotId>,
     ) -> SlotId {
@@ -1458,6 +1517,16 @@ impl Registry {
             Some(own) => (
                 self.slots[own.0].folder_key.clone(),
                 self.slots[own.0].folder_name.clone(),
+            ),
+            // Never inherit a Claude topic's sharing, buffer, transcript
+            // reader or ordinal. Two enrolled machines may share a hostname.
+            None if crate::wire::codex_thread(session).is_some() => (
+                format!(
+                    "codex://{}/{}",
+                    enrolled.unwrap_or("shared"),
+                    folder_key(cwd)
+                ),
+                format!("Codex · {}", folder_name(cwd)),
             ),
             None => (folder_key(cwd), folder_name(cwd)),
         };
@@ -1785,7 +1854,14 @@ impl Registry {
                     false
                 };
                 let clear_pid = claude_pid.filter(|_| clear);
-                let id = self.allocate(session, &post.host, &post.cwd, clear_pid, clear_slot);
+                let id = self.allocate(
+                    session,
+                    &post.host,
+                    &post.cwd,
+                    post.enrolled.as_deref(),
+                    clear_pid,
+                    clear_slot,
+                );
                 self.occupy(id, session, source == Some("resume"));
                 self.release_elsewhere(session, id);
                 // A session takes an archived slot back (TASK-074).
@@ -1813,6 +1889,12 @@ impl Registry {
                 kind: kind.clone(),
                 slot,
                 transcript_path: String::new(),
+                shell_runs: Vec::new(),
+                codex: None,
+                codex_audience: None,
+                codex_recovery: None,
+                codex_children: BTreeMap::new(),
+                alert_reply: None,
                 claude_pid: None,
                 title: None,
                 ended: false,
@@ -1828,6 +1910,10 @@ impl Registry {
                 deferred_slot_heal: false,
                 restart_agents: Vec::new(),
             });
+        if entry.ended || (claude_pid.is_some() && entry.claude_pid != claude_pid) {
+            entry.shell_runs.clear();
+            entry.alert_reply = None;
+        }
         let promoted = entry.kind != kind && kind == SessionKind::TopLevel;
         if promoted {
             entry.block = None;

@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "cctg",
     version = cctg::client::LONG_VERSION,
-    about = "Claude Code Telegram bridge"
+    about = "Telegram bridge for Claude Code and Codex"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -65,6 +65,13 @@ enum Command {
     Run {
         /// Arguments for claude, after `--`.
         #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Run native Codex with Telegram, list threads or attach to a live one.
+    #[command(after_help = cctg::codex::LAUNCH_HELP)]
+    Codex {
+        /// [--list | --list-live | --attach UUID | --headless] [Codex arguments]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Print the command that registers `cctg agent` with Claude Code at
@@ -211,7 +218,15 @@ async fn main() -> anyhow::Result<()> {
         Err(error) => error.exit(),
     };
     // A supervisor with a log file sets its log up once it holds its lock.
-    if !matches!(
+    if matches!(&cli.command, Command::Codex { .. }) {
+        // Keep the terminal free of link and transfer progress lines.
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .try_init();
+    } else if !matches!(
         &cli.command,
         Command::Supervise {
             log_file: Some(_),
@@ -315,6 +330,11 @@ async fn main() -> anyhow::Result<()> {
             }));
             let code = tokio::spawn(cctg::agent::run_stdio()).await.unwrap_or(0);
             // At once: the stdin reader thread may still be blocked.
+            std::process::exit(code);
+        }
+        Command::Codex { args } => {
+            std::panic::set_hook(Box::new(|_| eprintln!("cctg codex: internal error")));
+            let code = cctg::codex::run(args).await?;
             std::process::exit(code);
         }
         Command::Run { args } => {

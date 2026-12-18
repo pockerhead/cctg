@@ -87,7 +87,8 @@ pub const MAX_PERMISSION_WAITS: usize = 16;
 /// Longest wait for the hub's answer to a `PermissionRequest` hook. The slot
 /// actor gives up earlier (`slots::HOOK_ANSWER_WAIT`); this only bounds a
 /// request the actor never answers.
-pub const PERMISSION_WAIT_CAP: Duration = Duration::from_secs(95);
+pub const PERMISSION_WAIT_CAP: Duration =
+    super::slots::HOOK_ANSWER_WAIT.saturating_add(Duration::from_secs(5));
 /// Longest wait for the hub's answers to an `AskUserQuestion` hook; the slot
 /// actor gives up earlier (`slots::QUESTION_WAIT`).
 pub const QUESTION_WAIT_CAP: Duration = Duration::from_secs(305);
@@ -330,6 +331,16 @@ pub enum AgentEvent {
         /// Shared with the connection's writer ([`CancelledFiles`]).
         cancelled_files: CancelledFiles,
     },
+    /// A Codex session has no Claude hook or Claude PID. Only this
+    /// authenticated registration can open its reserved namespace.
+    CodexRegistered {
+        conn: u64,
+        register: Register,
+        instance: u64,
+        replay: Vec<wire::EventId>,
+        to_agent: mpsc::Sender<HubMsg>,
+        cancelled_files: CancelledFiles,
+    },
     /// A `reply`, `permission_request` or `permission_ack` after registration.
     Message {
         conn: u64,
@@ -534,7 +545,7 @@ struct FrontLink {
 
 /// What a `hello` opens.
 enum Handoff {
-    Agent(Who, Register),
+    Agent(Who, Box<Register>, Option<(u64, Vec<wire::EventId>)>),
     Frontend(Who),
 }
 
@@ -632,7 +643,26 @@ async fn agent_session(
             .await
             .map_err(|_| Rejection::Protocol)?;
         let result = match wire::decode::<AgentMsg>(&line) {
-            Ok(AgentMsg::Register(register)) => Ok(Some(Handoff::Agent(who, register))),
+            Ok(AgentMsg::Register(register))
+                if wire::codex_thread(&register.session_id).is_none() =>
+            {
+                Ok(Some(Handoff::Agent(who, Box::new(register), None)))
+            }
+            Ok(AgentMsg::RegisterCodex {
+                register,
+                instance,
+                replay,
+            }) if replay.len() <= wire::MAX_REPLAY_TURNS
+                && wire::codex_thread(&register.session_id).is_some()
+                && register.claude_pid.is_none()
+                && !register.cwd.is_empty() =>
+            {
+                Ok(Some(Handoff::Agent(
+                    who,
+                    Box::new(register),
+                    Some((instance, replay)),
+                )))
+            }
             Err(WireError::Version) => Err(Rejection::Version),
             _ => Err(Rejection::Protocol),
         };
@@ -640,8 +670,8 @@ async fn agent_session(
         result
     })
     .await;
-    let (who, mut register) = match handshake {
-        Ok(Ok(Some(Handoff::Agent(who, register)))) => (who, register),
+    let (who, mut register, codex) = match handshake {
+        Ok(Ok(Some(Handoff::Agent(who, register, codex)))) => (who, *register, codex),
         Ok(Ok(Some(Handoff::Frontend(who)))) => {
             drop(pre_auth.unauthenticated);
             drop(pre_auth.peer_place);
@@ -694,11 +724,21 @@ async fn agent_session(
         close: close.clone(),
         last_id: None,
     });
-    let registered = AgentEvent::Registered {
-        conn,
-        register,
-        to_agent,
-        cancelled_files: cancelled_files.clone(),
+    let registered = match codex {
+        Some((instance, replay)) => AgentEvent::CodexRegistered {
+            conn,
+            register,
+            instance,
+            replay,
+            to_agent,
+            cancelled_files: cancelled_files.clone(),
+        },
+        None => AgentEvent::Registered {
+            conn,
+            register,
+            to_agent,
+            cancelled_files: cancelled_files.clone(),
+        },
     };
     // This hub takes files from agents (TASK-032), also as albums (TASK-059),
     // keeps a heartbeat with those that want one (TASK-049), and grants the
@@ -746,6 +786,8 @@ async fn agent_session(
                         | AgentMsg::FrontFileDone { .. }
                         | AgentMsg::FrontFileReady { .. }
                         | AgentMsg::SessionAnswer { .. }
+                        | AgentMsg::Codex { .. }
+                        | AgentMsg::ShellState { .. }
                         | AgentMsg::StatusLine { .. }
                         | AgentMsg::SandboxAnswer { .. }),
                     )))) => {
@@ -1324,6 +1366,10 @@ async fn permission_request(
     revoked: impl Future<Output = ()>,
 ) {
     let post = match wire::decode_permission(body) {
+        // Native interactive requests must arrive on their bound agent link.
+        Ok(post) if wire::codex_thread(&post.session_id).is_some() => {
+            return respond(&mut stream, Status::Forbidden, &[]).await;
+        }
         Ok(post) => post,
         Err(error) => {
             debug!(%error, "permission hook body rejected");
@@ -1378,6 +1424,10 @@ async fn question_request(
         return respond(&mut stream, Status::NotFound, &[]).await;
     };
     let post = match wire::decode_question(body) {
+        // Native interactive requests must arrive on their bound agent link.
+        Ok(post) if wire::codex_thread(&post.session_id).is_some() => {
+            return respond(&mut stream, Status::Forbidden, &[]).await;
+        }
         Ok(post) => post,
         Err(error) => {
             debug!(%error, "question hook body rejected");
@@ -3363,12 +3413,15 @@ mod tests {
         let devices = Devices::open(dir.path(), Some(secret())).unwrap();
         let (_, addr, _agents, _hooks) = device_hub(&devices).await;
         let raw = join_request(&join_body("ABCD-EFGH-JKMN-PQRS"), None);
-        let mut refused = Vec::new();
-        for n in 0..MAX_HOOK_REQUESTS {
+        // A series of 64 loopback connects can itself exceed AUTH_FAIL_DELAY
+        // on WSL. Open the sockets together before starting the refusals.
+        let mut refused = futures_util::future::join_all((0..MAX_HOOK_REQUESTS).map(|n| {
             let source = IpAddr::from([127, 0, 3, 2 + u8::try_from(n).unwrap()]);
-            let mut stream = connect_from(source, addr).await;
+            connect_from(source, addr)
+        }))
+        .await;
+        for stream in &mut refused {
             stream.write_all(&raw).await.unwrap();
-            refused.push(stream);
         }
         // Read and in their pause (250 ms), each still holding its place.
         tokio::time::sleep(Duration::from_millis(100)).await;

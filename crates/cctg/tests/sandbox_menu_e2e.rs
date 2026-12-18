@@ -553,6 +553,7 @@ impl Agent {
                 version: "0.1.36".into(),
                 build: "e2e".into(),
                 self_update: true,
+                permission_modes: false,
             }),
             files: false,
             session_reads: false,

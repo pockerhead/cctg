@@ -59,7 +59,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, warn};
 
-use crate::background::{MAX_ACTIVE as MAX_BACKGROUND_TASKS, clean_label, is_task_id};
+use crate::background::{MAX_ACTIVE, active_limit, clean_label, is_task_id};
 use crate::device::{self, DeviceConfig};
 use crate::proctree::{self, Lineage};
 use crate::spool;
@@ -104,9 +104,9 @@ const MAX_CALL_LINE: usize = 512;
 pub const PERMISSION_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// [`PERMISSION_CONNECT_TIMEOUT`] over TLS.
 pub const TLS_PERMISSION_CONNECT_TIMEOUT: Duration = Duration::from_millis(1000);
-/// Longest wait for the hub's answer, under the `"timeout": 100` the
-/// settings give this hook; the hub itself gives up after 90 s.
-pub const PERMISSION_WAIT: Duration = Duration::from_secs(97);
+/// Allow the hub's answer to arrive before the installed hook timeout.
+pub const PERMISSION_WAIT: Duration =
+    crate::hub::ingress::PERMISSION_WAIT_CAP.saturating_add(Duration::from_secs(5));
 /// Cap of the description and of the input preview, in bytes: Telegram
 /// shows at most 4096 characters of the prompt anyway.
 pub const MAX_PREVIEW: usize = 4 << 10;
@@ -823,6 +823,8 @@ fn background_report(
     stopping: Option<&str>,
 ) -> Option<BackgroundReport> {
     let raw = raw?;
+    let mut counts = [0; 3];
+    let mut seen = std::collections::HashSet::new();
     let tasks = raw
         .into_iter()
         .filter_map(|task| {
@@ -833,13 +835,23 @@ fn background_report(
             if stopping == Some(id.as_str()) {
                 return None;
             }
-            let kind = match task.kind.as_deref() {
-                Some("shell") => BackgroundKind::Shell,
-                Some("monitor") => BackgroundKind::Monitor,
-                Some("subagent") => BackgroundKind::Agent,
+            let (kind, count) = match task.kind.as_deref() {
+                Some("shell") => (BackgroundKind::Shell, &mut counts[0]),
+                Some("monitor") => (BackgroundKind::Monitor, &mut counts[1]),
+                Some("subagent") => (BackgroundKind::Agent, &mut counts[2]),
                 _ => return None,
             };
-            let description = task.description.as_deref().and_then(clean_label);
+            if *count >= active_limit(kind) || !seen.insert(id.clone()) {
+                return None;
+            }
+            *count += 1;
+            // Keep the remaining ids, without risking an oversized Stop
+            // alongside a fully escaped answer and the other two sections.
+            let description = if *count <= MAX_ACTIVE {
+                task.description.as_deref().and_then(clean_label)
+            } else {
+                None
+            };
             let agent_type = if kind == BackgroundKind::Agent {
                 task.agent_type.as_deref().and_then(clean_label)
             } else {
@@ -852,7 +864,6 @@ fn background_report(
                 agent_type,
             })
         })
-        .take(MAX_BACKGROUND_TASKS)
         .collect();
     Some(BackgroundReport { tasks })
 }
@@ -2324,6 +2335,44 @@ mod build_tests {
             "tool_input": input,
             "tool_response": response,
         })
+    }
+
+    #[test]
+    fn large_background_snapshot_preserves_counts_beside_maximum_escaped_answer() {
+        let mut raw = vec![];
+        let label = "\u{20000}".repeat(crate::background::MAX_LABEL_CHARS);
+        for (kind, count) in [
+            ("shell", crate::background::MAX_SHELLS),
+            ("monitor", MAX_ACTIVE),
+            ("subagent", MAX_ACTIVE),
+        ] {
+            for i in 0..count {
+                raw.push(RawBackgroundTask {
+                    id: Some(format!("{kind}-{i:054}")),
+                    kind: Some(kind.into()),
+                    status: Some("running".into()),
+                    description: Some(label.clone()),
+                    agent_type: Some(label.clone()),
+                });
+            }
+        }
+        let report = background_report(Some(raw), None).unwrap();
+        assert_eq!(
+            report.tasks.len(),
+            crate::background::MAX_SHELLS + 2 * MAX_ACTIVE
+        );
+        let post = HookPost::new(
+            "host".into(),
+            "s".into(),
+            "/project".into(),
+            "tr".into(),
+            HookEvent::Stop {
+                prompt_id: Some("p".into()),
+                last_assistant_message: Some("\u{0001}".repeat(MAX_TEXT)),
+                background: Some(report),
+            },
+        );
+        assert!(serde_json::to_vec(&post).unwrap().len() < crate::wire::MAX_HOOK_BODY);
     }
 
     #[test]

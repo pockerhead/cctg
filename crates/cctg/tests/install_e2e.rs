@@ -497,6 +497,17 @@ fn install_update_and_uninstall_a_device() {
         documented["hooks"]["PreCompact"][0]["hooks"][0]["command"].clone();
     assert_eq!(installed, documented["hooks"]["PreCompact"]);
 
+    let codex = run.wrapper().with_file_name("codex-cctg");
+    let launcher = std::fs::read_to_string(&codex).unwrap();
+    assert!(launcher.contains("cctg-install") && launcher.contains(" codex -- \"$@\""));
+    assert_eq!(
+        settings["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"],
+        1830
+    );
+    if cfg!(windows) {
+        let cmd = std::fs::read_to_string(codex.with_extension("cmd")).unwrap();
+        assert!(cmd.starts_with("@echo off\r\n") && cmd.contains(" codex -- %*\r\n"));
+    }
     let wrapper = std::fs::read_to_string(run.wrapper()).unwrap();
     assert!(
         wrapper.contains("cctg-install") && wrapper.contains(" run -- --mcp-config "),
@@ -692,6 +703,8 @@ fn install_update_and_uninstall_a_device() {
         conf.join("settings.json"),
         run.cctg_dir().join("device.env"),
         run.wrapper().with_file_name("claude-cctg.cmd"),
+        codex.with_extension("cmd"),
+        codex,
         aside.clone(),
     ] {
         assert!(!gone.exists(), "{} left: {text}", gone.display());
@@ -1086,6 +1099,27 @@ fn from_source_builds_with_cargo_in_the_clone() {
     assert!(output.status.success(), "{text}");
     assert!(text.contains("took the secret"), "{text}");
     assert_eq!(std::fs::read(run.exe()).unwrap(), this_build());
+}
+
+#[test]
+fn source_hub_does_not_install_the_release_client_or_docker_image() {
+    let root = Root::new("source-hub");
+    let run = Run::new(&root);
+    let (output, text) = run.install(&["--hub", "--from-source", "--yes"]);
+    assert!(!output.status.success());
+    assert!(text.contains("--hub --local --from-source"), "{text}");
+    let parts = script_parts(&["REPO", "RELEASE"], &["client_installer"]);
+    let command = format!(
+        "set -eu\n{parts}from_source=1\nskip_claude=1\nclient_installer\n\
+         skip_claude=0\nclient_installer\nfrom_source=0\nclient_installer\n"
+    );
+    let output = common::output(shell().arg("-c").arg(command)).unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines[0], "sh install.sh --from-source --skip-claude");
+    assert_eq!(lines[1], "sh install.sh --from-source");
+    assert!(lines[2].contains(&format!("/{}/install.sh | sh -s --", release_tag())));
 }
 
 #[test]

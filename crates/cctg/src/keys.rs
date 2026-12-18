@@ -35,6 +35,15 @@ use std::time::Duration;
 
 use crate::wire::ConsoleKey;
 
+mod permissions;
+
+pub(crate) fn permission_command(text: &str) -> bool {
+    matches!(
+        text.split_whitespace().next(),
+        Some("/permission" | "/permissions")
+    )
+}
+
 /// Where the agent presses and types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -491,6 +500,13 @@ pub fn type_line(target: &Target, text: &str) -> Typed {
 /// panel that shows up is read and closed with Esc (it waits for Esc and
 /// blocks the terminal otherwise). Blocking, up to about three seconds.
 pub fn type_command(target: &Target, text: &str) -> (Typed, Option<String>) {
+    if permission_command(text) {
+        let Some(mut terminal) = open(target) else {
+            return (Typed::Failed, None);
+        };
+        let args: Vec<_> = text.split_whitespace().skip(1).collect();
+        return permissions::command(terminal.as_mut(), &args, Duration::from_millis(100));
+    }
     type_and_watch(target, text, After::Panel)
 }
 
@@ -513,6 +529,9 @@ trait Terminal {
     /// Writes `text` as key presses: `\r` is Enter, `\u{8}` Backspace,
     /// `\u{1b}` Esc.
     fn write(&mut self, text: &str) -> bool;
+    fn cycle_permission(&mut self) -> bool {
+        self.write("\x1b[Z")
+    }
 }
 
 fn open(target: &Target) -> Option<Box<dyn Terminal>> {
@@ -696,6 +715,10 @@ impl Terminal for Attached {
     fn write(&mut self, text: &str) -> bool {
         write_text(text)
     }
+
+    fn cycle_permission(&mut self) -> bool {
+        write_console("\t", true)
+    }
 }
 
 /// One console attachment at a time in this process: [`press`] and
@@ -711,6 +734,11 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 /// process is attached to.
 #[cfg(windows)]
 pub fn write_text(text: &str) -> bool {
+    write_console(text, false)
+}
+
+#[cfg(windows)]
+fn write_console(text: &str, shift_tab: bool) -> bool {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
@@ -738,6 +766,11 @@ pub fn write_text(text: &str) -> bool {
             event.wRepeatCount = 1;
             event.wVirtualKeyCode = vk;
             event.uChar.UnicodeChar = unit;
+            if shift_tab {
+                event.wVirtualKeyCode = 0x09;
+                event.wVirtualScanCode = 0x0f;
+                event.dwControlKeyState = windows_sys::Win32::System::Console::SHIFT_PRESSED;
+            }
             records.push(record);
         }
     }

@@ -535,7 +535,7 @@ fn settings_snippet_registers_every_event_without_secrets_or_paths() {
             // Only the waiting hooks need more than Claude Code's default
             // time; the compaction waits for its hook, so that one gets less.
             let wait = match event.as_str() {
-                "PermissionRequest" => Some(100),
+                "PermissionRequest" => Some(1830),
                 "PreToolUse" => Some(330),
                 "PreCompact" => Some(5),
                 _ => None,

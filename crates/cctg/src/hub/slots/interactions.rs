@@ -135,6 +135,14 @@ impl Slots {
                 && primary.is_none_or(|p| p.chat != l.chat)
         });
         if waiting || primary.is_none() {
+            if lost.is_none()
+                && self
+                    .session_of(asked)
+                    .and_then(crate::wire::codex_thread)
+                    .is_some()
+            {
+                return;
+            }
             if let Asked::Question(k) = asked
                 && !self.copies(asked).iter().any(|c| c.message.is_some())
                 && lost.is_none_or(|(_, l)| l.since.elapsed() >= self.options.lost_question_wait)
@@ -184,8 +192,15 @@ impl Slots {
             let Some((version, text, reply_markup)) = self.render_copy(asked) else {
                 continue;
             };
+            // Only the originating view gets a reply. The ordinary answer
+            // fallback retries once without it if Telegram lost the parent.
+            let origin = match asked {
+                Asked::Prompt(k) => self.prompts.get(k).and_then(|p| p.origin),
+                Asked::Question(k) => self.questions.get(k).and_then(|q| q.origin),
+            }
+            .filter(|o| o.place == place);
             let op = Op::Send {
-                origin: None,
+                origin,
                 chat: place.chat,
                 thread_id: place.thread,
                 text,

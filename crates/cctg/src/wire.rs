@@ -4,6 +4,9 @@
 //! Every line has `"v"` (the protocol version) and `"type"`. The agent sends
 //! `hello` with the shared secret, then `register`; the hub answers
 //! `registered` or `rejected` and closes. Only the agent reconnects.
+//! Codex explicitly negotiates its own session with `register_codex`. An
+//! older hub rejects this handshake without binding a Claude session. Only
+//! a successful Codex registration enables `codex` events on that link.
 //!
 //! Hook ingress: one HTTP POST of a [`HookPost`] per hook invocation to
 //! [`HOOK_PATH`], secret in `Authorization: Bearer`. The hook mints the
@@ -45,6 +48,10 @@ pub const VERSION: u32 = 1;
 pub const MAX_LINE: usize = 1 << 20;
 /// Upper bound for an optional transcript / Stop correlation key.
 pub const MAX_PROMPT_ID: usize = 256;
+/// Maximum number and lifetime of turn events offered for recovery by
+/// the device. Both ends use these bounds when an adapter is replaced.
+pub const MAX_REPLAY_TURNS: usize = 8;
+pub const TURN_REPLAY_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// Longest accepted hook POST body.
 pub const MAX_HOOK_BODY: usize = 1 << 20;
 pub const HOOK_PATH: &str = "/v1/hook";
@@ -265,6 +272,9 @@ pub struct Client {
     /// Code noticing.
     #[serde(default)]
     pub self_update: bool,
+    /// The bridge handles /permissions itself, without typing the command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permission_modes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -275,6 +285,71 @@ pub struct PermissionRequest {
     pub input_preview: String,
 }
 
+/// The native UUID stays usable as a /brief prefix. The namespace keeps a
+/// Claude hook or a PID-based rebind from claiming the same conversation.
+pub fn codex_thread(session: &str) -> Option<&str> {
+    let id = session.strip_suffix("-codex")?;
+    is_thread_id(id).then_some(id)
+}
+
+pub fn is_thread_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+            }
+        })
+}
+
+/// The hub always takes the session, host and device from the link itself.
+/// Lifecycle, stream cursors and native runtime state belong to that link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CodexEvent {
+    /// The native thread consumed a userMessage. A local message has no
+    /// Telegram receipt. A remote one must match a prior hub delivery.
+    Input {
+        turn: String,
+        receipt: Option<StreamItem>,
+    },
+    Activity {
+        event: HookEvent,
+    },
+    Title {
+        title: String,
+    },
+    Preview {
+        text: String,
+    },
+    Permission {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_thread: Option<String>,
+        tool: String,
+        description: String,
+        preview: String,
+    },
+    Questions {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_thread: Option<String>,
+        questions: Vec<AskedQuestion>,
+    },
+    Resolved {
+        id: u64,
+    },
+    Shells {
+        tasks: Vec<BackgroundTask>,
+    },
+    /// Active child ids at link recovery. Missing children finished offline.
+    Agents {
+        active: Vec<String>,
+    },
+    Closed,
+}
+
 /// Agent to hub.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -283,6 +358,19 @@ pub enum AgentMsg {
         secret: Secret,
     },
     Register(Register),
+    /// A native app-server attachment. The instance survives link retries,
+    /// but a new adapter starts a new live cursor.
+    RegisterCodex {
+        register: Register,
+        instance: u64,
+        /// Undelivered Stops already held by this device when the new
+        /// adapter started. Never includes their text or a Telegram id.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replay: Vec<EventId>,
+    },
+    Codex {
+        event: Box<CodexEvent>,
+    },
     /// Text from the channel `reply` tool, for the session's topic.
     Reply {
         text: String,
@@ -396,6 +484,14 @@ pub enum AgentMsg {
     /// Only that the link lives ([`Heartbeat`]); sent only to a hub whose
     /// `registered` said `heartbeat`. Never answered.
     Ping,
+    /// Correlated shell task and tool ids from this session's local transcript.
+    /// Only after a matching `bound` opted in. Absence is never a completion.
+    ShellState {
+        session_id: String,
+        at_ms: u64,
+        live: Vec<(String, String)>,
+        finished: Vec<(String, String)>,
+    },
     /// The numbers of `cctg statusline` for `session_id`, the session of
     /// the last `bound` on this connection (TASK-058); the hub takes them
     /// as that session's `status_line` hook event. Sent only after `bound`.
@@ -798,6 +894,8 @@ impl Kinds for AgentMsg {
     const KINDS: &'static [&'static str] = &[
         "hello",
         "register",
+        "register_codex",
+        "codex",
         "reply",
         "reserve_reply",
         "submit_reply",
@@ -814,6 +912,7 @@ impl Kinds for AgentMsg {
         "session_answer",
         "ping",
         "status_line",
+        "shell_state",
         "sandbox_answer",
     ];
 }
@@ -831,6 +930,15 @@ pub enum Rejection {
 pub enum Behavior {
     Allow,
     Deny,
+}
+
+/// Commands that submit user input to a native Codex turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexAction {
+    Steer,
+    Queue,
+    Review,
 }
 
 /// Hub to agent.
@@ -875,6 +983,21 @@ pub enum HubMsg {
     },
     Rejected {
         reason: Rejection,
+    },
+    /// Explicit slash prompts need the same provenance as
+    /// regular inputs. Frontend submissions carry no Telegram metadata.
+    CodexInput {
+        command_id: u64,
+        action: CodexAction,
+        content: String,
+        meta: BTreeMap<String, String>,
+    },
+    /// A one-shot answer on the same Codex connection that asked. Both
+    /// absent means no remote decision, never permission to proceed.
+    CodexDecision {
+        id: u64,
+        behavior: Option<Behavior>,
+        answers: Option<Vec<Answered>>,
     },
     /// A Telegram message for `notifications/claude/channel`.
     Inbound {
@@ -1016,6 +1139,8 @@ pub enum HubMsg {
     /// (`/clear`): the session it is bound to now (TASK-058).
     Bound {
         session_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        watch_shells: bool,
     },
     /// Sent only to an agent whose `Register.sandbox` is present: mark
     /// (`on`) or unmark its session folder for the sandbox (TASK-090);
@@ -1034,6 +1159,8 @@ impl Kinds for HubMsg {
         "rejected",
         "inbound",
         "permission_verdict",
+        "codex_input",
+        "codex_decision",
         "transcript_read",
         "console_key",
         "console_command",
@@ -1774,29 +1901,48 @@ mod tests {
     }
 
     fn agent_samples() -> Vec<AgentMsg> {
+        let registration = Register {
+            front_files: false,
+            session_id: "5e551017-0000-4000-8000-000000000001".into(),
+            host: "box".into(),
+            cwd: "C:\\work\\app".into(),
+            claude_pid: Some(4242),
+            reply_permits: false,
+            verdict_ack: true,
+            transcript_reads: true,
+            console_keys: true,
+            console_commands: true,
+            console_line_chars: 750,
+            client: None,
+            files: true,
+            session_reads: true,
+            status_lines: false,
+            private_place: false,
+            enrolled: None,
+            heartbeat: true,
+            sandbox: None,
+        };
         vec![
             AgentMsg::Hello { secret: secret() },
-            AgentMsg::Register(Register {
-                front_files: false,
-                session_id: "5e551017-0000-4000-8000-000000000001".into(),
-                host: "box".into(),
-                cwd: "C:\\work\\app".into(),
-                claude_pid: Some(4242),
-                reply_permits: false,
-                verdict_ack: true,
-                transcript_reads: true,
-                console_keys: true,
-                console_commands: true,
-                console_line_chars: 750,
-                client: None,
-                files: true,
-                session_reads: true,
-                status_lines: false,
-                private_place: false,
-                enrolled: None,
-                heartbeat: true,
-                sandbox: None,
-            }),
+            AgentMsg::Register(registration.clone()),
+            AgentMsg::RegisterCodex {
+                register: Register {
+                    session_id: format!("{}-codex", registration.session_id),
+                    claude_pid: None,
+                    ..registration
+                },
+                instance: 7,
+                replay: vec![EventId::new()],
+            },
+            AgentMsg::Codex {
+                event: Box::new(CodexEvent::Permission {
+                    source_thread: None,
+                    id: 8,
+                    tool: "command".into(),
+                    description: "probe".into(),
+                    preview: "echo test".into(),
+                }),
+            },
             AgentMsg::Reply {
                 text: "multi\nline \u{2014} text".into(),
             },
@@ -1951,6 +2097,12 @@ mod tests {
                 answer: SessionAnswer::Refused,
             },
             AgentMsg::Ping,
+            AgentMsg::ShellState {
+                session_id: "s".into(),
+                at_ms: 12,
+                live: vec![("t1".into(), "c1".into())],
+                finished: vec![("t2".into(), "c2".into())],
+            },
             AgentMsg::StatusLine {
                 session_id: "s".into(),
                 model: Some("Opus".into()),
@@ -1986,6 +2138,17 @@ mod tests {
 
     fn hub_samples() -> Vec<HubMsg> {
         vec![
+            HubMsg::CodexInput {
+                command_id: 7,
+                action: CodexAction::Steer,
+                content: "follow up".into(),
+                meta: BTreeMap::new(),
+            },
+            HubMsg::CodexDecision {
+                id: 8,
+                behavior: Some(Behavior::Deny),
+                answers: None,
+            },
             HubMsg::Registered {
                 files: false,
                 heartbeat: false,
@@ -2010,6 +2173,7 @@ mod tests {
             },
             HubMsg::Ping,
             HubMsg::Bound {
+                watch_shells: true,
                 session_id: "s".into(),
             },
             HubMsg::SandboxSet {
@@ -2627,6 +2791,7 @@ mod tests {
                 version: "0.1.0".into(),
                 build: "ab".repeat(32),
                 self_update: true,
+                permission_modes: true,
             }),
             sandbox: None,
         };

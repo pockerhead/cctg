@@ -33,6 +33,8 @@ use transcript::{ChannelPlace, StreamEvent};
 
 use crate::wire::{AgentMsg, StreamItem, StreamLine};
 
+pub(crate) mod tasks;
+
 /// File bytes looked at for one chunk; more waits for the next read.
 pub const MAX_CHUNK_BYTES: u64 = 4 << 20;
 /// Lines with events in one chunk.

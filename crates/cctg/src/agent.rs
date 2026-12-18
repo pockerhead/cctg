@@ -107,6 +107,8 @@ use crate::wire::{
     UpdateOutcome, WireError,
 };
 
+pub(crate) mod codex_files;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUEUE: usize = 256;
@@ -449,9 +451,16 @@ enum ConnectError {
 /// Starts the link task. Send to the returned sender; read link state and hub
 /// messages from the receiver. Dropping either one stops the task.
 pub fn spawn(config: LinkConfig) -> (mpsc::Sender<AgentMsg>, mpsc::Receiver<LinkEvent>) {
+    spawn_link(config, None)
+}
+
+pub(crate) fn spawn_link(
+    config: LinkConfig,
+    codex_instance: Option<u64>,
+) -> (mpsc::Sender<AgentMsg>, mpsc::Receiver<LinkEvent>) {
     let (outbox_tx, outbox) = mpsc::channel(QUEUE);
     let (events, events_rx) = mpsc::channel(QUEUE);
-    tokio::spawn(run(config, outbox, events));
+    tokio::spawn(run(config, outbox, events, codex_instance));
     (outbox_tx, events_rx)
 }
 
@@ -459,16 +468,34 @@ async fn run(
     config: LinkConfig,
     mut outbox: mpsc::Receiver<AgentMsg>,
     events: mpsc::Sender<LinkEvent>,
+    codex_instance: Option<u64>,
 ) {
     let mut attempt = 0u32;
     let mut last_error = String::new();
     let mut verdicts = VecDeque::with_capacity(RECENT_VERDICTS);
     let mut replaying = Replaying::default();
+    let mut held = Vec::new();
+    if codex_instance.is_some()
+        && let Some(replay) = &config.replay
+    {
+        let session = config.register.session_id.clone();
+        let root = replay.spool.clone();
+        held = tokio::task::spawn_blocking(move || {
+            spool::pending(&root, &session, SystemTime::now())
+                .into_iter()
+                .filter(|(_, post)| matches!(post.event, wire::HookEvent::Stop { .. }))
+                .take(spool::MAX_TURN_FILES)
+                .map(|(_, post)| post.event_id)
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+    }
     loop {
         if outbox.is_closed() || events.is_closed() {
             return;
         }
-        match connect(&config).await {
+        match connect(&config, codex_instance, &held).await {
             Ok(Linked {
                 reader,
                 write,
@@ -559,7 +586,11 @@ struct Linked {
     file_grant: bool,
 }
 
-async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
+async fn connect(
+    config: &LinkConfig,
+    codex_instance: Option<u64>,
+    held: &[wire::EventId],
+) -> Result<Linked, ConnectError> {
     let handshake = async {
         let stream = config
             .addr
@@ -577,7 +608,15 @@ async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
         {
             register.sandbox = Some(state);
         }
-        write_agent_msg(&mut write, &AgentMsg::Register(register)).await?;
+        let registration = match codex_instance {
+            Some(instance) => AgentMsg::RegisterCodex {
+                register,
+                instance,
+                replay: held.to_vec(),
+            },
+            None => AgentMsg::Register(register),
+        };
+        write_agent_msg(&mut write, &registration).await?;
         let mut reader = BufReader::new(read);
         let mut line = Vec::new();
         wire::read_line(&mut reader, &mut line).await?;
@@ -604,6 +643,67 @@ async fn connect(config: &LinkConfig) -> Result<Linked, ConnectError> {
     tokio::time::timeout(CONNECT_TIMEOUT, handshake)
         .await
         .unwrap_or(Err(ConnectError::Timeout))
+}
+
+/// The transcript stream may be stalled by Telegram. Observe completions
+/// independently, without blocking the heartbeat, and replay the bounded
+/// history on each new binding. Send only changes after catching up.
+async fn watch_shells_for_session(session: String, cwd: String, tx: mpsc::Sender<AgentMsg>) {
+    let own = session.clone();
+    let Ok(Some(mut project)) = tokio::task::spawn_blocking(move || {
+        tail::OwnProject::new(tail::projects_root()?, Some(&own), Some(&cwd))
+    })
+    .await
+    else {
+        return;
+    };
+    let mut observer = tail::tasks::Observer::default();
+    let mut reported = Vec::new();
+    let mut previous = Vec::new();
+    loop {
+        let id = session.clone();
+        let Ok((state, folder, more)) = tokio::task::spawn_blocking(move || {
+            let more = observer.scan(&project, &id);
+            (observer, project, more)
+        })
+        .await
+        else {
+            return;
+        };
+        (observer, project) = (state, folder);
+        let pair = |(id, call): (&str, &str)| (id.to_owned(), call.to_owned());
+        // Deliver terminal pairs page by page before the recent ring
+        // wraps. Only the caught-up live list can confirm saved launches.
+        let live: Vec<_> = if more {
+            Vec::new()
+        } else {
+            observer.live().map(pair).collect()
+        };
+        let done: Vec<_> = observer.finished().map(pair).collect();
+        if live != previous || done != reported {
+            let finished = done
+                .iter()
+                .filter(|pair| !reported.contains(pair))
+                .cloned()
+                .collect();
+            let msg = AgentMsg::ShellState {
+                session_id: session.clone(),
+                at_ms: wire::wall_ms(),
+                live: live.clone(),
+                finished,
+            };
+            if tx.send(msg).await.is_err() {
+                return;
+            }
+            previous = live;
+            reported = done;
+        }
+        if more {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(STATUS_POLL).await;
+        }
+    }
 }
 
 /// One registered connection; `heartbeat` when both ends keep one.
@@ -641,6 +741,8 @@ async fn serve(
     let reader_task = ReadTask::spawn(read_hub_frames(reader, frames_tx));
     // Nothing is sent before this connection's `bound`.
     let mut numbers: Option<StatusState> = None;
+    let (shell_tx, mut shells) = mpsc::channel(1);
+    let mut observer = None;
     let mut poll = tokio::time::interval(STATUS_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut spool_poll = tokio::time::interval(SPOOL_POLL);
@@ -657,9 +759,17 @@ async fn serve(
                 }
                 match frame {
                     Some(Ok(HubMsg::Ping)) => None,
-                    Some(Ok(HubMsg::Bound { session_id })) => match status {
+                    Some(Ok(HubMsg::Bound { session_id, watch_shells })) => match status {
                         Some(watch) => {
                             watch.bind(&session_id);
+                            observer = watch_shells.then(|| {
+                                let session = session_id.clone();
+                                let cwd = config.register.cwd.clone();
+                                let tx = shell_tx.clone();
+                                ReadTask::spawn(async move {
+                                    watch_shells_for_session(session, cwd, tx).await;
+                                })
+                            });
                             let mut state = StatusState {
                                 watch,
                                 session: session_id,
@@ -711,6 +821,10 @@ async fn serve(
                 Some(msg) => Some(msg),
                 None => break true,
             },
+            msg = shells.recv(), if observer.is_some() => msg.filter(|msg| {
+                matches!(msg, AgentMsg::ShellState { session_id, .. }
+                    if numbers.as_ref().is_some_and(|state| state.session == *session_id))
+            }),
             _ = poll.tick(), if numbers.is_some() => numbers.as_mut().and_then(StatusState::due),
             _ = spool_poll.tick(), if config.replay.is_some() => {
                 poll_spool(config, replaying).await;
@@ -948,6 +1062,7 @@ pub async fn run_stdio() -> i32 {
             version: client::VERSION.to_owned(),
             build: client::identity(client::SOURCE, || Some(hash))?,
             self_update: worker.self_update(),
+            permission_modes: true,
         })
     });
     // Status line numbers (TASK-058); files of sessions that ended without
@@ -3927,6 +4042,7 @@ mod tests {
         let (_, to_agent) = registered(&mut hub.agents).await;
         to_agent
             .send(HubMsg::Bound {
+                watch_shells: false,
                 session_id: OTHER.into(),
             })
             .await

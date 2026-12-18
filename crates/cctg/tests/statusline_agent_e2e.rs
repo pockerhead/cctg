@@ -66,6 +66,7 @@ async fn slow_hub(bound: bool) -> (String, mpsc::Receiver<AgentMsg>) {
                 if bound {
                     tokio::time::sleep(DELAY).await;
                     let bound = HubMsg::Bound {
+                        watch_shells: true,
                         session_id: SESSION.into(),
                     };
                     wire::write_msg(&mut write, &bound).await.unwrap();
@@ -191,6 +192,85 @@ async fn limits(
         }) => (five_hour, seven_day, seven_day_window, limits_stale),
         other => panic!("no numbers: {other:?}"),
     }
+}
+
+/// A hub that was offline for more than a completed-id ring must still
+/// learn the earliest completion. No transcript_read, frontend or Stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_recovery_reports_each_page_and_only_after_bound() {
+    let (agent_addr, mut messages) = slow_hub(true).await;
+    let (hook_addr, posts) = counting_hook();
+    let home = home("shells", &agent_addr, &hook_addr);
+    let project = home.join(".claude/projects/own");
+    std::fs::create_dir_all(&project).unwrap();
+    let path = project.join(format!("{SESSION}.jsonl"));
+    let mut file = std::fs::File::create(&path).unwrap();
+    let notice = |n: usize| {
+        let prompt = format!(
+            "<task-notification>\n<task-id>s{n}</task-id>\n<tool-use-id>c{n}</tool-use-id>\n<status>completed</status>\n<summary>private output</summary>\n</task-notification>"
+        );
+        serde_json::json!({"sessionId":SESSION,"type":"attachment","attachment":{
+            "type":"queued_command", "commandMode":"task-notification", "prompt":prompt,
+            "origin":{"kind":"task-notification","producer":"session-task"}
+        }})
+    };
+    for n in 0..=350 {
+        let call = format!("c{n}");
+        let start = serde_json::json!({"sessionId":SESSION,"type":"assistant","uuid":call,
+            "message":{"role":"assistant","content":[{"type":"tool_use","id":call,"name":"Bash"}]}});
+        let result = serde_json::json!({"sessionId":SESSION,"type":"user","sourceToolAssistantUUID":call,
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":call}]},
+            "toolUseResult":{"backgroundTaskId":format!("s{n}")}});
+        writeln!(file, "{start}\n{result}").unwrap();
+        if n < 350 {
+            writeln!(file, "{}", notice(n)).unwrap();
+        }
+    }
+    file.flush().unwrap();
+    let agent = agent(&home);
+    assert!(matches!(
+        next(&mut messages, WAIT).await,
+        Some(AgentMsg::Hello { .. })
+    ));
+    assert!(matches!(
+        next(&mut messages, WAIT).await,
+        Some(AgentMsg::Register(_))
+    ));
+    let mut ended = std::collections::BTreeSet::new();
+    loop {
+        let Some(AgentMsg::ShellState {
+            session_id,
+            live,
+            finished,
+            ..
+        }) = next(&mut messages, WAIT).await
+        else {
+            panic!("missing shell page")
+        };
+        assert_eq!(session_id, SESSION);
+        for pair in finished {
+            assert!(
+                ended.insert(pair),
+                "a completion repeated within one connection"
+            );
+        }
+        if !live.is_empty() {
+            assert_eq!(live, [("s350".into(), "c350".into())]);
+            break;
+        }
+    }
+    assert_eq!(ended.len(), 350);
+    assert!(ended.contains(&("s0".into(), "c0".into())));
+    writeln!(file, "{}", notice(350)).unwrap();
+    file.flush().unwrap();
+    assert!(
+        matches!(next(&mut messages,WAIT).await,Some(AgentMsg::ShellState {live,finished,..})
+        if live.is_empty() && finished == [("s350".into(),"c350".into())])
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), 0);
+    tokio::task::spawn_blocking(move || stop(agent))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

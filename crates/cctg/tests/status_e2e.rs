@@ -1034,6 +1034,7 @@ async fn numbers_over_the_agent_link_show_like_the_hooks_numbers() {
     assert_eq!(
         agent.next().await,
         Some(HubMsg::Bound {
+            watch_shells: true,
             session_id: A.into()
         })
     );
@@ -1125,6 +1126,7 @@ async fn numbers_over_the_agent_link_show_like_the_hooks_numbers() {
     assert_eq!(
         agent.next().await,
         Some(HubMsg::Bound {
+            watch_shells: true,
             session_id: B.into()
         })
     );
@@ -1947,6 +1949,152 @@ async fn background_tasks_stay_in_their_own_session_and_topic() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_live_shell_batch_keeps_the_total_and_only_three_labels() {
+    let hub = start_hub("background-large-batch", Duration::from_millis(100)).await;
+    hub.start(A, 10).await;
+    let _agent = Agent::connect(&hub, A, 10).await;
+    hub.status_message(100).await;
+    hub.hook(A, HookEvent::UserPromptSubmit { prompt_id: None })
+        .await;
+    let mut tasks: Vec<_> = (0..128)
+        .map(|i| {
+            let id = format!("worker-{i}");
+            bg(&id, BackgroundKind::Shell, &id)
+        })
+        .collect();
+    tasks.push(bg("watch", BackgroundKind::Monitor, "watcher"));
+    hub.hook(A, bg_snapshot(tasks)).await;
+    let ops = hub
+        .until("128 processes in a single status", |ops| {
+            current_status(ops, 100).is_some_and(|(_, (text, _))| {
+                text.contains("Shell · 128")
+                    && text.matches("worker-").count() == 3
+                    && text.contains("└ +125")
+                    && text.contains("watcher")
+            })
+        })
+        .await;
+    assert_eq!(status_sends(&ops).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_completions_during_one_turn_survive_reordering_and_hub_restart() {
+    let every = Duration::from_millis(100);
+    let hub = start_hub("background-long-turn", every).await;
+    hub.start(A, 10).await;
+    let mut agent = Agent::connect_with(&hub, A, 10, true).await;
+    assert!(matches!(
+        agent.next().await,
+        Some(HubMsg::Bound {
+            watch_shells: true,
+            ..
+        })
+    ));
+    let status = hub.status_message(100).await;
+    hub.hook(A, HookEvent::UserPromptSubmit { prompt_id: None })
+        .await;
+    let shell = |id: &str| bg_start(id, BackgroundKind::Shell, id);
+    let pair = |id: &str| (id.to_owned(), format!("call-{id}"));
+    let live: Vec<_> = (0..5).map(|i| pair(&format!("long-{i}"))).collect();
+    for (id, _) in &live {
+        hub.hook(A, shell(id)).await;
+    }
+    hub.hook(A, bg_start("watch", BackgroundKind::Monitor, "watching"))
+        .await;
+    for i in 0..48 {
+        let id = format!("short-{i}");
+        let done = AgentMsg::ShellState {
+            at_ms: 500,
+            session_id: A.into(),
+            live: live.clone(),
+            finished: vec![pair(&id)],
+        };
+        if i % 2 == 0 {
+            agent.send(done.clone()).await;
+        }
+        hub.hook(A, shell(&id)).await;
+        agent.send(done.clone()).await;
+        agent.send(done).await;
+        hub.hook(A, shell(&id)).await;
+    }
+    agent
+        .send(AgentMsg::ShellState {
+            at_ms: 500,
+            session_id: B.into(),
+            live: vec![],
+            finished: live.clone(),
+        })
+        .await;
+    agent
+        .send(AgentMsg::ShellState {
+            at_ms: 500,
+            session_id: A.into(),
+            live: live.clone(),
+            finished: vec![("long-0".into(), "old-call".into()), pair("watch")],
+        })
+        .await;
+    hub.hook(A, bg_start("tail", BackgroundKind::Monitor, "last watch"))
+        .await;
+    let ops = hub
+        .until("finished commands disappear before Stop", |ops| {
+            current_status(ops, 100).is_some_and(|(_, (text, _))| {
+                text.contains("last watch")
+                    && text.contains("watching")
+                    && text.contains("Shell · 5")
+                    && text.contains("└ +2")
+                    && !text.contains("short-")
+                    && text.matches("long-").count() == 3
+            })
+        })
+        .await;
+    assert_eq!(status_sends(&ops).len(), 1);
+    let hub = hub.restart(every).await;
+    // Unrelated hooks can arrive before the first post-restart scan.
+    hub.hook(
+        A,
+        bg_start("observe", BackgroundKind::Monitor, "reconnected"),
+    )
+    .await;
+    let mut agent = Agent::connect_with(&hub, A, 10, true).await;
+    assert!(matches!(
+        agent.next().await,
+        Some(HubMsg::Bound {
+            watch_shells: true,
+            ..
+        })
+    ));
+    agent
+        .send(AgentMsg::ShellState {
+            at_ms: 500,
+            session_id: A.into(),
+            live: live[2..].to_vec(),
+            finished: live[..2].to_vec(),
+        })
+        .await;
+    hub.until("reconnect restores only confirmed runs", |ops| {
+        edits(ops, status).last().is_some_and(|(text, _)| {
+            text.contains("Shell · 3") && text.contains("long-4") && !text.contains("long-0")
+        })
+    })
+    .await;
+    agent
+        .send(AgentMsg::ShellState {
+            at_ms: 500,
+            session_id: A.into(),
+            live: vec![],
+            finished: live,
+        })
+        .await;
+    hub.until("last completion removes the section", |ops| {
+        edits(ops, status)
+            .last()
+            .is_some_and(|(text, _)| !text.contains("Shell"))
+    })
+    .await;
+    assert!(status_sends(&hub.fake.ops()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reordered_and_duplicate_background_events_keep_the_right_tasks() {
     let hub = start_hub("background-order", Duration::from_millis(50)).await;
     hub.start(A, 10).await;
@@ -2037,7 +2185,8 @@ async fn long_background_labels_are_cut_and_overflow_fits_the_message() {
         })
         .await;
     let (text, _) = current_status(&ops, 100).unwrap().1;
-    assert!(text.contains("└ … ещё "), "{text}");
+    assert!(text.contains("└ +57"), "{text}");
+    assert_eq!(text.matches("with a long").count(), 3);
     assert!(
         text.chars().count() <= 4096,
         "{} chars",

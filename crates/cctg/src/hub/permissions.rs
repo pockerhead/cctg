@@ -229,6 +229,8 @@ impl DisplayCopy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
+    /// Frozen when the request arrived, before the next input or turn.
+    pub(super) origin: Option<super::scheduler::AnswerOrigin>,
     pub(super) copies: Vec<DisplayCopy>,
     /// The agent connection that relayed the request.
     pub conn: u64,
@@ -284,6 +286,7 @@ impl Prompt {
             host,
             claude_pid,
             session,
+            origin: None,
             copies: Vec::new(),
             request_id: request.request_id.clone(),
             text: prompt_text(request),
@@ -566,11 +569,11 @@ impl Prompts {
             .any(|prompt| prompt.session == session && prompt.waits && prompt.state.is_active())
     }
 
-    /// A turn of `session` ended or began: its prompts stop counting for the
-    /// icon. Their buttons stay.
+    /// A new turn quiets channel prompts whose terminal has no answer
+    /// event. A held hook or native RPC has its own explicit lifetime.
     pub fn quiet(&mut self, session: &str) {
         for prompt in self.prompts.values_mut() {
-            if prompt.session == session {
+            if prompt.session == session && !prompt.hook {
                 prompt.waits = false;
             }
         }
@@ -583,7 +586,7 @@ impl Prompts {
     /// after it. Their buttons stay.
     pub fn quiet_settled(&mut self, session: &str, now: Instant, settle: Duration) {
         for prompt in self.prompts.values_mut() {
-            if prompt.session == session && prompt.opened + settle <= now {
+            if prompt.session == session && !prompt.hook && prompt.opened + settle <= now {
                 prompt.waits = false;
             }
         }

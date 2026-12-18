@@ -392,12 +392,14 @@
 //! name or a caption.
 
 mod attachments;
+mod codex;
 mod delivery;
 mod delivery_health;
 mod file_receipts;
 pub use attachments::{AttachmentAsk, AttachmentChunk, AttachmentsFeed};
 pub use delivery_health::DeliveryFeed;
 mod interactions;
+mod modes;
 mod stops;
 mod stream_views;
 mod unread;
@@ -514,9 +516,9 @@ const MAX_REACTIONS: usize = 64;
 /// How far apart a `PermissionRequest` hook and the channel request of the
 /// same session and tool may arrive, either way, to count as one request.
 pub const TWIN_WINDOW: Duration = Duration::from_millis(1500);
-/// A hook prompt nobody answered by then gives its hook no decision, before
-/// Claude Code's own ~1:44 automatic refusal and the hook's 100 s timeout.
-pub const HOOK_ANSWER_WAIT: Duration = Duration::from_secs(90);
+/// An unanswered hook expires without a decision. A native dialog may
+/// close earlier (Esc or a harness-specific deadline).
+pub const HOOK_ANSWER_WAIT: Duration = Duration::from_secs(30 * 60);
 /// While hooks wait, the actor looks this often whether one went away.
 const HOOK_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// A question nobody answered by then goes to the terminal: its hook gets
@@ -1605,7 +1607,11 @@ enum KeyAnswer {
 #[derive(Debug, Clone)]
 enum CommandAnswer {
     /// The topic message of the command: 👀, the panel, a notice.
-    Topic { place: Place, message_id: i64 },
+    Topic {
+        place: Place,
+        message_id: i64,
+        picker: bool,
+    },
     /// The ack of this op of a frontend record.
     Front { frontend: String, op: u64 },
 }
@@ -2318,6 +2324,7 @@ fn failure(answer: &SessionAnswer) -> Unavailable {
 /// A `PermissionRequest` hook waiting for its channel twin.
 struct HookAsk {
     post: PermissionPost,
+    origin: Option<AnswerOrigin>,
     answer: oneshot::Sender<Option<Behavior>>,
     /// No twin by then: the ask becomes a prompt.
     show_at: Instant,
@@ -2603,6 +2610,7 @@ pub struct Slots {
     /// Active background tasks of live top-level sessions, from structured
     /// hook updates and snapshots ([`background`]); shown in the status.
     background: HashMap<String, background::Tasks>,
+    codex: codex::Sessions,
     /// `Agent` calls per session transcript, read incrementally.
     indexes: HashMap<String, AgentIndex>,
     /// Sessions whose transcript is being read for `Agent` calls.
@@ -2658,6 +2666,7 @@ pub struct Slots {
     front_fetches: HashMap<u64, FrontFetch>,
     /// Commands agents were asked to type, by command id.
     command_asks: HashMap<u64, CommandAsk>,
+    mode_offers: VecDeque<modes::Offer>,
     /// Update presses by session.
     updates: HashMap<String, UpdateAsk>,
     /// Sandbox switches asked from the menu, by request id (TASK-090).
@@ -2888,10 +2897,17 @@ impl Slots {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let dispatch = delivery::Dispatch::new(outbox, done_tx.clone());
         let now = Instant::now();
+        let background = registry
+            .sessions
+            .iter()
+            .filter(|(_, s)| !s.ended && !s.shell_runs.is_empty())
+            .map(|(id, s)| (id.clone(), background::Tasks::restoring(&s.shell_runs)))
+            .collect();
         let slots = Self {
             stops: None,
             verifying_bot: false,
             startup_gate: None,
+            codex: codex::Sessions::restoring(&registry, now),
             registry,
             dispatch,
             saver,
@@ -2946,7 +2962,7 @@ impl Slots {
             question_hooks: HashMap::new(),
             candidates: Candidates::default(),
             started_agents: HashMap::new(),
-            background: HashMap::new(),
+            background,
             indexes: HashMap::new(),
             indexing: HashSet::new(),
             reports: Reports::default(),
@@ -2973,6 +2989,7 @@ impl Slots {
             key_asks: HashMap::new(),
             front_fetches: HashMap::new(),
             command_asks: HashMap::new(),
+            mode_offers: VecDeque::new(),
             updates: HashMap::new(),
             sandbox_asks: HashMap::new(),
             quiet_updates: VecDeque::new(),
@@ -3551,6 +3568,7 @@ impl Slots {
             .filter(|at| *at > now)
             .map_or(deadline, |at| deadline.min(at));
         let deadline = self.attachments_deadline(deadline);
+        let deadline = self.codex.deadline(deadline);
         let deadline = self
             .uploads
             .values()
@@ -3676,6 +3694,14 @@ impl Slots {
 
     fn on_agent(&mut self, event: AgentEvent) {
         match event {
+            AgentEvent::CodexRegistered {
+                conn,
+                register,
+                instance,
+                replay,
+                to_agent,
+                cancelled_files,
+            } => self.register_codex(conn, register, instance, replay, to_agent, cancelled_files),
             AgentEvent::Registered {
                 conn,
                 register,
@@ -3773,7 +3799,17 @@ impl Slots {
                     return;
                 }
                 let session = self.session_at(conn, received_at);
+                if crate::wire::codex_thread(&session).is_some()
+                    && !self
+                        .registry
+                        .sessions
+                        .get(&session)
+                        .is_some_and(|entry| !entry.ended && entry.agent == Some(conn))
+                {
+                    return;
+                }
                 match msg {
+                    AgentMsg::Codex { event } => self.codex_event(conn, &session, *event),
                     AgentMsg::PermissionRequest(request) => {
                         self.on_permission_request(conn, &session, request);
                     }
@@ -3876,6 +3912,26 @@ impl Slots {
                     AgentMsg::SessionAnswer { read_id, answer } => {
                         self.on_session_answer(conn, read_id, answer);
                     }
+                    AgentMsg::ShellState {
+                        session_id,
+                        at_ms,
+                        live,
+                        finished,
+                    } if session_id == session
+                        && live.len() <= background::MAX_SHELLS
+                        && finished.len() <= 256
+                        && self.registry.is_live_top_level(&session)
+                        && self.registry.sessions.get(&session).is_some_and(|entry| {
+                            entry.agent == Some(conn)
+                                && self.conns.get(&conn).is_some_and(|bound| {
+                                    bound.status_lines && bound.host == entry.host
+                                })
+                        }) =>
+                    {
+                        let tasks = self.background.entry(session.clone()).or_default();
+                        tasks.observe_shells(&live, finished, at_ms, Instant::now());
+                        self.save_shells(&session);
+                    }
                     AgentMsg::StatusLine {
                         session_id,
                         model,
@@ -3909,6 +3965,7 @@ impl Slots {
                 }
             }
             AgentEvent::Disconnected { conn } => {
+                self.codex.cancel_connection(conn);
                 self.fail_reads_of(conn);
                 if self.uploads.remove(&conn).is_some() {
                     info!(conn, "agent link closed during a file; the file is dropped");
@@ -3945,7 +4002,9 @@ impl Slots {
                             self.pending.insert(session.clone(), heir);
                         }
                     }
-                    if bound {
+                    if bound && crate::wire::codex_thread(&session).is_some() {
+                        self.codex.disconnected(&session);
+                    } else if bound {
                         self.rebind(&session, conn);
                     }
                 }
@@ -3961,6 +4020,7 @@ impl Slots {
             return;
         };
         let told = HubMsg::Bound {
+            watch_shells: true,
             session_id: bound.session.clone(),
         };
         bound.untold = match bound.to_agent.try_send(told) {
@@ -4097,6 +4157,19 @@ impl Slots {
     }
 
     fn on_hook(&mut self, post: &HookPost) {
+        // A previous turn's durable Stop can finish writing after a native
+        // queued turn started. Deliver its text, never reset the newer turn.
+        if self.codex.late_stop(post) {
+            if let HookEvent::Stop {
+                prompt_id,
+                last_assistant_message: Some(text),
+                ..
+            } = &post.event
+            {
+                self.on_turn_answer(&post.session_id, text, prompt_id.as_deref(), None);
+            }
+            return;
+        }
         // Preserve delivery order and the destination before a run/slot change.
         if matches!(
             post.event,
@@ -4116,6 +4189,18 @@ impl Slots {
         } else {
             HashSet::new()
         };
+        if let HookEvent::SessionStart {
+            claude_pid: Some(pid),
+            ..
+        } = &post.event
+            && self
+                .registry
+                .sessions
+                .get(&post.session_id)
+                .is_some_and(|previous| previous.claude_pid != Some(*pid))
+        {
+            self.background.remove(&post.session_id);
+        }
         let followup = self.registry.apply_hook(post);
         let session = post.session_id.as_str();
         if start {
@@ -4142,6 +4227,10 @@ impl Slots {
         // rebind (TASK-112 QA rounds 6-7), or a grant queued before the end
         // would publish into whatever runs next.
         for gone in &followup.ended_sessions {
+            if let Some(entry) = self.registry.sessions.get_mut(gone) {
+                entry.alert_reply = None;
+                entry.shell_runs.clear();
+            }
             self.origins.remove(gone);
             self.finish_origin_read(gone);
             self.retire_front_fetches_of_session(gone);
@@ -4171,6 +4260,7 @@ impl Slots {
             HookEvent::Stop { .. } | HookEvent::UserPromptSubmit { .. }
         ) {
             self.prompts.quiet(session);
+            self.sync_waiting(session);
             // A session held over a restart runs (TASK-072): its slot may
             // get a private view, also without a channel.
             if self.registry.is_live_top_level(session)
@@ -4243,6 +4333,12 @@ impl Slots {
             | HookEvent::ToolStart { .. }
             | HookEvent::Stop { .. } => self.compact_settled(session),
             _ => {}
+        }
+        if matches!(post.event, HookEvent::Stop { .. })
+            && let Some(entry) = self.registry.sessions.get_mut(session)
+            && entry.alert_reply.take().is_some()
+        {
+            self.registry.dirty = true;
         }
         self.track_activity(session, &post.event);
         self.track_background(
@@ -4527,13 +4623,13 @@ impl Slots {
         let now = Instant::now();
         match event {
             HookEvent::ToolEnd {
+                tool_use_id,
                 background: Some(update),
-                ..
             } => self
                 .background
                 .entry(session.to_owned())
                 .or_default()
-                .update(update, at_ms, now),
+                .tool_result(tool_use_id, update, at_ms, now),
             HookEvent::Stop {
                 background: Some(report),
                 ..
@@ -4562,7 +4658,19 @@ impl Slots {
                     .or_default()
                     .agent_start(agent_id, agent_type, at_ms, now);
             }
-            _ => {}
+            _ => return,
+        }
+        self.save_shells(session);
+    }
+
+    fn save_shells(&mut self, session: &str) {
+        let Some(entry) = self.registry.sessions.get_mut(session) else {
+            return;
+        };
+        let saved = self.background[session].saved_shells();
+        if entry.shell_runs != saved {
+            entry.shell_runs = saved;
+            self.registry.dirty = true;
         }
     }
 
@@ -6177,6 +6285,18 @@ impl Slots {
             && file.is_none()
             && let Some(command) = console::classify(&text)
         {
+            if let Ok(line) = &command
+                && crate::keys::permission_command(line)
+                && let Some((_, conn)) = self.live_agent(slot)
+                && !self.may_change_mode(input.sender, slot, conn)
+            {
+                self.answer_command(
+                    place,
+                    input.message_id,
+                    "Режим разрешений доступен владельцу устройства.",
+                );
+                return;
+            }
             // The burst gathered before the command goes first.
             self.end_gather(slot);
             self.flush(slot);
@@ -7175,13 +7295,7 @@ impl Slots {
             }
             handed += taken.len();
             if let Some(last) = taken.last().filter(|m| m.continuation.is_none()) {
-                self.origins
-                    .entry(session.clone())
-                    .or_default()
-                    .hand(AnswerOrigin {
-                        place: last.place(),
-                        id: last.message_id,
-                    });
+                self.handed_origin(&session, last.place(), last.message_id);
             }
             let ids: Vec<MessageKey> = taken
                 .iter()
@@ -7448,10 +7562,7 @@ impl Slots {
                 if continuation.is_none()
                     && let Some((session, _)) = self.live_agent(slot)
                 {
-                    self.origins.entry(session).or_default().hand(AnswerOrigin {
-                        place,
-                        id: message.id,
-                    });
+                    self.handed_origin(&session, place, message.id);
                 }
                 info!(
                     ordinal,
@@ -8519,6 +8630,24 @@ impl Slots {
         }
         let slot = self.registry.sessions.get(session)?.slot?;
         (self.registry.slot(slot)?.current_session.as_deref() == Some(session)).then_some(slot)
+    }
+
+    fn alert_origin(&self, session: &str) -> Option<AnswerOrigin> {
+        let (place, id) = self.registry.sessions.get(session)?.alert_reply?;
+        Some(AnswerOrigin { place, id })
+    }
+
+    fn handed_origin(&mut self, session: &str, place: Place, id: i64) {
+        self.origins
+            .entry(session.to_owned())
+            .or_default()
+            .hand(AnswerOrigin { place, id });
+        if let Some(entry) = self.registry.sessions.get_mut(session)
+            && entry.codex.is_none()
+        {
+            entry.alert_reply = Some((place, id));
+            self.registry.dirty = true;
+        }
     }
 
     /// Sends the final answer of a turn (from the `Stop` hook) to the topic
@@ -10313,13 +10442,14 @@ impl Slots {
             );
             return;
         }
-        let prompt = Prompt::new(
+        let mut prompt = Prompt::new(
             conn,
             bound.host.clone(),
             bound.claude_pid,
             session.clone(),
             &request,
         );
+        prompt.origin = self.alert_origin(&session);
         match self.prompts.open(prompt) {
             Opened::Added { expired, .. } => {
                 // Only a request shown now is the twin of a waiting hook; a
@@ -10381,6 +10511,11 @@ impl Slots {
     /// channel request came within [`TWIN_WINDOW`] gets no decision at once.
     /// Dropping `ask.answer` is the "no decision" answer.
     fn on_permission_ask(&mut self, ask: PermissionAsk) {
+        let origin = self.alert_origin(&ask.post.session_id);
+        self.on_permission_ask_at(ask, origin);
+    }
+
+    fn on_permission_ask_at(&mut self, ask: PermissionAsk, origin: Option<AnswerOrigin>) {
         let session = ask.post.session_id.clone();
         if ask.post.tool_name == QUESTION_TOOL {
             debug!(
@@ -10417,9 +10552,14 @@ impl Slots {
             "permission hook waits for its channel twin"
         );
         self.hook_asks.push(HookAsk {
+            origin,
             post: ask.post,
             answer: ask.answer,
-            show_at: now + TWIN_WINDOW,
+            show_at: if crate::wire::codex_thread(&session).is_some() {
+                now
+            } else {
+                now + TWIN_WINDOW
+            },
             until: now + self.options.hook_answer_wait,
         });
     }
@@ -10481,6 +10621,7 @@ impl Slots {
         let HookAsk {
             post,
             answer,
+            origin,
             until,
             ..
         } = ask;
@@ -10495,6 +10636,7 @@ impl Slots {
             };
             let mut prompt = Prompt::new(0, post.host.clone(), None, session.clone(), &request);
             prompt.hook = true;
+            prompt.origin = origin;
             match self.prompts.open(prompt) {
                 Opened::Added { key, expired } => {
                     info!(
@@ -10598,13 +10740,23 @@ impl Slots {
     /// slot has a topic gets a question there; dropping `ask.answer` is the
     /// "no decision" answer.
     fn on_question_ask(&mut self, ask: QuestionAsk) {
+        let origin = self.alert_origin(&ask.post.session_id);
+        self.on_question_ask_at(ask, origin);
+    }
+
+    fn on_question_ask_at(&mut self, ask: QuestionAsk, origin: Option<AnswerOrigin>) {
         let QuestionAsk { post, answer } = ask;
         let session = post.session_id.clone();
         let now = Instant::now();
         self.question_hooks
             .retain(|_, at| now.saturating_duration_since(*at) <= QUESTION_HOOK_WINDOW);
         self.question_hooks.insert(session.clone(), now);
-        if !self.registry.is_live_top_level(&session) || self.session_topic(&session).is_none() {
+        // A native first turn can ask before Telegram creates its topic.
+        // Its request remains open on the same connection in the meantime.
+        if !self.registry.is_live_top_level(&session)
+            || (self.session_topic(&session).is_none()
+                && crate::wire::codex_thread(&session).is_none())
+        {
             debug!(
                 session = short(&session),
                 "question hook of a session without a live topic; no decision"
@@ -10619,10 +10771,9 @@ impl Slots {
             id = permissions::hook_request_id();
         }
         let count = post.questions.len();
-        let Some(key) =
-            self.questions
-                .open(questions::Ask::new(session.clone(), id, post.questions))
-        else {
+        let mut question = questions::Ask::new(session.clone(), id, post.questions);
+        question.origin = origin;
+        let Some(key) = self.questions.open(question) else {
             warn!(
                 session = short(&session),
                 "too many questions wait for an answer; this one only in the terminal"
@@ -10999,6 +11150,16 @@ impl Slots {
     /// prompt ends.
     fn on_callback(&mut self, input: CallbackInput) {
         let source = input.chat.into();
+        if let Some(answer) = self.mode_press(&input) {
+            self.hand_off(
+                Work::Query(source),
+                Op::AnswerCallback {
+                    query_id: input.query_id,
+                    text: Some(answer.to_owned()),
+                },
+            );
+            return;
+        }
         if let Some(data) = input.data.as_deref() {
             let question = questions::parse_callback(data).is_some();
             if question || permissions::parse_callback(data).is_some() {
@@ -11819,6 +11980,22 @@ impl Slots {
         }
     }
 
+    /// Unlike a private view, a permission change also needs the real
+    /// device owner in group-only mode. Only shared and legacy devices
+    /// without a recorded owner inherit the first owner (TASK-063).
+    fn permission_owner(&self, conn: u64) -> Option<PrivateChat> {
+        if let Some(id) = self.conns.get(&conn)?.enrolled.as_ref() {
+            let devices = self.options.devices.as_ref()?;
+            if !devices.is_active(&super::devices::Who::Device(id.clone())) {
+                return None;
+            }
+            if let Some(owner) = devices.owner(id) {
+                return Some(owner);
+            }
+        }
+        self.options.allowlist.first().map(PrivateChat::of_user)
+    }
+
     /// The owner of the device of agent `conn` (TASK-063): the enrolled
     /// device's owner in a team, else the first owner. `None` without
     /// private chats.
@@ -12229,6 +12406,7 @@ impl Slots {
     /// and a session already told waits for a record first.
     fn expect_taken(&mut self, session: &str) {
         if self.options.channel_wait.is_zero()
+            || crate::wire::codex_thread(session).is_some()
             || self.busy(session)
             || self.channel_off_told.contains(session)
             || self.stream_target(session).is_none()
@@ -12465,6 +12643,50 @@ impl Slots {
                     console::old_agent_notice(text.chars().count(), line_chars(&conn)),
                 ))
             }
+            (Ok(text), Some((_, conn)))
+                if crate::keys::permission_command(&text)
+                    && !self
+                        .conns
+                        .get(&conn)
+                        .and_then(|c| c.client.as_ref())
+                        .is_some_and(|client| client.permission_modes) =>
+            {
+                Err(GateRefusal::new(
+                    RefusalKind::Unsupported,
+                    "Для управления разрешениями обновите cctg на устройстве сессии.",
+                ))
+            }
+            // These operations have native RPCs and do not type into the
+            // prompt box or implicitly answer a pending approval.
+            (Ok(text), Some((session, conn)))
+                if crate::wire::codex_thread(&session).is_some()
+                    && matches!(
+                        text.split_whitespace().next(),
+                        Some(
+                            "/status"
+                                | "/limits"
+                                | "/usage"
+                                | "/cost"
+                                | "/model"
+                                | "/models"
+                                | "/effort"
+                                | "/fast"
+                                | "/persistent"
+                                | "/queue"
+                                | "/steer"
+                                | "/interrupt"
+                                | "/cancel"
+                                | "/ps"
+                                | "/agents"
+                                | "/approvals"
+                                | "/stop"
+                                | "/context"
+                                | "/help"
+                        )
+                    ) =>
+            {
+                Ok((session, conn, text))
+            }
             (Ok(_), Some((session, _))) if self.waiting(&session) => Err(GateRefusal::new(
                 RefusalKind::Waiting,
                 console::WAITING_NOTICE,
@@ -12493,21 +12715,34 @@ impl Slots {
         let refusal = match self.console_gate(slot, command) {
             Err(refusal) => refusal.notice,
             Ok((session, conn, text)) => {
+                let picker =
+                    crate::keys::permission_command(&text) && text.split_whitespace().count() == 1;
                 let command_id = crate::wire::random_u64();
-                let asked = self.conns.get(&conn).is_some_and(|bound| {
-                    bound
-                        .to_agent
-                        .try_send(HubMsg::ConsoleCommand { command_id, text })
-                        .is_ok()
-                });
+                let origin = AnswerOrigin {
+                    place,
+                    id: message_id,
+                };
+                let msg = codex::command(&session, command_id, text, Some(origin));
+                let input = matches!(msg, HubMsg::CodexInput { .. });
+                let asked = self
+                    .conns
+                    .get(&conn)
+                    .is_some_and(|bound| bound.to_agent.try_send(msg).is_ok());
                 if asked {
+                    if input {
+                        self.handed_origin(&session, place, message_id);
+                    }
                     self.remember_command(
                         command_id,
                         CommandAsk {
                             slot,
                             session: session.clone(),
                             conn,
-                            answer: CommandAnswer::Topic { place, message_id },
+                            answer: CommandAnswer::Topic {
+                                place,
+                                message_id,
+                                picker,
+                            },
                             until: Instant::now() + console::COMMAND_WAIT,
                         },
                     );
@@ -12579,7 +12814,13 @@ impl Slots {
 
     /// The text of a panel a console command opened, monospace, in reply to
     /// the command; one message, cut to the Telegram limit.
-    fn answer_panel(&mut self, place: Place, message_id: i64, panel: &str) {
+    fn answer_panel(
+        &mut self,
+        place: Place,
+        message_id: i64,
+        panel: &str,
+        keyboard: Option<serde_json::Value>,
+    ) {
         let Some(text) = split_for_telegram(panel, SplitOptions::default())
             .chunks
             .into_iter()
@@ -12592,9 +12833,11 @@ impl Slots {
             text,
             html,
             reply_to,
+            reply_markup,
             ..
         } = &mut op
         {
+            *reply_markup = keyboard;
             *html = Some(pre(text));
             *reply_to = Some(message_id);
         }
@@ -12638,12 +12881,29 @@ impl Slots {
             ?outcome,
             "console command answered"
         );
+        let failure = |panel: Option<String>| {
+            panel
+                .filter(|s| {
+                    crate::wire::codex_thread(frame_session).is_some() && !s.trim().is_empty()
+                })
+                .map(|s| cut(&s, 512))
+                .unwrap_or_else(|| console::FAILED_NOTICE.to_owned())
+        };
         match ask.answer {
-            CommandAnswer::Topic { place, message_id } => match outcome {
+            CommandAnswer::Topic {
+                place,
+                message_id,
+                picker,
+            } => match outcome {
                 CommandOutcome::Sent => {
                     self.react(MessageKey::new(place.chat, message_id), stream::ACCEPTED);
                     if let Some(panel) = panel.filter(|panel| !panel.trim().is_empty()) {
-                        self.answer_panel(place, message_id, &panel);
+                        let keyboard = if picker {
+                            self.mode_keyboard(frame_session, conn, place, &panel)
+                        } else {
+                            None
+                        };
+                        self.answer_panel(place, message_id, &panel, keyboard);
                     }
                 }
                 CommandOutcome::Draft => {
@@ -12656,7 +12916,7 @@ impl Slots {
                     self.answer_command(place, message_id, console::REFUSED_NOTICE);
                 }
                 CommandOutcome::Failed | CommandOutcome::Other => {
-                    self.answer_command(place, message_id, console::FAILED_NOTICE);
+                    self.answer_command(place, message_id, &failure(panel));
                 }
             },
             // The same outcomes as the topic gets, as the ack of the op
@@ -12674,7 +12934,7 @@ impl Slots {
                         refused(RefusalKind::Failed, console::REFUSED_NOTICE)
                     }
                     CommandOutcome::Failed | CommandOutcome::Other => {
-                        refused(RefusalKind::Failed, console::FAILED_NOTICE)
+                        refused(RefusalKind::Failed, failure(panel))
                     }
                 };
                 self.complete_action(&frontend, op, outcome);
@@ -12953,6 +13213,13 @@ impl Slots {
     /// A console-command `submit`: the same gate as the topic's command;
     /// the ack stays pending until the agent's answer (or its expiry).
     fn action_console(&mut self, frontend: &str, op: u64, session: &str, line: String) -> Exec {
+        // Frontend actions carry no Telegram sender for the device-owner check.
+        if crate::keys::permission_command(&line) {
+            return Exec::Done(refused(
+                RefusalKind::Unsupported,
+                "Изменить режим разрешений можно из Telegram владельца устройства.",
+            ));
+        }
         let slot = match self.action_target(session) {
             Ok(slot) => slot,
             Err(outcome) => return Exec::Done(outcome),
@@ -12970,7 +13237,7 @@ impl Slots {
         let asked = self.conns.get(&conn).is_some_and(|bound| {
             bound
                 .to_agent
-                .try_send(HubMsg::ConsoleCommand { command_id, text })
+                .try_send(codex::command(&session, command_id, text, None))
                 .is_ok()
         });
         if !asked {
@@ -13558,7 +13825,11 @@ impl Slots {
         } else {
             self.background_views(session, now)
         };
-        status::render_with_tasks(&phase, metrics, buttons, &tasks)
+        let (mut text, keyboard) = status::render_with_tasks(&phase, metrics, buttons, &tasks);
+        if !ended && !waiting && self.busy(session) {
+            self.codex.add_preview(session, &mut text);
+        }
+        (text, keyboard)
     }
 
     /// The share button of `slot`'s status message (TASK-064): only in its
@@ -19058,6 +19329,7 @@ impl Slots {
                         &name,
                         icon.as_deref(),
                     );
+                    self.first_codex_destination(slot);
                     // A topic made by a share starts with its line (TASK-064),
                     // before what the next pump sends there.
                     if let Some(job) = self.registry.separator_job(slot, chat) {
@@ -19146,6 +19418,7 @@ impl Slots {
     /// buttons, hands pending topic work and prompts to the dispatch task,
     /// publishes the snapshot to save.
     fn pump(&mut self) {
+        self.expire_codex();
         self.check_hook_asks();
         self.check_questions();
         self.send_continuations();
@@ -19950,6 +20223,7 @@ async fn save_loop(store: RegistryStore, mut saves: watch::Receiver<Option<Arc<V
 #[cfg(test)]
 mod tests {
     mod attachments;
+    mod codex_links;
     mod delivery_isolation;
     mod health;
     mod reply_admission;
@@ -21687,6 +21961,65 @@ again"
     }
 
     #[tokio::test]
+    async fn permission_alert_replies_only_to_the_live_turn_in_the_same_topic() {
+        let mut rig = rig(Fake::default(), message_options());
+        two_live_slots(&mut rig, true).await;
+        rig.control
+            .send(say(Some(101), 42, Some("run tests")))
+            .unwrap();
+        assert!(
+            received(&mut rig, 1)
+                .await
+                .iter()
+                .any(|m| matches!(m, HubMsg::Inbound { .. }))
+        );
+        rig.agents
+            .send(permission(2, "abcde", "first"))
+            .await
+            .unwrap();
+        rig.agents
+            .send(permission(1, "abcdn", "other"))
+            .await
+            .unwrap();
+        let ops = settled(&rig, |ops| prompts(ops).len() == 2).await;
+        let targets = |ops: &[Op]| {
+            ops.iter()
+                .filter_map(|op| match op {
+                    Op::Send {
+                        permission: true,
+                        notify: true,
+                        thread_id,
+                        ..
+                    } => Some((*thread_id, op.answer_target())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let got = targets(&ops);
+        assert!(got.contains(&(Some(101), Some(42))), "{got:?}");
+        assert!(got.contains(&(Some(100), None)), "{got:?}");
+        rig.hook(hook(
+            B,
+            HookEvent::Stop {
+                prompt_id: None,
+                last_assistant_message: None,
+                background: None,
+            },
+        ))
+        .await;
+        settled(&rig, |ops| {
+            last_icon(ops, 101) == Some(crate::hub::registry::ICON_ALIVE)
+        })
+        .await;
+        rig.agents
+            .send(permission(2, "abccx", "next"))
+            .await
+            .unwrap();
+        let ops = settled(&rig, |ops| prompts(ops).len() == 3).await;
+        assert_eq!(targets(&ops).last(), Some(&(Some(101), None)));
+    }
+
+    #[tokio::test]
     async fn a_prompt_reaches_its_topic_with_two_bounded_buttons() {
         let mut rig = rig(Fake::default(), message_options());
         two_live_slots(&mut rig, true).await;
@@ -22466,13 +22799,13 @@ again"
         assert!(slots.next_deadline() <= Instant::now() + BOUND_RETRY);
         assert!(matches!(
             from_hub.try_recv(),
-            Ok(HubMsg::Bound { session_id }) if session_id == A
+            Ok(HubMsg::Bound { session_id, watch_shells: true }) if session_id == A
         ));
         assert!(from_hub.try_recv().is_err());
         slots.on_tick();
         assert!(matches!(
             from_hub.try_recv(),
-            Ok(HubMsg::Bound { session_id }) if session_id == B
+            Ok(HubMsg::Bound { session_id, watch_shells: true }) if session_id == B
         ));
         assert!(!slots.conns[&1].untold);
         slots.on_tick();
@@ -30224,6 +30557,7 @@ again"
             version: "0.1.0".into(),
             build: build.into(),
             self_update,
+            permission_modes: false,
         })
     }
 

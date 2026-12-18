@@ -390,6 +390,7 @@ impl Slots {
         let readers = self.stream_views.entry(session.to_owned()).or_default();
         let boundary = stream.observed.max(live.read_at).max(stream.offset);
         let legacy = stream.primary.is_none();
+        let native = crate::wire::codex_thread(session).is_some();
         let joining = !legacy && readers.asked.is_some();
         if let Some(old) = stream.primary
             && old != primary
@@ -406,6 +407,9 @@ impl Slots {
                 .map(|i| stream.mirrors.remove(i));
             (stream.offset, stream.calls) = match promoted {
                 Some(c) => (c.offset, c.calls),
+                // A replacement Codex topic does not own the offline part
+                // of the journal, even if it is in the very same forum.
+                None if native => (None, Vec::new()),
                 None if old.chat == primary.chat => (old_cursor.offset, old_cursor.calls.clone()),
                 None => (boundary, Vec::new()),
             };
@@ -448,7 +452,7 @@ impl Slots {
                         place,
                         offset: if legacy {
                             stream.offset
-                        } else if joining {
+                        } else if joining || native {
                             None
                         } else {
                             boundary

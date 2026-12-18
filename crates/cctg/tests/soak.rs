@@ -1255,13 +1255,13 @@ impl Soak {
     }
 
     /// A user message in a topic.
-    fn say(&self, hub: &Hub, thread: i64, text: &str) {
-        self.say_in(hub, group(), thread, text);
+    fn say(&self, hub: &Hub, thread: i64, text: &str) -> i64 {
+        self.say_in(hub, group(), thread, text)
     }
 
     /// A user message in a topic of `chat` (TASK-063: the owner's private
     /// chat too).
-    fn say_in(&self, hub: &Hub, in_chat: Chat, thread: i64, text: &str) {
+    fn say_in(&self, hub: &Hub, in_chat: Chat, thread: i64, text: &str) -> i64 {
         if self.live {
             let message_id = self.next_message.fetch_add(1, Ordering::SeqCst);
             let _ = hub.control.send(Control::Message(Inbound {
@@ -1280,7 +1280,7 @@ impl Soak {
                 author: None,
                 reply_from: None,
             }));
-            return;
+            return message_id;
         }
         // The fake numbers it with the bot's messages and shows it.
         let message_id = self.tg.user_message(thread, text);
@@ -1291,6 +1291,7 @@ impl Soak {
             "from": {"id": FAKE_USER, "is_bot": false, "first_name": "u"},
             "reply_to_message": {"message_id": thread, "date": 1, "chat": chat},
         }}));
+        message_id
     }
 
     /// A press on a permission button.
@@ -2282,7 +2283,7 @@ async fn scenario(soak: &Soak, started: Instant) -> String {
     .await;
     wait_for("the spool is empty", 30, || soak.spool_files(A5) == 0).await;
     soak.say(&hub, t_a, &format!("to {}", short(A5)));
-    soak.say(&hub, t_a2, &format!("to {} again", short(A2)));
+    let pending_a2 = soak.say(&hub, t_a2, &format!("to {} again", short(A2)));
     wait_for("inbound after the restart", 60, || {
         a5.inbound() == [format!("to {}", short(A5))]
             && a2.inbound().contains(&format!("to {} again", short(A2)))
@@ -2620,21 +2621,28 @@ async fn scenario(soak: &Soak, started: Instant) -> String {
         (&a5, 0, false),
     ] {
         let (id, entry) = (sim.id, &sessions[sim.id]);
-        assert_eq!(
-            keys(entry),
-            [
-                "claude_pid",
-                "ended",
-                "host",
-                "kind",
-                "seen",
-                "slot",
-                "stream",
-                "title",
-                "transcript_path"
-            ],
-            "{id}"
-        );
+        let mut fields = vec![
+            "claude_pid",
+            "ended",
+            "host",
+            "kind",
+            "seen",
+            "slot",
+            "stream",
+            "title",
+            "transcript_path",
+        ];
+        // Only A2 got a new message after reconnect with no subsequent
+        // Stop. Its alert must remember the exact originating group topic,
+        // even when a private view is primary. Never persist prompt text.
+        if id == A2 {
+            fields.insert(0, "alert_reply");
+            assert_eq!(
+                entry["alert_reply"],
+                json!([{"chat":group(),"thread":t_a2},pending_a2])
+            );
+        }
+        assert_eq!(keys(entry), fields, "{id}");
         assert_eq!(entry["host"], HOST);
         assert_eq!(entry["kind"], top, "{id}");
         assert_eq!(entry["slot"], slot, "{id}");
