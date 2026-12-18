@@ -39,8 +39,26 @@ fn lock(path: &Path) -> Result<File> {
         .write(true)
         .open(path)
         .map_err(|_| State::Failed)?;
-    file.try_lock().map_err(|_| State::Busy)?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => State::Busy,
+        std::fs::TryLockError::Error(_) => State::Failed,
+    })?;
     Ok(file)
+}
+
+/// A bulk press reaches every thread. Sessions sharing the executable
+/// wait for its current installer, then verify the resulting file.
+async fn adapter_lock(path: &Path) -> Result<File> {
+    timeout(download::TIMEOUT + Duration::from_secs(15), async {
+        loop {
+            match lock(path) {
+                Err(State::Busy) => tokio::time::sleep(Duration::from_millis(250)).await,
+                result => return result,
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(State::Busy))
 }
 
 async fn version(program: &Path) -> Result<String> {
@@ -130,17 +148,14 @@ impl Adapter {
         let sum = download::check_release(&base, &tag)
             .await
             .map_err(|_| State::Failed)?;
-        let plan = Self {
+        Ok(Self {
             base,
             exe: exe.clone(),
             before: before.clone(),
             tag,
             build,
             sum,
-        };
-        plan.verify_current().await?;
-        tempfile::tempfile_in(plan.dir()?).map_err(|_| State::Unmanaged)?;
-        Ok(plan)
+        })
     }
 
     fn dir(&self) -> Result<&Path> {
@@ -182,7 +197,7 @@ impl Adapter {
             .and_then(|s| s.to_str())
             .ok_or(State::Failed)?;
         let mut files = deploy::Files::new(dir, name);
-        let guard = lock(&files.lock)?;
+        let guard = adapter_lock(&files.lock).await?;
         self.verify_current().await?;
         let tmp = tempfile::tempdir_in(dir).map_err(|_| State::Failed)?;
         let candidate = tmp.path().join(name);
@@ -395,8 +410,24 @@ mod tests {
         std::fs::write(&exe, b"newer").unwrap();
         assert_eq!(plan.install().await, Err(State::Changed));
         assert_eq!(std::fs::read(&exe).unwrap(), b"newer");
-        let _busy = lock(&deploy::Files::new(dir.path(), "cctg").lock).unwrap();
-        assert_eq!(plan.install().await, Err(State::Busy));
+        let guard = lock(&deploy::Files::new(dir.path(), "cctg").lock).unwrap();
+        let other = plan.install();
+        tokio::pin!(other);
+        assert!(
+            timeout(Duration::from_millis(40), &mut other)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        assert_eq!(other.await, Err(State::Changed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permanently_busy_install_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let _guard = lock(&path).unwrap();
+        assert_eq!(adapter_lock(&path).await.unwrap_err(), State::Busy);
     }
 
     #[tokio::test]
