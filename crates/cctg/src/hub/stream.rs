@@ -1332,6 +1332,62 @@ impl Live {
         self.open.as_ref().is_some_and(|open| open.key.is_none())
     }
 
+    /// Two consecutive edits planned in the same read have not reached the
+    /// scheduler yet. Keep the first number and restart flag. The next
+    /// barrier replaces the intermediate snapshot, so only a successful
+    /// write of the full text can advance the cursor past either line.
+    pub fn fold_growth(&mut self, first: u64, last: u64) -> Option<Op> {
+        let mut tail = self.waiting.iter_mut().rev();
+        let Entry::Message {
+            number: b,
+            op: newer,
+            ..
+        } = tail.next()?
+        else {
+            return None;
+        };
+        let Entry::Barrier { .. } = tail.next()? else {
+            return None;
+        };
+        let Entry::Message {
+            number: a,
+            op: older,
+            ..
+        } = tail.next()?
+        else {
+            return None;
+        };
+        if (*a, *b) != (first, last) || older.place() != newer.place() {
+            return None;
+        }
+        let Op::Stream {
+            into: Some(id),
+            merge: true,
+            restart,
+            ..
+        } = older.as_ref()
+        else {
+            return None;
+        };
+        let Op::Stream {
+            into: Some(target),
+            merge: true,
+            restart: next,
+            ..
+        } = newer.as_mut()
+        else {
+            return None;
+        };
+        if id != target {
+            return None;
+        }
+        *next |= *restart;
+        std::mem::swap(older, newer);
+        let edit = Op::clone(older);
+        self.waiting.pop_back();
+        Some(edit)
+    }
+
     /// The send of stream message `number` answered: the turn message it
     /// made is `key` (`None`: no message to write into, it closes).
     pub fn opened(&mut self, number: u64, key: Option<MessageKey>) {

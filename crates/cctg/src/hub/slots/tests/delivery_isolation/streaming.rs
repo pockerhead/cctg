@@ -172,6 +172,121 @@ fn note(end: u64, text: &str) -> StreamLine {
     }
 }
 
+#[tokio::test]
+async fn growing_forum_turn_drains_a_full_codex_read_without_replaying_edits() {
+    use crate::hub::{answers::Store, flood::BotKey};
+    let dir = TempDir::new("growing-forum-turn");
+    let mut b = Bench::new(&dir, private_owner());
+    b.slots.registry.slots[0]
+        .views
+        .retain(|v| v.chat == Chat::GROUP);
+    b.slots.options.status_every = Some(STATUS_EVERY);
+    b.slots.options.status_forum_only = true;
+    b.slots.options.stream_retry = Duration::ZERO;
+    let pool = b
+        .slots
+        .stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    let mut agent = connect_typing(&mut b.slots, 1);
+    b.slots.conns.get_mut(&1).unwrap().reads = true;
+    let lines: Vec<_> = (1..=42)
+        .map(|i| note(i, &format!("line {i:02} {}", "x".repeat(72))))
+        .collect();
+    let mut reads = Vec::new();
+    for _ in 0..6 {
+        let from = read(&mut b.slots, &mut agent);
+        reads.push(from);
+        b.slots.on_agent(stream_chunk(
+            A,
+            from,
+            lines.iter().filter(|l| l.end > from).cloned().collect(),
+        ));
+        b.settle_for(Duration::from_millis(100)).await;
+        if confirmed(&b.slots, group_topic()) == Some(42) {
+            break;
+        }
+    }
+    let writes: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter_map(|op| match op {
+            Op::Stream { text, into, .. } => Some((text, into)),
+            _ => None,
+        })
+        .collect();
+    let lengths: Vec<_> = writes.iter().map(|(text, _)| text.len()).collect();
+    assert_eq!(
+        confirmed(&b.slots, group_topic()),
+        Some(42),
+        "reads={reads:?}, writes={lengths:?}, pool peak={:?}",
+        pool.peak()
+    );
+    assert_eq!(writes.iter().filter(|(_, into)| into.is_none()).count(), 1);
+    assert_eq!(
+        lengths.len(),
+        2,
+        "one post and one cumulative edit: {lengths:?}"
+    );
+    let last = &writes.last().unwrap().0;
+    for i in 1..=42 {
+        assert_eq!(last.matches(&format!("line {i:02} ")).count(), 1);
+    }
+    let worker = b.slots.stops.take().unwrap().worker;
+    worker.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_forum_read_keeps_the_accepted_edit_and_its_calls() {
+    use crate::hub::{
+        answers::{Store, pool::Lane},
+        flood::BotKey,
+    };
+    let dir = TempDir::new("partial-forum-edit");
+    let mut slots = asked_slots(&dir);
+    slots.options.status_every = Some(STATUS_EVERY);
+    slots.options.status_forum_only = true;
+    let mut calls = capture_dispatch(&mut slots);
+    let pool = slots.stop_admission(Store::open(dir.path(), BotKey(1)).unwrap());
+    slots.on_agent(stream_chunk(A, 0, vec![note(1, "start")]));
+    let opened = accept_streams(&mut slots, &all_work(&mut calls));
+    assert_eq!(opened.len(), 1);
+    let held = pool
+        .charge(Lane::Background(Chat::GROUP), (1 << 20) - 20000)
+        .unwrap();
+    let mut edit = note(2, "continued");
+    edit.items.push(StreamItem::Call {
+        id: "tool".into(),
+        line: "checking".into(),
+    });
+    let large = note(3, &"z".repeat(4096));
+    mock_stream_read(&mut slots);
+    slots.on_agent(stream_chunk(A, 1, vec![edit, large.clone()]));
+    let accepted = accept_streams(&mut slots, &all_work(&mut calls));
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].into, Some(opened[0].id));
+    assert_eq!(stream_offset(&slots), Some(2));
+    assert_eq!(
+        slots.registry.sessions[A]
+            .stream
+            .as_ref()
+            .unwrap()
+            .calls
+            .len(),
+        1
+    );
+    drop(held);
+    tokio::time::advance(slots.options.stream_retry).await;
+    let (tx, mut agent) = mpsc::channel(8);
+    slots.conns.get_mut(&1).unwrap().to_agent = tx;
+    assert_eq!(read(&mut slots, &mut agent), 2);
+    slots.on_agent(stream_chunk(A, 2, vec![large]));
+    let retry = accept_streams(&mut slots, &all_work(&mut calls));
+    assert!(!retry.is_empty());
+    assert!(retry.iter().all(|op| !op.text.contains("continued")));
+    assert_eq!(stream_offset(&slots), Some(3));
+    let worker = slots.stops.take().unwrap().worker;
+    worker.await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn lagging_primary_catches_up_without_repeating_a_receipt_or_claiming_another_stop() {
     let dir = TempDir::new("stream-catch-up");

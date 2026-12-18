@@ -10069,10 +10069,19 @@ impl Slots {
                     actions.push(Action::Stream(number, op));
                 }
             }
-            // Commit independent lines separately: a later local refusal
-            // must not replay an already confirmed prefix of the same read.
-            // Avoid retaining extra snapshots of growing turns or call sets.
-            if primary && self.stops.is_some() && live.open.is_none() && live.calls.is_empty() {
+            // A later edit can exhaust the chat budget even after earlier
+            // edits landed. Rewind from the last confirmed line, including
+            // its open turn and pending calls, not the start of the read.
+            if primary && self.stops.is_some() {
+                // The scheduler also merges growing edits, but admission
+                // would charge every intermediate copy of the same text.
+                if let [.., Action::Stream(first, edit), Action::Stream(last, _)] =
+                    actions.as_mut_slice()
+                    && let Some(latest) = live.fold_growth(*first, *last)
+                {
+                    *edit = latest;
+                    actions.pop();
+                }
                 live.barrier(line.end);
             }
         }
