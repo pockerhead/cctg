@@ -1337,23 +1337,23 @@ impl Live {
     /// barrier replaces the intermediate snapshot, so only a successful
     /// write of the full text can advance the cursor past either line.
     pub fn fold_growth(&mut self, first: u64, last: u64) -> Option<Op> {
-        let mut tail = self.waiting.iter_mut().rev();
+        let mut pending = self.waiting.iter_mut().rev();
         let Entry::Message {
             number: b,
             op: newer,
             ..
-        } = tail.next()?
+        } = pending.next()?
         else {
             return None;
         };
-        let Entry::Barrier { .. } = tail.next()? else {
+        let Entry::Barrier { .. } = pending.next()? else {
             return None;
         };
         let Entry::Message {
             number: a,
             op: older,
             ..
-        } = tail.next()?
+        } = pending.next()?
         else {
             return None;
         };
